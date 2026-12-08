@@ -47,6 +47,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "game_profile.h"
 #include "gfx.h"
 #include "host.h"
 #include "nvn_hmap.h"
@@ -1515,11 +1516,13 @@ static VkShaderModule make_module_linked(const GfxShader *src, const uint32_t *w
     static int fmz_mode = -1;   // 0 off, 1 vertex only, 2 graphics (skip compute), 3 every stage
     if (fmz_mode < 0) {
         const char *e = cfg_get("TOTK_FMZ");
-        // Default graphics (#75 vertex NaN device loss + fragment normalize(0)/fma(0, Inf, base) black albedo,
-        // while keeping compute shaders compact for fast AMD LLPC compilation).
-        fmz_mode = !e ? 2 : !strcmp(e, "0") || !*e ? 0 : !strcmp(e, "vertex") ? 1 : !strcmp(e, "graphics") ? 2 : !strcmp(e, "all") ? 3 : 2;
+        // Default "all" on NVIDIA and Intel GPUs (covers compute skinning/particle shaders that multiply by 0*Inf/NaN);
+        // keep "graphics" on AMD where FMZ compute rewrites can stall LLPC compilation.
+        const VkCtx *vc = vk_ctx();
+        int def_mode = (vc && (vc->gpu_is_nvidia || vc->gpu_is_intel)) ? 3 : 2;
+        fmz_mode = !e ? def_mode : !strcmp(e, "0") || !*e ? 0 : !strcmp(e, "vertex") ? 1 : !strcmp(e, "graphics") ? 2 : !strcmp(e, "all") ? 3 : def_mode;
         if (e && *e && strcmp(e, "0") && strcmp(e, "vertex") && strcmp(e, "graphics") && strcmp(e, "all"))
-            rt_log("vk: DKB_FMZ=%s ignored, using graphics (use 0, vertex, graphics or all)", e);
+            rt_log("vk: DKB_FMZ=%s ignored, using %s (use 0, vertex, graphics or all)", e, def_mode == 3 ? "all" : "graphics");
     }
     // DKB_FMZ_SEL=<mask>:<value> (hex, bisection aid for #75): only modules whose FNV-1a 64 hash before the rewrite
     // satisfies (hash & mask) == value get the FMZ rewrite, so a run can cover a fixed half, quarter, ... of them.
@@ -3130,7 +3133,7 @@ typedef struct Job {
     GKey k;
 } Job;
 
-#define MAX_WORKERS 4
+#define MAX_WORKERS 8
 
 static struct {
     int on;                            // set once by vk_pipeline_async_enable, before the replay runs
@@ -3391,11 +3394,11 @@ static void pipe_worker(void *arg) {
     return;
 }
 
-// Starts the pool on first use: a quarter of the logical processors, 2 to 4. Caller holds P.lock.
+// Starts the pool on first use: half the logical processors, 2 to 8. Caller holds P.lock.
 static int workers_start(void) {
     if (A.threads) return 1;
     uint32_t cpus = plat_cpu_usable();
-    int n = cpus / 4 < 2 ? 2 : cpus / 4 > MAX_WORKERS ? MAX_WORKERS : (int)(cpus / 4);
+    int n = cpus / 2 < 2 ? 2 : cpus / 2 > MAX_WORKERS ? MAX_WORKERS : (int)(cpus / 2);
     for (int i = 0; i < n; i++) {
         PlatThread *t = plat_thread_new(pipe_worker, (void *)(intptr_t)A.threads, "pipe worker");
         if (!t) break;
@@ -3558,8 +3561,9 @@ static void job_lower(Job *j) {
 
 // A draw waits for pipeline s: its missing pre-rasterization and fragment shader libraries go to the head of the
 // worker queues (U), so they build in parallel on idle workers, and this thread sleeps until both are published or
-// end (now_ms) passes. A job no worker took within 1 ms (all busy) is built here. Caller holds P.lock.
-static void lib_wait(const VkPipeState *s, const GKey *k, Layout *l, double end) {
+// end (now_ms) passes. When allow_steal is set (long one-shot waits), a job no worker took within 1 ms is built here;
+// short frame waits leave cold compiles to workers so the replay thread never stalls. Caller holds P.lock.
+static void lib_wait(const VkPipeState *s, const GKey *k, Layout *l, double end, int allow_steal) {
     ViKey vk_;
     PrKey pk;
     FsKey fk;
@@ -3596,12 +3600,12 @@ static void lib_wait(const VkPipeState *s, const GKey *k, Layout *l, double end)
             return;
         }
         Lib *q = b[0]->job ? b[0] : b[1]->job ? b[1] : NULL;
-        if (q && (now >= steal_at || !U.idle)) {
+        if (allow_steal && q && (now >= steal_at || !U.idle)) {
             U.stolen++;
             lib_steal(q);   // releases P.lock while building
             continue;
         }
-        double until = q && steal_at < end ? steal_at : end;
+        double until = (allow_steal && q && steal_at < end) ? steal_at : end;
         plat_cond_wait_ms(&done_cv, &P.lock, (uint32_t)(until - now) + 1);
     }
 }
@@ -3641,7 +3645,7 @@ static VkPipeline graphics(const VkPipeState *s, const VkPipeInfo **info, int as
         uint64_t p0 = perf_begin(), t0 = qpc();
         if (build && U.on) {
             job_lower(p->job);   // its worker would only wait for the same libraries; it links them if this draw cannot
-            lib_wait(s, &k, (Layout *)p->lay, end);   // releases P.lock while waiting
+            lib_wait(s, &k, (Layout *)p->lay, end, wait_ms > 50);   // releases P.lock while waiting
             build = 0;                                // links here when both libraries exist (gpl_link build 0)
         } else if (build) {
             p->fast_tried = 1;   // the job, if a worker takes it meanwhile, goes straight to the optimised build
@@ -4070,7 +4074,7 @@ static void lb_lock(void) {
 
 static void lb_unlock(void) {
     plat_mutex_unlock(&P.lock);
-    if (LB.idle) plat_thread_priority(PLAT_PRIO_IDLE);
+    if (LB.idle) plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
 }
 
 static void lb_count(int kind, int what, double ms) {   // what: 0 built, 1 already there, 2 failed, 3 cache only
@@ -4215,13 +4219,13 @@ static void lb_report(const char *how) {
 // Boot: compute pipelines and kept libraries, all entered for the process.
 static void lb_worker(void *arg) {
     (void)arg;
-    plat_thread_priority(PLAT_PRIO_IDLE);
+    plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
     for (;;) {
         size_t i = (size_t)plat_inc64(&LB.next) - 1;
         if (i >= LB.n || LB.stop) break;
         plat_thread_priority(PLAT_PRIO_NORMAL);   // gfx_shader's cache lock, disk reads
         const GfxShader *sh = gfx_shader_load_input(LB.e[i].iid, 0);
-        plat_thread_priority(PLAT_PRIO_IDLE);
+        plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
         if (!sh) {
             plat_mutex_lock(&LB.stat);
             LB.noshader++;
@@ -4246,7 +4250,7 @@ static void lb_state(const uint32_t pr_hist[16], const uint32_t fs_hist[4]) {
     uint32_t best = 0, bf = 0;
     for (uint32_t i = 1; i < 16; i++) best = pr_hist[i] > pr_hist[best] ? i : best;
     for (uint32_t i = 1; i < 4; i++) bf = fs_hist[i] > fs_hist[bf] ? i : bf;
-    if (!pr_hist[best]) best = 8;   // no key file: TotK clips -w..w (all 2706 records of a recorded key file)
+    if (!pr_hist[best]) best = game_profile_has(GAME_QUIRK_UE5_CVAR_RES) ? 0 : 8;   // no key file: UE5 clips 0..w, TotK clips -w..w
     LB.clamp = (uint8_t)(best & 1), LB.poly = (uint8_t)(best >> 1 & 3), LB.minus_w = (uint8_t)(best >> 3 & 1);
     LB.samples = (uint8_t)(1u << bf);
 }

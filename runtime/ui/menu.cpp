@@ -671,18 +671,6 @@ static void tab_graphics(float scale) {
         if (!strcmp(cfg_value("NS2_UPSCALER"), "fsr"))
             opt_slider("NS2_SHARPNESS", UI_MENU_SHARPNESS, 0, 100, UI_MENU_SHARPNESS_DESC, 5, "%.0f %%");
     }
-    {
-        static const char *const fg_vals[] = {"off", "msm_fg", "fsr3_fg", "xefg"};
-        static const char *const fg_names[] = {"Off", "Nodix SMFG", "AMD FSR 3 FG", "Intel XeFG"};
-        opt_choice_list("NS2_FG_MODE", UI_MENU_FG_MODE, fg_vals, fg_names, 4, UI_MENU_FG_MODE_DESC);
-        if (strcmp(cfg_value("NS2_FG_MODE"), "off") != 0) {
-            static const char *const mult_vals[] = {"2x", "3x", "4x"};
-            opt_choice_list("NS2_FG_MULT", UI_MENU_FG_MULT, mult_vals, mult_vals, 3, UI_MENU_FG_MULT_DESC);
-            static const char *const ll_vals[] = {"auto", "boost", "on", "off"};
-            static const char *const ll_names[] = {"Automatic", "On + Boost", "On", "Off"};
-            opt_choice_list("NS2_LOW_LATENCY", UI_MENU_LOW_LATENCY, ll_vals, ll_names, 4, UI_MENU_LOW_LATENCY_DESC);
-        }
-    }
     opt_end();
 }
 
@@ -711,9 +699,16 @@ static void tab_controls(float scale) {
     static const UiTextId layout[] = {UI_MENU_PAD_LAYOUT_AUTO, UI_MENU_PAD_LAYOUT_NINTENDO, UI_MENU_PAD_LAYOUT_XBOX,
                                       UI_MENU_PAD_LAYOUT_XBOX_PROMPTS};
     opt_choice("NS2_PAD_LAYOUT", UI_MENU_PAD_LAYOUT, layout, 4, UI_MENU_PAD_LAYOUT_DESC, pad_layout_note());
+    static const UiTextId backend[] = {UI_MENU_PAD_BACKEND_AUTO, UI_MENU_PAD_BACKEND_XINPUT, UI_MENU_PAD_BACKEND_ALL};
+    opt_choice("NS2_PAD_BACKEND", UI_MENU_PAD_BACKEND, backend, 3, UI_MENU_PAD_BACKEND_DESC);
     row_rumble();
     opt_toggle("NS2_MOTION", UI_MENU_MOTION, UI_MENU_MOTION_DESC);
     opt_slider("NS2_STICK_DEADZONE", UI_MENU_STICK_DEADZONE, 0, 50, UI_MENU_STICK_DEADZONE_DESC, 1, "%.0f %%");
+    opt_toggle("NS2_DUALSENSE", UI_MENU_DUALSENSE, UI_MENU_DUALSENSE_DESC);
+    if (cfg_bool("NS2_DUALSENSE")) {
+        opt_toggle("NS2_DUALSENSE_HAPTICS", UI_MENU_DUALSENSE_HAPTICS, UI_MENU_DUALSENSE_HAPTICS_DESC);
+        opt_toggle("NS2_DUALSENSE_TRIGGERS", UI_MENU_DUALSENSE_TRIGGERS, UI_MENU_DUALSENSE_TRIGGERS_DESC);
+    }
     binds_rows(scale);
     opt_end();
     binds_after_page();
@@ -1455,7 +1450,7 @@ static float perf_gb(float mb) { return mb < 0 ? -1 : mb / 1024; }
 static void perf_picture(const MenuTarget *t, const ImVec4 &c) {
     unsigned out[2], scene[2];
     res_sizes(out, scene);
-    char v[8][64];
+    char v[7][64];
     snprintf(v[0], sizeof v[0], menu_text(UI_MENU_OV_FMT_SIZE), t->width, t->height);
     snprintf(v[1], sizeof v[1], menu_text(UI_MENU_OV_FMT_SIZE), (unsigned)t->image_w, (unsigned)t->image_h);
     snprintf(v[2], sizeof v[2], menu_text(UI_MENU_OV_FMT_SCENE), scene[0], scene[1], scene[0] * 100.0 / out[0]);
@@ -1485,30 +1480,20 @@ static void perf_picture(const MenuTarget *t, const ImVec4 &c) {
     } else {
         snprintf(v[4], sizeof v[4], !strcmp(ref, "boost") ? "Low Latency (Boost)" : !strcmp(ref, "on") ? "Low Latency (On)" : "Off");
     }
-    int fg_mult = vk_fg_active_multiplier();
-    const char *fg_m = cfg_value("NS2_FG_MODE");
-    if (fg_mult > 1 && fg_m && strcmp(fg_m, "off") != 0) {
-        const char *gen = !strcmp(fg_m, "msm_fg") ? "Nodix Super Motion"
-                        : !strcmp(fg_m, "fsr3_fg") ? "FSR 3.1 FG"
-                        : !strcmp(fg_m, "xefg") ? "XeSS MFG" : "Super Motion";
-        snprintf(v[5], sizeof v[5], "%s (%dx Active)", gen, fg_mult);
-    } else {
-        snprintf(v[5], sizeof v[5], "Off");
-    }
     double hz = frame_step_limit_hz();
-    snprintf(v[6], sizeof v[6], "%s", menu_text(UI_MENU_OV_NONE));
-    if (hz > 0) snprintf(v[6], sizeof v[6], menu_text(UI_MENU_OV_FPS), hz);
+    snprintf(v[5], sizeof v[5], "%s", menu_text(UI_MENU_OV_NONE));
+    if (hz > 0) snprintf(v[5], sizeof v[5], menu_text(UI_MENU_OV_FPS), hz);
     const char *pm = present_name(gfx_window_present_mode());
-    snprintf(v[7], sizeof v[7], "%s", pm ? pm : menu_text(UI_MENU_OV_NONE));
-    static const char *const custom_labels[8] = {
-        "Window", "Output", "Scene", "Scaling", "Latency", "Frame Gen", "Limit", "Present"
+    snprintf(v[6], sizeof v[6], "%s", pm ? pm : menu_text(UI_MENU_OV_NONE));
+    static const char *const custom_labels[7] = {
+        "Window", "Output", "Scene", "Scaling", "Latency", "Limit", "Present"
     };
     if (!ImGui::BeginTable("##perfp", 2, ImGuiTableFlags_SizingFixedFit)) return;
     float vw = 0;
     for (auto &s : v) vw = fmaxf(vw, ImGui::CalcTextSize(s).x);
     ImGui::TableSetupColumn("##p0", ImGuiTableColumnFlags_WidthStretch);
     ImGui::TableSetupColumn("##p1", ImGuiTableColumnFlags_WidthFixed, vw);
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 7; i++) {
         ImGui::TableNextColumn();
         ImGui::TextColored(c, "%s", custom_labels[i]);
         ImGui::TableNextColumn();

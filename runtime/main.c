@@ -100,7 +100,10 @@ const char *rt_log_path(void) {
 static void log_open(int game) {
     char dir[PLAT_PATH_MAX * 3], from[PLAT_PATH_MAX * 3 + 16], to[PLAT_PATH_MAX * 3 + 16];
     char *cut = NULL;
-    if (game && !plat_stderr_path(dir, sizeof dir) && plat_exe_path(dir, sizeof dir)) {
+    // Always write logs/<short>.log for game runs (even when a launcher redirects stderr) unless NS2_NO_LOGFILE=1.
+    const char *no_log = cfg_get("NS2_NO_LOGFILE");
+    int disable_file = no_log && *no_log && atoi(no_log) != 0;
+    if (game && !disable_file && plat_exe_path(dir, sizeof dir)) {
         cut = plat_last_sep(dir);
         char *f = strrchr(dir, '/');
         if (f > cut) cut = f;

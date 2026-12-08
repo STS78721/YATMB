@@ -1,4 +1,16 @@
-﻿# Changelog
+# Changelog
+
+## SteelTemple YATMB 0.3.1 — Shader Prewarm, 2.4GHz Controller, DualSense Menu & Logging Fixes
+
+- **Fixed UE5 Shader Prewarm Stutters & Enabled UE5 IoStore Prewarm:**
+  - Fixed a depth-clip state mismatch in `vk_pipeline.c` (`depth -w..w 0` vs `1`) that caused vertex stage libraries warmed by `--prepare-shaders` to miss the Vulkan driver cache during gameplay.
+  - Enabled full UE5 IoStore (`.utoc/.ucas`) shader scanning during **Prewarm Shaders** (`batch_size = 2000`, `max_code_bytes = 16384`, covering 62,000+ material, Niagara, and global shaders instead of `.pak`-only shaders).
+  - Updated the bundled Pure-Rust SM86 → SPIR-V shader compiler (`bin/ns2_xlate.exe`) with direct `OpReturn` emission, dead-branch elimination, and texture LOD query fixes for dramatically faster Vulkan pipeline compilation.
+- **2.4GHz Wireless Controller Dongle & Multi-Gamepad Fix:**
+  - Added multi-gamepad tracking (up to 8 simultaneously connected SDL gamepads) with automatic active-input promotion so secondary/companion HID interfaces on 2.4GHz dongles (such as GameSir Cyclone 2) never shadow the real XInput controller.
+  - Added **`Controller backend`** (`pad_backend = auto | xinput | all`) in `yatmb.ini` and **F1 → Controls** (XInput-only mode disables RawInput, HIDAPI, WGI, DirectInput, and GameInput when needed on Windows 11).
+- **DualSense Controls in F1 Menu:** Exposed native Sony DualSense toggles (**DualSense**, **Haptics**, and **Adaptive Triggers**) directly under **F1 → Controls** (`dualsense = 1` in `yatmb.ini`).
+- **Always Write `logs/yatmb.log`:** Fixed `runtime/main.c` skipping `logs/yatmb.log` whenever a launcher (such as RecompLauncher) redirects `stderr`, ensuring players always have a gameplay log ready to attach for bug reports.
 
 ## SteelTemple YATMB 0.3.0 — 100% Pure-Rust Pipeline & SM86 Shader Compiler
 

@@ -189,6 +189,10 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_RUMBLE_CURVE_DESC] = "Lower values make weak vibration stronger.",
     [UI_MENU_RUMBLE_TRIGGERS] = "Trigger vibration (Xbox)",
     [UI_MENU_RUMBLE_TRIGGERS_DESC] = "Vibrates the triggers of an Xbox controller too.",
+    [UI_MENU_PAD_BACKEND] = "Controller backend",
+    [UI_MENU_PAD_BACKEND_DESC] = "Which Windows driver API reads controllers (restart required). Choose XInput only if a 2.4GHz wireless dongle (such as GameSir Cyclone 2) is not detected.",
+    [UI_MENU_PAD_BACKEND_AUTO] = "Automatic", [UI_MENU_PAD_BACKEND_XINPUT] = "XInput only",
+    [UI_MENU_PAD_BACKEND_ALL] = "All backends",
     [UI_MENU_PAD_LAYOUT] = "Button layout",
     [UI_MENU_PAD_LAYOUT_DESC] = "Which button is A. Nintendo: the right one, as on a Switch. Xbox: the bottom one, as "
                                 "labelled on an Xbox controller (cross on a PlayStation controller). Automatic picks "
@@ -501,6 +505,10 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_RUMBLE_CURVE_DESC] = "Чем ниже значение, тем сильнее слабая вибрация.",
     [UI_MENU_RUMBLE_TRIGGERS] = "Вибрация триггеров (Xbox)",
     [UI_MENU_RUMBLE_TRIGGERS_DESC] = "Вибрация и в триггерах контроллера Xbox.",
+    [UI_MENU_PAD_BACKEND] = "Драйвер контроллера",
+    [UI_MENU_PAD_BACKEND_DESC] = "Какой API Windows читает геймпады (нужен перезапуск). Выберите «Только XInput», если 2.4 ГГц-донгл не определяется.",
+    [UI_MENU_PAD_BACKEND_AUTO] = "Автоматически", [UI_MENU_PAD_BACKEND_XINPUT] = "Только XInput",
+    [UI_MENU_PAD_BACKEND_ALL] = "Все драйверы",
     [UI_MENU_PAD_LAYOUT] = "Раскладка кнопок",
     [UI_MENU_PAD_LAYOUT_DESC] = "Какая кнопка работает как A. Nintendo: правая, как на Switch. Xbox: нижняя, как "
                                 "подписано на контроллере Xbox (крест на контроллере PlayStation). Автоматически: "

@@ -11,9 +11,9 @@ romfs = ./romfs_packed
 window_size = 1920x1080
 output_res = 1920x1080
 fullscreen = 0
+# gpu_name =
 upscaler = fsr
 sharpness = 80
-fg_mode = off
 vk_present = mailbox
 perf_overlay = off
 color_preset = default
@@ -27,8 +27,12 @@ aniso = 16
 fps_limit = 60
 
 [input]
+# pad_backend = auto (set to xinput if a 2.4GHz wireless dongle such as GameSir Cyclone 2 is not detected)
+pad_backend = auto
 pad_layout = auto
 stick_deadzone = 8
+# dualsense = 0 (set to 1 for native Sony DualSense haptics & adaptive triggers; also toggleable in F1 -> Controls)
+dualsense = 0
 
 [audio]
 volume = 100
@@ -41,5 +45,5 @@ menu_theme = storybook
 
 [performance]
 replay_async = 0
-pipe_skip = any
+pipe_skip = fullscreen
 pipe_prebuild = 1
