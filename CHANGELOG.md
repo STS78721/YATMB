@@ -1,5 +1,18 @@
 ﻿# Changelog
 
+## SteelTemple YATMB 0.3.0 — 100% Pure-Rust Pipeline & SM86 Shader Compiler
+
+- **100% Pure-Rust SM86 Shader Compiler (`st-sm86-spirv`):** Replaced the legacy C#/.NET shader translator with a native Rust Ampere SM86 → Vulkan 1.3 SPIR-V compiler (`bin/ns2_xlate.exe`), fixing storybook rendering glitches, eliminating `.NET` dependencies, and dramatically speeding up shader compilation and frame pacing.
+- **Built-In 1-Click GitHub Auto-Updater:** Added in-app update checking, SHA-256 verification, and rollback-safe upgrade installation to `YATMBLauncher.exe` (preserving saves, `yatmb.ini`, dumps, and mods).
+- **Automatic Translator Sync & 1-Click Relink:** Upgrading from `0.1.x` or `0.2.0` automatically syncs `ns2_xlate.exe`/`ns2_xlate.id`, clears stale pipeline caches, removes obsolete legacy `python/` directories, and exposes a 1-click **Update & Relink v0.3.0** button.
+- **F1 Menu Theme Selector in Launcher:** Added direct F1 Menu Theme selection (**Storybook Emerald Forest**, **Light (White)**, **Dark (Black)**) in `YATMBLauncher.exe` → **Settings**.
+
+## SteelTemple YATMB 0.2.0 — Pure-Rust Toolchain & Native Rust Launcher
+
+- Replaced the embedded Python toolchain and launcher with native Rust `st-recomp.exe` and `YATMBLauncher.exe` (zero Python runtime) and native MSVC SDL3/ImGui Setup Wizard.
+
+---
+
 ## SteelTemple YATMB 0.1.2 — Language & Locale Hotfix
 
 Hotfix preventing unexpected Japanese fallback on Russian and Portuguese Windows locales, and adding a Game Language selector to **YATMBLauncher** and the in-game `F1` menu.
