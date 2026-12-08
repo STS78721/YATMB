@@ -1,5 +1,5 @@
 name: Feature request
-description: Something the port does not do yet, or a change to how it works.
+description: Something SteelTemple YATMB does not do yet, or an improvement to how it works.
 labels: [enhancement]
 body:
   - type: checkboxes
@@ -7,7 +7,7 @@ body:
     attributes:
       label: Existing issues
       options:
-        - label: I read the [roadmap](https://github.com/Lucas-blip-png/dkb-pc-recomp/issues/10) and [searched open and closed issues](https://github.com/Lucas-blip-png/dkb-pc-recomp/issues?q=is%3Aissue) for this request.
+        - label: I [searched open and closed issues](https://github.com/STS78721/YATMB/issues?q=is%3Aissue) for this request.
           required: true
   - type: textarea
     id: request

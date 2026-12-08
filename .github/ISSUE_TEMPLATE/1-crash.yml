@@ -1,33 +1,32 @@
 name: Crash
-description: The game closes, freezes, shows a FATAL message or loses the GPU.
+description: The game closes, freezes, shows a FATAL message, or loses the GPU.
 labels: [bug, crash]
 body:
   - type: markdown
     attributes:
       value: |
-        DKB Recomp is not playable yet, so crashes are expected. A good report still helps: it shows where the next problem is.
-        Check the pinned issues first, and see [docs/dkb-testing.md](https://github.com/Lucas-blip-png/dkb-pc-recomp/blob/bananza/docs/dkb-testing.md) for how to run and where the log is.
+        Please verify you are on the latest release and using a clean Yoshi and the Mysterious Book 1.0.2 dump.
 
-        Do not attach or link game files, keys, firmware, builds, shader caches or screenshots of the game. Issues that do are closed.
+        Do not attach or link game files, keys, firmware, builds, shader caches, or copyrighted assets. Issues that do are closed.
   - type: checkboxes
     id: duplicates
     attributes:
       label: Existing issues
       options:
-        - label: I read the pinned issues and [searched open and closed issues](https://github.com/Lucas-blip-png/dkb-pc-recomp/issues?q=is%3Aissue) for this crash.
+        - label: I [searched open and closed issues](https://github.com/STS78721/YATMB/issues?q=is%3Aissue) for this crash.
           required: true
   - type: input
     id: version
     attributes:
-      label: Commit
-      description: The commit you built, from `git rev-parse --short HEAD`. The game must be base version 1.0.0.
+      label: Release version or commit
+      description: Release version (e.g. 0.3.0) or commit from `git rev-parse --short HEAD`. The game must be version 1.0.2.
     validations:
       required: true
   - type: input
     id: system
     attributes:
-      label: GPU, driver and Windows version
-      description: For example "Radeon RX 7800 XT, Adrenalin 25.10.1, Windows 11 24H2".
+      label: OS, GPU, and driver version
+      description: For example "Windows 11 24H2, RTX 4070, 572.x" or "SteamOS 3.7 (Steam Deck OLED), Mesa 25.x".
     validations:
       required: true
   - type: dropdown
@@ -35,12 +34,12 @@ body:
     attributes:
       label: When does it crash?
       options:
+        - During Launcher setup / build
         - At startup, before any picture
         - Before or on the title screen
-        - Loading into the tutorial cave
-        - In the tutorial cave
-        - During or right after a guide movie
-        - Further into the game
+        - During a cutscene / movie
+        - Loading into a stage / level
+        - During gameplay
     validations:
       required: true
   - type: dropdown
@@ -57,13 +56,13 @@ body:
     id: steps
     attributes:
       label: What you did before the crash
-      description: Fresh profile or an existing save? Keyboard or controller? Any settings changed?
+      description: Fresh profile or existing save? Keyboard or controller? Any settings changed in yatmb.ini or the F1 menu?
     validations:
       required: true
   - type: textarea
     id: log
     attributes:
       label: Log
-      description: Attach logs\totk.log from the folder of dkb.exe. Copy it before you start the game again, because the next start renames it.
+      description: Attach logs/yatmb.log from your game folder (copy it before starting the game again).
     validations:
       required: true

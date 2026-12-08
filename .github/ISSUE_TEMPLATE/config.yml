@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Question or help with building
-    url: https://github.com/Lucas-blip-png/dkb-pc-recomp/discussions
-    about: Building, running and how the port works. Ask in Discussions.
-  - name: Roadmap and open tasks
-    url: https://github.com/Lucas-blip-png/dkb-pc-recomp/issues/10
-    about: What is done, what is open, and where a contribution helps most.
+  - name: Releases & Changelogs
+    url: https://github.com/STS78721/YATMB/releases
+    about: Official releases and changelogs for SteelTemple YATMB.
+  - name: Open & Closed Issues
+    url: https://github.com/STS78721/YATMB/issues?q=is%3Aissue
+    about: Search known issues and troubleshooting threads for SteelTemple YATMB.

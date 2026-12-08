@@ -1,29 +1,28 @@
 name: Other bug
-description: Building, audio, controls, movies, saves, performance or game logic.
+description: Setup/building, audio, controls, movies, saves, performance, or game logic.
 labels: [bug]
 body:
   - type: markdown
     attributes:
       value: |
-        Check the pinned issues first.
-
-        Do not attach or link game files, keys, firmware, builds, shader caches or screenshots of the game. Issues that do are closed.
+        Do not attach or link game files, keys, firmware, builds, or shader caches. Issues that do are closed.
   - type: checkboxes
     id: duplicates
     attributes:
       label: Existing issues
       options:
-        - label: I read the pinned issues and [searched open and closed issues](https://github.com/Lucas-blip-png/dkb-pc-recomp/issues?q=is%3Aissue) for this bug.
+        - label: I [searched open and closed issues](https://github.com/STS78721/YATMB/issues?q=is%3Aissue) for this bug.
           required: true
   - type: dropdown
     id: area
     attributes:
       label: Area
       options:
+        - Launcher / Setup / Updater
         - Building from source
         - Audio
         - Controls and input
-        - Movies
+        - Cutscenes / movies
         - Saves
         - Performance and stutter
         - Game logic
@@ -33,25 +32,25 @@ body:
   - type: input
     id: version
     attributes:
-      label: Commit
-      description: The commit you built, from `git rev-parse --short HEAD`.
+      label: Release version or commit
+      description: Release version (e.g. 0.3.0) or commit from `git rev-parse --short HEAD`.
     validations:
       required: true
   - type: input
     id: system
     attributes:
-      label: GPU, driver and Windows version
+      label: OS, GPU, and driver version
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
       label: What happened and how to reproduce it
-      description: For a build problem, paste the command and the last lines of its output.
+      description: For a build or setup problem, paste the command and the last lines of its output.
     validations:
       required: true
   - type: textarea
     id: log
     attributes:
       label: Log
-      description: Attach logs\totk.log from the folder of dkb.exe, if the game started.
+      description: Attach logs/yatmb.log if available.
