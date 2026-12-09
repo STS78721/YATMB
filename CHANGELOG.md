@@ -1,5 +1,12 @@
 # Changelog
 
+## SteelTemple YATMB 0.3.2 — Slow-Drive RomFS Packing & Extended UE5 Shader Prewarm Coverage
+
+- **Fixed 300 s Watchdog Timeout When Packing Large RomFS Files on HDD / External Drives (#12):**
+  - Added throttled `stderr` progress heartbeats (every `256 MiB` or `3 s`) to `st-recomp.exe pack-romfs` and `extract-nup` so multi-gigabyte UE5 containers (such as the 5+ GB `PJ045-Sage.ucas`) continually report live progress on slower mechanical HDDs and USB drives without tripping the launcher's idle watchdog.
+- **Expanded UE5 IoStore Prewarm Coverage to 32 KiB Shaders (#9):**
+  - Raised the UE5 IoStore shader prewarm size cap from `16 KiB` (`16384`) to `32 KiB` (`32768`), expanding **Prewarm Shaders** coverage from ~62,000 shaders to **78,470 / 84,505 IoStore shaders (`92.9%` overall, `99.3%` of vertex shaders)** so heavier late-stage/material shaders warm upfront rather than during gameplay.
+
 ## SteelTemple YATMB 0.3.1 — Shader Prewarm, 2.4GHz Controller, DualSense Menu & Logging Fixes
 
 - **Fixed UE5 Shader Prewarm Stutters & Enabled UE5 IoStore Prewarm:**
