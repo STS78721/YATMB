@@ -837,42 +837,48 @@ def stage_sources_and_assets(appdir: Path, sysroot: Path, dl_dir: Path, work_dir
     dir_icon.symlink_to("steeltemple-yatmb.png")
 
 
-def synthetic_link_gate(appdir: Path, work_dir: Path) -> None:
+def synthetic_link_gate(appdir: Path, ver: str, work_dir: Path) -> None:
     """Prove the AppImage's own clang + pruned Sniper sysroot + deps + libyatmbrt.a links a real Linux binary."""
     probe = work_dir / "synthetic-link-gate"
     shutil.rmtree(probe, ignore_errors=True)
     probe.mkdir(parents=True)
 
     (probe / "layout.h").write_text(
-        "#pragma once\n#define MOD_MAIN_BASE 0x7000000000ull\n#define MOD_COUNT 5\n",
+        "#pragma once\n"
+        "#define MOD_MAIN_BASE 0x7000000000ull\n"
+        "#define MOD_MAIN_SIZE 0x10000ull\n",
         encoding="utf-8",
     )
     (probe / "patches.h").write_text(
-        "#pragma once\n"
-        "#include <stdint.h>\n"
-        "typedef struct { const char *name; uint64_t addr; uint32_t insn; } RtPatch;\n"
-        "static const RtPatch rt_patches[] = {{0, 0, 0}};\n"
-        "static const int rt_patch_count = 0;\n",
+        "#pragma once\n#define RT_PATCH_COUNT 0\n",
         encoding="utf-8",
     )
-    (probe / "romfs_config.h").write_text("#pragma once\n#define ROMFS_MISSING 1\n", encoding="utf-8")
+    (probe / "romfs_config.h").write_text(
+        "#pragma once\n"
+        "#define ROMFS_IMAGE_SIZE 0ull\n"
+        '#define ROMFS_IMAGE_SHA256 "0000000000000000000000000000000000000000000000000000000000000000"\n'
+        '#define ROMFS_INDEX_SHA256 "0000000000000000000000000000000000000000000000000000000000000000"\n'
+        "#define ROMFS_FILE_COUNT 0ull\n",
+        encoding="utf-8",
+    )
     (probe / "stub_modules.c").write_text(
         '#include "dispatch.h"\n'
         '#include "host.h"\n'
-        "const RtLayoutEntry rt_layout[] = {{\"main\", 0x7000000000ull, 0x10000ull}};\n"
+        '#include "layout.h"\n'
+        'const RtLayoutEntry rt_layout[] = {{"main", MOD_MAIN_BASE, MOD_MAIN_SIZE}};\n'
         "const int rt_layout_count = 1;\n"
         "int rt_linked_modules(RtModule *out, int max) { (void)out; (void)max; return 0; }\n"
-        "const RtFileHash rt_exefs_sha256[] = {{0, \"\"}};\n"
+        'const RtFileHash rt_exefs_sha256[] = {{0, ""}};\n'
         "const int rt_exefs_sha256_count = 0;\n"
-        "const char *const rt_game_version = \"yoshi102\";\n"
-        "const char *const rt_port_version = \"0.3.3\";\n"
-        "const char *const rt_display_version = \"1.0.2\";\n"
-        "const char *const rt_title_id = \"0400245021D2C000\";\n"
-        "const char *const rt_short_name = \"yatmb\";\n"
-        "const char *const rt_display_name = \"Yoshi and the Mysterious Book\";\n"
-        "const char *const rt_default_exefs = \"./exefs\";\n"
-        "const char *const rt_default_romfs = \"./romfs_packed\";\n"
-        "const char *const rt_default_profile = \"./profile\";\n",
+        'const char rt_default_exefs[] = "./exefs";\n'
+        'const char rt_default_romfs[] = "./romfs_packed";\n'
+        'const char rt_default_profile[] = "./profile";\n'
+        "const uint64_t rt_application_id = 0x0400245021d2c000ull;\n"
+        "const int rt_game_version = 0;\n"
+        f'const char rt_port_version[] = "{ver}";\n'
+        'const char rt_game_display_version[] = "1.0.2";\n'
+        'const char rt_game_short_name[] = "yatmb";\n'
+        'const char rt_game_display_name[] = "Yoshi and the Mysterious Book";\n',
         encoding="utf-8",
     )
 
@@ -1049,7 +1055,7 @@ def verify_appdir(appdir: Path, ver: str, work_dir: Path) -> None:
     shutil.rmtree(smoke_home, ignore_errors=True)
 
     # 5. Full synthetic C + libyatmbrt.a link gate using AppDir's own Clang + pruned Sniper sysroot
-    synthetic_link_gate(appdir, work_dir)
+    synthetic_link_gate(appdir, ver, work_dir)
     print("verify_appdir: ALL Pure-Rust Linux AppImage gates PASSED.")
 
 
