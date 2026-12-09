@@ -1279,9 +1279,15 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
                      (u64{insn.Bits(64, 8)} << 20) | (u64{insn.Bits(75, 1)} << 48));
                 break;
             }
-            if ((insn.words[2] & ~0x2ffU) != 0x078e0000 || (insn.words[1] & ~0xffU))
+            if ((insn.words[2] & ~0xaffU) != 0x078e0000 || (insn.words[1] & ~0xffU))
                 return fail(index, "native integer register multiply mode");
-            multiply_low(insn.Bits(24, 8), insn.Bits(32, 8), insn.Bits(64, 8), false);
+            u32 c = insn.Bits(64, 8);
+            if (insn.Bits(75, 1) && c != 255) {
+                emit(0x5c10000000000000ULL | predicate | 252 | (u64{255} << 8) | (u64{c} << 20) |
+                     (u64{1} << 48));
+                c = 252;
+            }
+            multiply_low(insn.Bits(24, 8), insn.Bits(32, 8), c, false);
             break;
         }
         case 0x2a5: { // UIMAD.WIDE.U32 UR(d):UR(d+1) = URa * URb + URc:UR(c+1)
@@ -4291,7 +4297,8 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             // a carry-in predicate (bits 87-89, negate 90). Uniform forms keep UPn in R239 bit 6-n.
             // A negated b (bit 63; the immediate form has none) is left to the carry forms below.
             if ((opcode == 0x210 || opcode == 0x810 || opcode == 0xa10) && insn.Bits(64, 8) == 255 &&
-                !insn.Bits(73, 1) && !insn.Bits(75, 2) && insn.Bits(84, 3) == 7 && insn.Bits(77, 4) == 15 &&
+                !insn.Bits(73, 1) && !insn.Bits(75, 2) && insn.Bits(84, 3) == 7 &&
+                (insn.Bits(77, 4) == 15 || (insn.Bits(74, 1) && insn.Bits(77, 4) == 7)) &&
                 !insn.Bits(72, 1) && (insn.Bits(81, 3) != 7 || insn.Bits(74, 1)) &&
                 (opcode == 0x810 || !insn.Bits(63, 1))) {
                 const bool carry_in = insn.Bits(74, 1) != 0;
@@ -4337,7 +4344,13 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
                 emit(0x5ca0000000000000ULL | predicate | 251 | (u64{252} << 8) | (u64{255} << 20) |
                      (u64{source} << 39) | (u64{insn.Bits(90, 1)} << 42));
                 if (rewritten_uniform && condition != 7) restore(mask);
-                emit(base(0x5c10000000000000ULL) | (u64{250} << 8) | (u64{251} << 20));
+                if (insn.Bits(77, 4) == 7) {
+                    // Second carry-in is PT (constant +1): R252 still holds 1 from mov_imm(252, 1).
+                    emit(0x5c10000000000000ULL | predicate | 250 | (u64{250} << 8) | (u64{251} << 20));
+                    emit(base(0x5c10000000000000ULL) | (u64{250} << 8) | (u64{252} << 20));
+                } else {
+                    emit(base(0x5c10000000000000ULL) | (u64{250} << 8) | (u64{251} << 20));
+                }
                 break;
             }
             if (!(insn.words[1] & ~(opcode == 0x210 ? 0xffU | 0x80000000U : 0xffffffffU)) &&
@@ -4387,12 +4400,14 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
                 break;
             }
             if (insn.Bits(74, 1) && !insn.Bits(72, 2)) {
-                // IADD3.X R, a, [~]b, [~]c, P: a + b + c and the carry predicate of a previous add.
-                // Carry outputs and a second carry input are not lowered (a + b + c + P can carry twice),
-                // nor the uniform form, whose carry is in R239. The modifiers of b and c (bits 63 and
-                // 75) are a bitwise NOT here: the + 1 of a negation comes in as the carry.
-                if (insn.Bits(81, 3) != 7 || insn.Bits(84, 3) != 7 || insn.Bits(77, 4) != 15 ||
-                    rewritten_uniform || (opcode == 0x210 && (insn.words[1] & ~0x800000ffU)))
+                // IADD3.X R, a, [~]b, [~]c, P[, Q]: a + b + c and up to two carry predicates (or PT for +1).
+                // Carry outputs are not lowered (a + b + c + P + Q can carry twice), nor the uniform form,
+                // whose carry is in R239. The modifiers of b and c (bits 63 and 75) are a bitwise NOT here:
+                // the + 1 of a negation comes in as the carry.
+                const u32 carry2 = insn.Bits(77, 4);
+                if (insn.Bits(81, 3) != 7 || insn.Bits(84, 3) != 7 ||
+                    rewritten_uniform || (opcode == 0x210 && (insn.words[1] & ~0x800000ffU)) ||
+                    (opcode == 0xa10 && !valid_cbuf()))
                     return fail(index, "native integer carry mode");
                 const u32 a = insn.Bits(24, 8);
                 u32 b = opcode == 0x210 ? insn.Bits(32, 8) : operand(1, false), c = insn.Bits(64, 8);
@@ -4409,6 +4424,10 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
                 emit(0x5c10000000000000ULL | predicate | 250 | (u64{a} << 8) | (u64{b} << 20));
                 emit(0x5c10000000000000ULL | predicate | 251 | (u64{250} << 8) | (u64{c} << 20));
                 carry_value(insn.Bits(87, 3), insn.Bits(90, 1));
+                if (carry2 != 15) {
+                    emit(0x5c10000000000000ULL | predicate | 251 | (u64{251} << 8) | (u64{253} << 20));
+                    carry_value(insn.Bits(77, 3), insn.Bits(80, 1));
+                }
                 emit(base(0x5c10000000000000ULL) | (u64{251} << 8) | (u64{253} << 20));
                 break;
             }

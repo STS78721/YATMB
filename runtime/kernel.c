@@ -356,21 +356,39 @@ static void ap_init(void) {
     if (g_ap) {
         RtModule m[16];
         int n = rt_linked_modules(m, 16);
-        uintptr_t lo = UINTPTR_MAX, hi = 0;
+        const uintptr_t host[] = {(uintptr_t)kern_ap_stub, (uintptr_t)kern_checkpoint, (uintptr_t)rt_svc,
+                                  (uintptr_t)rt_dispatch, (uintptr_t)rt_call};
+        uintptr_t hlo = UINTPTR_MAX, hhi = 0;
+        for (unsigned i = 0; i < sizeof host / sizeof *host; i++) {
+            if (host[i] < hlo) hlo = host[i];
+            if (host[i] > hhi) hhi = host[i];
+        }
+        // Ignore -Wl,--wrap=f_* host wrappers embedded in m[i].fns[] when computing the lifted code range.
+        uintptr_t lo_b = UINTPTR_MAX, hi_b = 0, lo_a = UINTPTR_MAX, hi_a = 0;
+        uint64_t cnt_b = 0, cnt_a = 0;
         for (int i = 0; i < n; i++)
             for (uint64_t k = 0; k < m[i].count; k++) {
                 uintptr_t f = (uintptr_t)m[i].fns[k];
-                if (f < lo) lo = f;
-                if (f > hi) hi = f;
+                if (!f) continue;
+                if (f < hlo) {
+                    if (f < lo_b) lo_b = f;
+                    if (f > hi_b) hi_b = f;
+                    cnt_b++;
+                } else if (f > hhi) {
+                    if (f < lo_a) lo_a = f;
+                    if (f > hi_a) hi_a = f;
+                    cnt_a++;
+                }
             }
-        const uintptr_t host[] = {(uintptr_t)kern_ap_stub, (uintptr_t)kern_checkpoint, (uintptr_t)rt_svc,
-                                  (uintptr_t)rt_dispatch, (uintptr_t)rt_call};
-        int bad = !n || lo >= hi;
+        uintptr_t lo = cnt_b >= cnt_a ? lo_b : lo_a;
+        uintptr_t hi = cnt_b >= cnt_a ? hi_b : hi_a;
+        int bad = !n || lo >= hi || (cnt_b + cnt_a == 0);
         for (unsigned i = 0; i < sizeof host / sizeof *host; i++) bad |= host[i] >= lo && host[i] <= hi;
         if (bad) {
             rt_log("kernel: asynchronous preemption off: the lifted code range %#llx-%#llx holds host code",
                    (unsigned long long)lo, (unsigned long long)hi);
             g_ap = 0;
+            g_ap_int = 0;
         } else {
             g_gen_lo = lo;
             g_gen_hi = hi;

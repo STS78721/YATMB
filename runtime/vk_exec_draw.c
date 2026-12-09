@@ -3440,9 +3440,7 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     static uint64_t oneshot_left_ns;
     int oneshot = -1, skip = pipe_skip_mode();   // -1: not looked up
     if (vs_wait || fs_wait || gs_wait || tcs_wait || tes_wait) {
-        int shadow_pass = ex->depth.image && ex->pass_ncolor <= 1 &&
-                          ex->depth.width == ex->depth.height && ex->depth.width >= 512;
-        if (!(oneshot = shadow_pass || !vk_exec_targets_recent(ex, skip >= 1)))
+        if (!(oneshot = !vk_exec_targets_recent(ex, skip >= 1)))
             return perf_count(PERF_CNT_SHADER_SKIP), 0;   // skipped until ready
         uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
         if (f != oneshot_frame) oneshot_frame = f, oneshot_left_ns = 150000000;
@@ -3489,9 +3487,9 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         wait_ms = (uint32_t)(oneshot_left_ns / 1000000);
         if (wait_ms > ONESHOT_WAIT_MS) wait_ms = ONESHOT_WAIT_MS;
         if (wait_ms) ot0 = kern_now_ns();
-    } else if (skip < 2 && ((count <= 6 && (uint64_t)sc.extent.width * sc.extent.height * 4 >= (uint64_t)ex->pass_w * ex->pass_h) || (ex->pass_ncolor == 0 && ex->pass_depth != VK_FORMAT_UNDEFINED))) {
+    } else if (skip < 2 && count <= 6 && (uint64_t)sc.extent.width * sc.extent.height * 4 >= (uint64_t)ex->pass_w * ex->pass_h) {
         uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
-        if (f != wait_frame) wait_frame = f, wait_left_ns = 300000000;
+        if (f != wait_frame) wait_frame = f, wait_left_ns = 40000000;
         wait_ms = (uint32_t)(wait_left_ns / 1000000);
         if (wait_ms) t0 = kern_now_ns();
     }

@@ -523,9 +523,6 @@ static int decode_into(Dec *d, Slot *s, const uint8_t *data, size_t size, int64_
 // Result nn::codec::video::Initialize(), Finalize(): nothing to open on the host
 static void ov_video_init(Cpu *c) { ret_x(c, 0); }
 static void ov_video_fini(Cpu *c) { ret_x(c, 0); }
-static void ov_aac_ctor(Cpu *c) { ret_x(c, arg_x(c, 0)); }
-static void ov_aac_zero(Cpu *c) { ret_x(c, 0); }
-static void ov_aac_value(Cpu *c) { ret_x(c, 0); }
 
 static void vp9_init(Cpu *c, uint64_t key, unsigned w, unsigned h, int av1, int vp8) {
     plat_mutex_lock(&lock);
@@ -1086,15 +1083,8 @@ static void ov_sp_make_from_nvrm(Cpu *c) {
 
 HOST_OVERRIDE("_ZN2nn5codec5video10InitializeEv", ov_video_init);
 HOST_OVERRIDE("_ZN2nn5codec5video8FinalizeEv", ov_video_fini);
-HOST_OVERRIDE("_ZN2nn5codec10AacDecoderC1Ev", ov_aac_ctor);
-HOST_OVERRIDE("_ZN2nn5codec10AacDecoderD1Ev", ov_aac_zero);
-HOST_OVERRIDE("_ZN2nn5codec18FinalizeAacDecoderEPNS0_14AacDecoderTypeE", ov_aac_zero);
-HOST_OVERRIDE("_ZN2nn5codec41InitializeAacDecoderForAnyTypeWithDownmixEPNS0_14AacDecoderTypeEiiPvm", ov_aac_zero);
-HOST_OVERRIDE("_ZN2nn5codec30InitializeAacDecoderForAnyTypeEPNS0_14AacDecoderTypeEiiPvm", ov_aac_zero);
-HOST_OVERRIDE("_ZN2nn5codec33GetAacDecoderMpeg4AudioObjectTypeEPKNS0_14AacDecoderTypeE", ov_aac_value);
-HOST_OVERRIDE("_ZN2nn5codec20DecodeAacInterleavedEPNS0_14AacDecoderTypeEPmPiPsmPKvm", ov_aac_zero);
-HOST_OVERRIDE("_ZN2nn5codec23GetAacDecoderSampleRateEPKNS0_14AacDecoderTypeE", ov_aac_value);
-HOST_OVERRIDE("_ZN2nn5codec25GetAacDecoderChannelCountEPKNS0_14AacDecoderTypeE", ov_aac_value);
+// Note: nn::codec::AacDecoder (FDK-AAC software decoder) is implemented directly in guest sdk;
+// do NOT stub it to zero or H.264/MP4 movies lose their AAC audio track.
 HOST_OVERRIDE("_ZN2nn5codec25MakeDecodeImagePreferenceEttNS0_24VideoDecoderOutputFormatENS0_15ImageTilingModeE",
               ov_make_image_preference);
 HOST_OVERRIDE("_ZN2nn5codec25MakeDecodeImagePreferenceEttNS0_24VideoDecoderOutputFormatENS0_9CodecModeE",

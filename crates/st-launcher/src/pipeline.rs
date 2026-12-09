@@ -1,0 +1,987 @@
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
+
+use crate::manifest::TitleManifest;
+
+#[derive(Debug, Clone)]
+pub struct InstallStatus {
+    pub exefs_ready: bool,
+    pub romfs_ready: bool,
+    pub game_built: bool,
+    pub game_needs_relink: bool,
+    pub shaders_ready: bool,
+    pub ini_exists: bool,
+    pub st_recomp_path: Option<PathBuf>,
+    pub expected_json_path: Option<PathBuf>,
+    pub xlate_id_short: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SyncReport {
+    pub translator_updated: bool,
+    pub stale_caches_cleared: usize,
+    pub files_synced: usize,
+    pub new_xlate_id_short: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PipelineProgress {
+    pub running: bool,
+    pub progress: f32,
+    pub stage: String,
+    pub last_error: Option<String>,
+    pub logs: Vec<String>,
+}
+
+impl Default for PipelineProgress {
+    fn default() -> Self {
+        Self {
+            running: false,
+            progress: 0.0,
+            stage: "Idle".to_owned(),
+            last_error: None,
+            logs: Vec::new(),
+        }
+    }
+}
+
+pub type SharedProgress = Arc<Mutex<PipelineProgress>>;
+
+fn push_log(prog: &SharedProgress, line: impl Into<String>) {
+    if let Ok(mut p) = prog.lock() {
+        p.logs.push(line.into());
+        if p.logs.len() > 2000 {
+            let drain = p.logs.len() - 2000;
+            p.logs.drain(..drain);
+        }
+    }
+}
+
+fn set_stage(prog: &SharedProgress, stage: impl Into<String>, progress: f32) {
+    let stage = stage.into();
+    if let Ok(mut p) = prog.lock() {
+        p.stage = stage.clone();
+        p.progress = progress.clamp(0.0, 1.0);
+    }
+    push_log(prog, format!("==> {stage}"));
+}
+
+pub fn find_st_recomp(root: &Path, bundle_dir: &Path) -> Option<PathBuf> {
+    let exe = if cfg!(windows) {
+        "st-recomp.exe"
+    } else {
+        "st-recomp"
+    };
+    let mut cands = vec![
+        root.join(exe),
+        root.join("bin").join(exe),
+        bundle_dir.join(exe),
+        bundle_dir.join("bin").join(exe),
+    ];
+    if let Ok(cur_exe) = std::env::current_exe()
+        && let Some(dir) = cur_exe.parent()
+    {
+        cands.push(dir.join(exe));
+        cands.push(dir.join("bin").join(exe));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        cands.push(cwd.join("target").join("release").join(exe));
+        cands.push(cwd.join("bin").join(exe));
+    }
+    cands.into_iter().find(|p| p.is_file())
+}
+
+pub fn find_expected_json(
+    manifest: &TitleManifest,
+    root: &Path,
+    bundle_dir: &Path,
+) -> Option<PathBuf> {
+    let rel = Path::new(&manifest.expected_json);
+    if rel.is_absolute() && rel.is_file() {
+        return Some(rel.to_path_buf());
+    }
+    let cands = [
+        root.join(rel),
+        bundle_dir.join(rel),
+        root.join("tools").join("data").join(rel.file_name().unwrap_or_default()),
+        bundle_dir
+            .join("tools")
+            .join("data")
+            .join(rel.file_name().unwrap_or_default()),
+    ];
+    cands.into_iter().find(|p| p.is_file())
+}
+
+pub fn compute_expected_build_stamp(manifest: &TitleManifest, bundle_dir: &Path) -> String {
+    let rt_lib = bundle_dir.join(&manifest.runtime_lib);
+    let lib_tag = if let Ok(bytes) = fs::read(&rt_lib) {
+        let hex = hex::encode(Sha256::digest(&bytes));
+        hex[..16].to_owned()
+    } else {
+        "missing".to_owned()
+    };
+    format!(
+        "{}|{}|{}",
+        manifest.port_version,
+        lib_tag,
+        manifest.modules.join(",")
+    )
+}
+
+/// Keeps root runtime artifacts (`ns2_xlate.exe`, `ns2_xlate.id`, DLLs, Roboto font) synced with `bin/`
+/// so upgrading from 0.1.x / 0.2.0 / Alpha-1g automatically upgrades the Pure-Rust SM86 shader compiler
+/// and clears stale pipeline caches without touching saves, `.ini`, dumps, or mods.
+pub fn sync_runtime_assets(
+    _manifest: &TitleManifest,
+    root: &Path,
+    bundle_dir: &Path,
+) -> Result<SyncReport> {
+    let mut rep = SyncReport::default();
+    let bin_dir = bundle_dir.join("bin");
+    if !bin_dir.is_dir() {
+        return Ok(rep);
+    }
+
+    let xlate_name = if cfg!(windows) {
+        "ns2_xlate.exe"
+    } else {
+        "ns2_xlate"
+    };
+    let src_xlate = bin_dir.join(xlate_name);
+    let src_id = bin_dir.join("ns2_xlate.id");
+
+    if src_xlate.is_file() && src_id.is_file() {
+        let want_id = fs::read_to_string(&src_id)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let want_short = want_id.chars().take(16).collect::<String>();
+        rep.new_xlate_id_short = want_short.clone();
+
+        let dst_xlate = root.join(xlate_name);
+        let dst_id = root.join("ns2_xlate.id");
+        let cur_id = fs::read_to_string(&dst_id)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let legacy_dkb_xlate = root.join("dkb_xlate.exe");
+        let legacy_dkb_id = root.join("dkb_xlate.id");
+
+        let need_xlate_sync = !dst_xlate.is_file()
+            || cur_id != want_id
+            || legacy_dkb_xlate.is_file()
+            || legacy_dkb_id.is_file();
+
+        if need_xlate_sync {
+            let _ = fs::remove_file(&dst_xlate);
+            let _ = fs::copy(&src_xlate, &dst_xlate);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&dst_xlate, fs::Permissions::from_mode(0o755));
+            }
+            let _ = fs::copy(&src_id, &dst_id);
+            let _ = fs::remove_file(&legacy_dkb_xlate);
+            let _ = fs::remove_file(&legacy_dkb_id);
+            rep.translator_updated = true;
+            rep.files_synced += 2;
+
+            // Clear stale translator-keyed caches when translator ID changed (never touch saves/ini/dumps).
+            if !cur_id.is_empty() && cur_id != want_id || legacy_dkb_xlate.is_file() {
+                for stale in [
+                    "pipeline-cache.bin",
+                    "pipeline-keys.bin",
+                    "shader-prepared.bin",
+                    "seed-programs.bin",
+                    "seed-answers.bin",
+                ] {
+                    if fs::remove_file(root.join(stale)).is_ok() {
+                        rep.stale_caches_cleared += 1;
+                    }
+                }
+                let sc_dir = root.join("shader-cache");
+                if sc_dir.is_dir() && !want_short.is_empty() {
+                    if let Ok(entries) = fs::read_dir(&sc_dir) {
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            if path.is_file() {
+                                let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                                if fname.ends_with(".spv") && !fname.contains(&want_short) {
+                                    if fs::remove_file(&path).is_ok() {
+                                        rep.stale_caches_cleared += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Sync runtime DLLs / shared libraries & font if missing or size differs
+    for extra in [
+        "SDL3.dll",
+        "libopus-0.dll",
+        "libiconv-2.dll",
+        "libSDL3.so.0",
+        "libavcodec.so.61",
+        "libavutil.so.59",
+        "Roboto-Medium.ttf",
+        "LICENSE-Roboto.txt",
+    ] {
+        let src = bin_dir.join(extra);
+        let dst = root.join(extra);
+        if src.is_file() {
+            let need_copy = match (fs::metadata(&src), fs::metadata(&dst)) {
+                (Ok(sm), Ok(dm)) => sm.len() != dm.len(),
+                (Ok(_), Err(_)) => true,
+                _ => false,
+            };
+            if need_copy {
+                let _ = fs::remove_file(&dst);
+                if fs::copy(&src, &dst).is_ok() {
+                    rep.files_synced += 1;
+                }
+            }
+        }
+    }
+
+    Ok(rep)
+}
+
+pub fn inspect_install_status(
+    manifest: &TitleManifest,
+    root: &Path,
+    bundle_dir: &Path,
+) -> InstallStatus {
+    let exe_name = manifest.platform_exe_name();
+    let game_exe_path = root.join(&exe_name);
+    let game_built = game_exe_path.is_file();
+
+    let exefs_dir = root.join("exefs");
+    let exefs_ready = exefs_dir.join("main").is_file()
+        && manifest
+            .modules
+            .iter()
+            .all(|m| exefs_dir.join(m).is_file());
+
+    let romfs_packed = root.join("romfs_packed");
+    let romfs_ready = (romfs_packed.join("romfs.bin").is_file()
+        && romfs_packed.join("index.json").is_file())
+        || (root.join("romfs").join("romfs.bin").is_file() && root.join("romfs-index.bin").is_file())
+        || root.join("romfs").is_dir();
+
+    let expected_stamp = compute_expected_build_stamp(manifest, bundle_dir);
+    let cur_stamp = fs::read_to_string(root.join(".st-build-stamp"))
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let game_needs_relink = game_built && exefs_ready && romfs_ready && cur_stamp != expected_stamp;
+
+    let shader_cache_dir = root.join("shader-cache");
+    let has_shader_cache_files = shader_cache_dir
+        .read_dir()
+        .ok()
+        .map(|mut d| d.next().is_some())
+        .unwrap_or(false);
+    let shaders_ready = root.join("pipeline-cache.bin").is_file()
+        || root.join("shader-answers.bin").is_file()
+        || has_shader_cache_files;
+
+    let ini_exists = root.join(&manifest.ini_name).is_file();
+    let st_recomp_path = find_st_recomp(root, bundle_dir);
+    let expected_json_path = find_expected_json(manifest, root, bundle_dir);
+    let xlate_id_short = fs::read_to_string(root.join("ns2_xlate.id"))
+        .or_else(|_| fs::read_to_string(bundle_dir.join("bin").join("ns2_xlate.id")))
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(16)
+        .collect();
+
+    InstallStatus {
+        exefs_ready,
+        romfs_ready,
+        game_built,
+        game_needs_relink,
+        shaders_ready,
+        ini_exists,
+        st_recomp_path,
+        expected_json_path,
+        xlate_id_short,
+    }
+}
+
+fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn run_streaming_command(
+    cmd_path: &Path,
+    args: &[String],
+    cwd: &Path,
+    env_extra: &[(&str, String)],
+    prog: &SharedProgress,
+) -> Result<()> {
+    run_streaming_command_watched(cmd_path, args, cwd, env_extra, prog, 300)
+}
+
+fn run_streaming_command_watched(
+    cmd_path: &Path,
+    args: &[String],
+    cwd: &Path,
+    env_extra: &[(&str, String)],
+    prog: &SharedProgress,
+    idle_watchdog_secs: u64,
+) -> Result<()> {
+    push_log(
+        prog,
+        format!("$ {} {}", cmd_path.display(), args.join(" ")),
+    );
+    let mut cmd = Command::new(cmd_path);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env_extra {
+        cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to launch {}", cmd_path.display()))?;
+    let pid = child.id();
+
+    let start = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let p_out = Arc::clone(prog);
+    let act_out = Arc::clone(&last_activity_ms);
+    let t_out = thread::spawn(move || {
+        if let Some(s) = stdout {
+            for line in BufReader::new(s).lines().map_while(Result::ok) {
+                act_out.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                push_log(&p_out, line);
+            }
+        }
+    });
+
+    let p_err = Arc::clone(prog);
+    let act_err = Arc::clone(&last_activity_ms);
+    let t_err = thread::spawn(move || {
+        if let Some(s) = stderr {
+            for line in BufReader::new(s).lines().map_while(Result::ok) {
+                act_err.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                push_log(&p_err, line);
+            }
+        }
+    });
+
+    let idle_ms = idle_watchdog_secs.saturating_mul(1000);
+    let status = loop {
+        if let Some(st) = child.try_wait().context("failed polling subprocess")? {
+            break st;
+        }
+        if idle_ms > 0 {
+            let elapsed = start.elapsed().as_millis() as u64;
+            let last = last_activity_ms.load(Ordering::Relaxed);
+            if elapsed.saturating_sub(last) > idle_ms {
+                push_log(
+                    prog,
+                    format!(
+                        "WATCHDOG: {} (pid {pid}) stalled with no output for > {idle_watchdog_secs}s — terminating process tree",
+                        cmd_path.display()
+                    ),
+                );
+                kill_process_tree(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = t_out.join();
+                let _ = t_err.join();
+                bail!(
+                    "{} stalled with no output for > {idle_watchdog_secs}s and was terminated by watchdog",
+                    cmd_path.display()
+                );
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let _ = t_out.join();
+    let _ = t_err.join();
+
+    if !status.success() {
+        bail!(
+            "{} exited with code {:?}",
+            cmd_path.display(),
+            status.code()
+        );
+    }
+    Ok(())
+}
+
+pub fn spawn_setup_pipeline(
+    manifest: TitleManifest,
+    root: PathBuf,
+    bundle_dir: PathBuf,
+    dump_source: PathBuf,
+    prog: SharedProgress,
+) {
+    if let Ok(mut p) = prog.lock() {
+        if p.running {
+            return;
+        }
+        p.running = true;
+        p.progress = 0.02;
+        p.last_error = None;
+        p.stage = "Starting setup pipeline...".to_owned();
+        p.logs.clear();
+    }
+
+    thread::spawn(move || {
+        let res = run_setup_pipeline_inner(&manifest, &root, &bundle_dir, &dump_source, &prog);
+        if let Ok(mut p) = prog.lock() {
+            p.running = false;
+            match res {
+                Ok(()) => {
+                    p.progress = 1.0;
+                    p.stage = format!("Ready! {} built cleanly.", manifest.platform_exe_name());
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    p.last_error = Some(msg.clone());
+                    p.stage = format!("Failed: {msg}");
+                    p.logs.push(format!("ERROR: {msg}"));
+                }
+            }
+        }
+    });
+}
+
+fn run_setup_pipeline_inner(
+    manifest: &TitleManifest,
+    root: &Path,
+    bundle_dir: &Path,
+    dump_source: &Path,
+    prog: &SharedProgress,
+) -> Result<()> {
+    let st_recomp = find_st_recomp(root, bundle_dir)
+        .context("st-recomp executable not found beside launcher or in bin/")?;
+    let expected = find_expected_json(manifest, root, bundle_dir)
+        .with_context(|| format!("missing expected manifest {}", manifest.expected_json))?;
+    manifest.verify_expected_parity(&expected)?;
+
+    let exefs_dir = root.join("exefs");
+    let romfs_raw = root.join("romfs");
+    let romfs_packed = root.join("romfs_packed");
+
+    // Step 1: Extract .nup or locate dump ExeFS/RomFS
+    let (src_exefs, src_romfs) = if dump_source
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("nup"))
+        .unwrap_or(false)
+    {
+        set_stage(prog, "1/5 Extracting .nup dump (ExeFS + RomFS + DLC/Upgrade Packs)...", 0.12);
+        let extract_out = root.join("work").join("nup-extracted");
+        fs::create_dir_all(&extract_out)?;
+        let mut nup_args = vec![
+            "extract-nup".to_owned(),
+            dump_source.display().to_string(),
+            "--out".to_owned(),
+            extract_out.display().to_string(),
+            "--overlay-update".to_owned(),
+            "--extract-aoc-to".to_owned(),
+            root.display().to_string(),
+        ];
+        if !manifest.title_id.trim().is_empty() {
+            nup_args.push("--title-id".to_owned());
+            nup_args.push(manifest.title_id.trim().to_owned());
+        }
+        run_streaming_command(
+            &st_recomp,
+            &nup_args,
+            root,
+            &[],
+            prog,
+        )?;
+        (extract_out.join("exefs"), extract_out.join("romfs"))
+    } else if dump_source.join("exefs").is_dir() && dump_source.join("romfs_packed").is_dir() {
+        (dump_source.join("exefs"), dump_source.join("romfs_packed"))
+    } else if dump_source.join("exefs").is_dir() && dump_source.join("romfs").is_dir() {
+        (dump_source.join("exefs"), dump_source.join("romfs"))
+    } else if dump_source.join("main").is_file() {
+        let sibling_romfs = dump_source
+            .parent()
+            .map(|p| p.join("romfs"))
+            .unwrap_or_else(|| romfs_raw.clone());
+        (dump_source.to_path_buf(), sibling_romfs)
+    } else {
+        bail!(
+            "Could not find ExeFS/RomFS in {}. Select a .nup file or a dump folder containing exefs/ and romfs/.",
+            dump_source.display()
+        );
+    };
+
+    // Step 2: Verify ExeFS hashes
+    set_stage(prog, "2/5 Verifying ExeFS SHA-256 hashes...", 0.25);
+    run_streaming_command(
+        &st_recomp,
+        &[
+            "verify-exefs".to_owned(),
+            "--exefs".to_owned(),
+            src_exefs.display().to_string(),
+            "--expected".to_owned(),
+            expected.display().to_string(),
+        ],
+        root,
+        &[],
+        prog,
+    )?;
+
+    // Copy verified ExeFS into install root/exefs if distinct
+    if src_exefs != exefs_dir {
+        fs::create_dir_all(&exefs_dir)?;
+        for entry in fs::read_dir(&src_exefs)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                fs::copy(entry.path(), exefs_dir.join(entry.file_name()))?;
+            }
+        }
+    }
+
+    // If setting up from an extracted folder dump, also copy any pre-packed aoc-* packs (e.g. BotW Upgrade Pack aoc-3)
+    for cand_root in [
+        dump_source.to_path_buf(),
+        dump_source.join("playtest"),
+        src_exefs
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| dump_source.to_path_buf()),
+    ] {
+        if cand_root == root || !cand_root.is_dir() {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&cand_root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if !name_str.starts_with("aoc-") || !entry.path().is_dir() {
+                    continue;
+                }
+                let src_dir = entry.path();
+                let src_img = src_dir.join("romfs.bin");
+                let src_idx = src_dir.join("aoc-index.bin");
+                if !src_img.is_file() || !src_idx.is_file() {
+                    continue;
+                }
+                let dst_dir = root.join(&name);
+                let dst_img = dst_dir.join("romfs.bin");
+                let dst_idx = dst_dir.join("aoc-index.bin");
+                let already_ok = fs::metadata(&dst_img).ok().map(|m| m.len())
+                    == fs::metadata(&src_img).ok().map(|m| m.len())
+                    && dst_idx.is_file();
+                if !already_ok {
+                    push_log(prog, format!("Copying add-on pack {name_str}..."));
+                    fs::create_dir_all(&dst_dir)?;
+                    fs::copy(&src_idx, &dst_idx)?;
+                    fs::copy(&src_img, &dst_img)?;
+                }
+            }
+        }
+    }
+
+    // Step 3: Resolve or pack RomFS (supports romfs_packed/, Alpha-1g romfs/romfs.bin + romfs-index.bin, or loose romfs/)
+    let effective_romfs = if romfs_packed.join("romfs.bin").is_file()
+        && romfs_packed.join("index.json").is_file()
+    {
+        push_log(
+            prog,
+            format!("Reusing packed RomFS at {}", romfs_packed.display()),
+        );
+        romfs_packed.clone()
+    } else if src_romfs.join("romfs.bin").is_file() && src_romfs.join("index.json").is_file() {
+        push_log(
+            prog,
+            format!("Using pre-packed RomFS at {}", src_romfs.display()),
+        );
+        src_romfs.clone()
+    } else if src_romfs.join("romfs.bin").is_file()
+        && (root.join("romfs-index.bin").is_file() || src_romfs.join("romfs-index.bin").is_file())
+    {
+        push_log(
+            prog,
+            format!(
+                "Reusing existing packed RomFS + romfs-index.bin at {}",
+                src_romfs.display()
+            ),
+        );
+        src_romfs.clone()
+    } else {
+        set_stage(prog, "3/5 Packing RomFS image...", 0.42);
+        run_streaming_command(
+            &st_recomp,
+            &[
+                "pack-romfs".to_owned(),
+                "--dir".to_owned(),
+                src_romfs.display().to_string(),
+                "--out".to_owned(),
+                romfs_packed.display().to_string(),
+            ],
+            root,
+            &[],
+            prog,
+        )?;
+        romfs_packed.clone()
+    };
+
+    // Step 4: Lift ARM64 -> C
+    let gen_dir = root.join("work").join("generated").join(&manifest.id);
+    let build_out = root.join("work").join("build").join(&manifest.id);
+    fs::create_dir_all(&gen_dir)?;
+    fs::create_dir_all(&build_out)?;
+
+    set_stage(prog, "4/5 Lifting ARM64 modules to native C...", 0.60);
+    let mut lift_args = vec![
+        "lift".to_owned(),
+        "--exefs".to_owned(),
+        exefs_dir.display().to_string(),
+        "--out".to_owned(),
+        gen_dir.display().to_string(),
+        "--modules".to_owned(),
+        manifest.modules.join(","),
+    ];
+    let patches = bundle_dir.join(&manifest.patches_file);
+    if patches.is_file() {
+        lift_args.push("--patches".to_owned());
+        lift_args.push(patches.display().to_string());
+    }
+    run_streaming_command(&st_recomp, &lift_args, root, &[], prog)?;
+
+    // Step 5: Compile & link via st-recomp build
+    set_stage(
+        prog,
+        format!("5/5 Compiling & linking {}...", manifest.platform_exe_name()),
+        0.78,
+    );
+    let ninja = if cfg!(windows) {
+        bundle_dir.join("bin").join("ninja.exe")
+    } else {
+        bundle_dir.join("bin").join("ninja")
+    };
+    let build_args = vec![
+        "build".to_owned(),
+        "--gen-dir".to_owned(),
+        gen_dir.display().to_string(),
+        "--out".to_owned(),
+        build_out.display().to_string(),
+        "--exefs".to_owned(),
+        exefs_dir.display().to_string(),
+        "--romfs".to_owned(),
+        effective_romfs.display().to_string(),
+        "--profile".to_owned(),
+        root.join("profile").display().to_string(),
+        "--expected".to_owned(),
+        expected.display().to_string(),
+        "--runtime".to_owned(),
+        bundle_dir.join("runtime").display().to_string(),
+        "--runtime-lib".to_owned(),
+        bundle_dir.join(&manifest.runtime_lib).display().to_string(),
+        "--toolchain".to_owned(),
+        bundle_dir.join("llvm").display().to_string(),
+        "--deps".to_owned(),
+        bundle_dir.join("runtime").join("deps").display().to_string(),
+        "--bin".to_owned(),
+        bundle_dir.join("bin").display().to_string(),
+        "--ninja".to_owned(),
+        ninja.display().to_string(),
+        "--modules".to_owned(),
+        manifest.modules.join(","),
+        "--port-version".to_owned(),
+        manifest.port_version.clone(),
+    ];
+    run_streaming_command(&st_recomp, &build_args, root, &[], prog)?;
+
+    // Stage built executable & runtime support files into root
+    let exe_name = manifest.platform_exe_name();
+    let built_exe = build_out.join(&exe_name);
+    if built_exe.is_file() {
+        let dst_exe = root.join(&exe_name);
+        let _ = fs::remove_file(&dst_exe);
+        fs::copy(&built_exe, &dst_exe)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dst_exe, fs::Permissions::from_mode(0o755));
+        }
+    }
+    for extra in [
+        "romfs-index.bin",
+        if cfg!(windows) { "ns2_xlate.exe" } else { "ns2_xlate" },
+        "ns2_xlate.id",
+        "Roboto-Medium.ttf",
+        "LICENSE-Roboto.txt",
+        "SDL3.dll",
+        "libopus-0.dll",
+        "libiconv-2.dll",
+        "libSDL3.so.0",
+        "libavcodec.so.61",
+        "libavutil.so.59",
+    ] {
+        let src = build_out.join(extra);
+        if src.is_file() {
+            let dst = root.join(extra);
+            let _ = fs::remove_file(&dst);
+            if fs::copy(&src, &dst).is_ok() {
+                #[cfg(unix)]
+                if extra == "ns2_xlate" {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+    }
+    let _ = sync_runtime_assets(manifest, root, bundle_dir);
+    let stamp = compute_expected_build_stamp(manifest, bundle_dir);
+    let _ = fs::write(root.join(".st-build-stamp"), format!("{stamp}\n"));
+
+    Ok(())
+}
+
+/// Fast 1-click relink using existing `exefs/` + `romfs_packed/` (or `romfs/romfs.bin`) in `root`.
+/// Ideal after upgrading the launcher/runtime to a new version (0.1.x / 0.2.0 / Alpha-1g -> 0.3.0).
+pub fn spawn_relink_pipeline(
+    manifest: TitleManifest,
+    root: PathBuf,
+    bundle_dir: PathBuf,
+    prog: SharedProgress,
+) {
+    spawn_setup_pipeline(manifest, root.clone(), bundle_dir, root, prog);
+}
+
+pub fn spawn_prewarm_shaders(
+    manifest: TitleManifest,
+    root: PathBuf,
+    bundle_dir: PathBuf,
+    prog: SharedProgress,
+) {
+    if let Ok(mut p) = prog.lock() {
+        if p.running {
+            return;
+        }
+        p.running = true;
+        p.progress = 0.05;
+        p.last_error = None;
+        p.stage = "Pre-warming shader cache...".to_owned();
+        p.logs.clear();
+    }
+
+    thread::spawn(move || {
+        let res = run_prewarm_inner(&manifest, &root, &bundle_dir, &prog);
+        if let Ok(mut p) = prog.lock() {
+            p.running = false;
+            match res {
+                Ok(()) => {
+                    p.progress = 1.0;
+                    p.stage = "Shader cache pre-warmed and ready!".to_owned();
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    p.last_error = Some(msg.clone());
+                    p.stage = format!("Shader pre-warm finished with note: {msg}");
+                    p.logs.push(format!("NOTE: {msg}"));
+                }
+            }
+        }
+    });
+}
+
+fn run_prewarm_inner(
+    manifest: &TitleManifest,
+    root: &Path,
+    bundle_dir: &Path,
+    prog: &SharedProgress,
+) -> Result<()> {
+    let exe = root.join(manifest.platform_exe_name());
+    if !exe.is_file() {
+        bail!(
+            "{} is not built yet. Run Setup / Build first.",
+            manifest.platform_exe_name()
+        );
+    }
+
+    let romfs = if root.join("romfs_packed").is_dir() {
+        root.join("romfs_packed")
+    } else {
+        root.join("romfs")
+    };
+    let sh = &manifest.shaders;
+
+    if let Some(st_recomp) = find_st_recomp(root, bundle_dir) {
+        set_stage(
+            prog,
+            format!(
+                "Scanning & precompiling shaders in safe batches ({} per batch, watchdog {}s)...",
+                sh.batch_size, sh.idle_timeout_secs
+            ),
+            0.35,
+        );
+        let mut args = vec![
+            "prewarm-shaders".to_owned(),
+            "--romfs".to_owned(),
+            romfs.display().to_string(),
+            "--build-dir".to_owned(),
+            root.display().to_string(),
+            "--exe".to_owned(),
+            exe.display().to_string(),
+            "--batch-size".to_owned(),
+            sh.batch_size.to_string(),
+            "--idle-timeout".to_owned(),
+            sh.idle_timeout_secs.to_string(),
+            "--batch-timeout".to_owned(),
+            sh.batch_timeout_secs.to_string(),
+        ];
+        if sh.separate_samplers {
+            args.push("--separate-samplers".to_owned());
+        }
+        if sh.no_iostore {
+            args.push("--no-iostore".to_owned());
+        }
+        if let Some(max_bytes) = sh.max_code_bytes {
+            args.push("--max-code-bytes".to_owned());
+            args.push(max_bytes.to_string());
+        }
+        if sh.skip_stalled_batches {
+            args.push("--skip-stalled-batches".to_owned());
+        }
+        let exefs = root.join("exefs");
+        if exefs.is_dir() {
+            args.push("--exefs".to_owned());
+            args.push(exefs.display().to_string());
+        }
+        // Outer launcher watchdog slightly above inner batch timeout
+        let outer_watchdog = sh.batch_timeout_secs.saturating_add(60).max(120);
+        run_streaming_command_watched(&st_recomp, &args, root, &[], prog, outer_watchdog)?;
+        return Ok(());
+    }
+
+    // Fallback when st-recomp is unavailable: run game --prepare-shaders with hard idle watchdog
+    set_stage(
+        prog,
+        format!(
+            "Building Vulkan pipeline cache ({} --prepare-shaders)...",
+            manifest.platform_exe_name()
+        ),
+        0.65,
+    );
+    let prefix = manifest.env_prefix_resolved();
+    let env_extra = [
+        (format!("{prefix}_VOLUME"), "0".to_owned()),
+        (format!("{prefix}_FULLSCREEN"), "0".to_owned()),
+        (format!("{prefix}_WINDOW_SIZE"), "1280x720".to_owned()),
+    ];
+    let env_refs: Vec<(&str, String)> = env_extra
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    run_streaming_command_watched(
+        &exe,
+        &["--prepare-shaders".to_owned()],
+        root,
+        &env_refs,
+        prog,
+        sh.idle_timeout_secs.max(45),
+    )?;
+    Ok(())
+}
+
+pub fn launch_game_process(
+    manifest: &TitleManifest,
+    root: &Path,
+    bundle_dir: &Path,
+) -> Result<()> {
+    let _ = sync_runtime_assets(manifest, root, bundle_dir);
+    let exe = root.join(manifest.platform_exe_name());
+    if !exe.is_file() {
+        bail!(
+            "{} not found in {}. Complete Setup / Build first.",
+            manifest.platform_exe_name(),
+            root.display()
+        );
+    }
+    let mut cmd = Command::new(&exe);
+    cmd.current_dir(root);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&exe, fs::Permissions::from_mode(0o755));
+        let prev = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+        let next = if prev.is_empty() {
+            root.display().to_string()
+        } else {
+            format!("{}:{prev}", root.display())
+        };
+        cmd.env("LD_LIBRARY_PATH", next);
+    }
+    cmd.spawn()
+        .with_context(|| format!("failed to launch {}", exe.display()))?;
+    Ok(())
+}
+
+pub fn open_folder_native(path: &Path) {
+    let _ = fs::create_dir_all(path);
+    #[cfg(windows)]
+    {
+        let _ = Command::new("explorer.exe").arg(path).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open").arg(path).spawn();
+    }
+}

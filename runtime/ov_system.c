@@ -1175,11 +1175,129 @@ static void ov_sock_gai_str(Cpu *c) {
 }
 static void ov_sock_htonl(Cpu *c) { ret_x(c, __builtin_bswap32((uint32_t)arg_x(c, 0))); }
 static void ov_sock_htons(Cpu *c) { ret_x(c, __builtin_bswap16((uint16_t)arg_x(c, 0))); }
-static void ov_sock_eventfd(Cpu *c) { ret_x(c, 100); }
+typedef struct {
+    int used;
+    uint64_t val;
+} SockEventFd;
+#define SOCK_EFD_BASE 100
+#define SOCK_EFD_MAX 32
+static SockEventFd sock_efds[SOCK_EFD_MAX];
+static PlatMutex sock_efd_lock = PLAT_MUTEX_INIT;
+static PlatCond sock_efd_cv = PLAT_COND_INIT;
+
+static void ov_sock_eventfd(Cpu *c) {
+    uint64_t initval = arg_x(c, 0);
+    int fd = -1;
+    plat_mutex_lock(&sock_efd_lock);
+    for (int i = 0; i < SOCK_EFD_MAX; i++) {
+        if (!sock_efds[i].used) {
+            sock_efds[i].used = 1;
+            sock_efds[i].val = initval;
+            fd = SOCK_EFD_BASE + i;
+            break;
+        }
+    }
+    plat_mutex_unlock(&sock_efd_lock);
+    if (fd < 0) { sock_errno = 24; ret_x(c, (uint64_t)(int64_t)-1); return; }
+    ret_x(c, (uint64_t)fd);
+}
 static void ov_sock_eventfd_rw(Cpu *c) {
+    int fd = (int)arg_x(c, 0);
     uint64_t *out = arg_p(c, 1);
+    int idx = fd - SOCK_EFD_BASE;
+    if (idx >= 0 && idx < SOCK_EFD_MAX) {
+        plat_mutex_lock(&sock_efd_lock);
+        uint64_t v = sock_efds[idx].used ? sock_efds[idx].val : 0;
+        if (v > 0) {
+            sock_efds[idx].val = 0;
+            plat_mutex_unlock(&sock_efd_lock);
+            if (out) *out = v;
+            ret_x(c, 0);
+            return;
+        }
+        plat_mutex_unlock(&sock_efd_lock);
+        sock_errno = 11;   // EAGAIN
+        ret_x(c, (uint64_t)(int64_t)-1);
+        return;
+    }
     if (out) *out = 1;
     ret_x(c, 0);
+}
+static void ov_sock_eventfd_write(Cpu *c) {
+    int fd = (int)arg_x(c, 0);
+    uint64_t v = arg_x(c, 1);
+    int idx = fd - SOCK_EFD_BASE;
+    if (idx >= 0 && idx < SOCK_EFD_MAX) {
+        plat_mutex_lock(&sock_efd_lock);
+        if (sock_efds[idx].used) {
+            sock_efds[idx].val += v ? v : 1;
+            plat_cond_broadcast(&sock_efd_cv);
+        }
+        plat_mutex_unlock(&sock_efd_lock);
+    }
+    ret_x(c, 0);
+}
+static void ov_sock_close(Cpu *c) {
+    int fd = (int)arg_x(c, 0);
+    int idx = fd - SOCK_EFD_BASE;
+    if (idx >= 0 && idx < SOCK_EFD_MAX) {
+        plat_mutex_lock(&sock_efd_lock);
+        sock_efds[idx].used = 0;
+        sock_efds[idx].val = 0;
+        plat_cond_broadcast(&sock_efd_cv);
+        plat_mutex_unlock(&sock_efd_lock);
+    }
+    ret_x(c, 0);
+}
+typedef struct { int32_t fd; int16_t events; int16_t revents; } SockPollFd;
+static int sock_poll_check(SockPollFd *fds, uint64_t nfds, int *has_efd) {
+    int ready = 0;
+    *has_efd = 0;
+    if (!fds || !nfds) return 0;
+    for (uint64_t i = 0; i < nfds; i++) {
+        fds[i].revents = 0;
+        int idx = fds[i].fd - SOCK_EFD_BASE;
+        if (idx >= 0 && idx < SOCK_EFD_MAX && sock_efds[idx].used) {
+            *has_efd = 1;
+            if ((fds[i].events & 0x0001) && sock_efds[idx].val > 0) {
+                fds[i].revents = 0x0001;   // POLLIN
+                ready++;
+            }
+        }
+    }
+    return ready;
+}
+static void ov_sock_poll(Cpu *c) {
+    SockPollFd *fds = arg_p(c, 0);
+    uint64_t nfds = arg_x(c, 1);
+    int32_t timeout_ms = (int32_t)arg_x(c, 2);
+    if (nfds > 1024) nfds = 1024;
+    plat_mutex_lock(&sock_efd_lock);
+    int has_efd = 0;
+    int ready = sock_poll_check(fds, nfds, &has_efd);
+    if (ready > 0 || timeout_ms == 0) {
+        plat_mutex_unlock(&sock_efd_lock);
+        ret_x(c, (uint64_t)ready);
+        return;
+    }
+    plat_mutex_unlock(&sock_efd_lock);
+    int away = kern_core_away();
+    uint64_t ms = timeout_ms < 0 ? (has_efd ? 100u : 50u) : (uint64_t)timeout_ms;
+    if (ms > 1000u) ms = 1000u;
+    uint64_t deadline = kern_now_ns() + ms * 1000000ull;
+    plat_mutex_lock(&sock_efd_lock);
+    for (;;) {
+        ready = sock_poll_check(fds, nfds, &has_efd);
+        if (ready > 0) break;
+        uint64_t now = kern_now_ns();
+        if (now >= deadline) break;
+        uint32_t rem = (uint32_t)((deadline - now + 999999ull) / 1000000ull);
+        if (!rem) rem = 1;
+        plat_cond_wait_ms(&sock_efd_cv, &sock_efd_lock, rem);
+    }
+    plat_mutex_unlock(&sock_efd_lock);
+    kern_core_back(&away);
+    ret_x(c, (uint64_t)ready);
 }
 
 // ==== registration
@@ -1360,10 +1478,15 @@ HOST_OVERRIDE("_ZN2nn6socket13IsInitializedEv", ov_ret_one);
 HOST_OVERRIDE("_ZN2nn6socket10SetSockOptEiNS0_5LevelENS0_6OptionEPKvj", ov_sock_fail);
 HOST_OVERRIDE("_ZN2nn6socket7EventFdEmNS0_12EventFdFlagsE", ov_sock_eventfd);
 HOST_OVERRIDE("_ZN2nn6socket11EventFdReadEiPm", ov_sock_eventfd_rw);
-HOST_OVERRIDE("_ZN2nn6socket12EventFdWriteEim", ov_ret_zero);
+HOST_OVERRIDE("_ZN2nn6socket12EventFdWriteEim", ov_sock_eventfd_write);
+HOST_OVERRIDE("_ZN2nn6socket4PollEP6pollfdmi", ov_sock_poll);
+HOST_OVERRIDE("_ZN2nn6socket4PollEPNS0_6PollFdEmi", ov_sock_poll);
+HOST_OVERRIDE("nnsocketEventFd", ov_sock_eventfd);
+HOST_OVERRIDE("nnsocketEventFdRead", ov_sock_eventfd_rw);
+HOST_OVERRIDE("nnsocketEventFdWrite", ov_sock_eventfd_write);
 HOST_OVERRIDE("nnsocketAccept", ov_sock_fail);
 HOST_OVERRIDE("nnsocketBind", ov_sock_fail);
-HOST_OVERRIDE("nnsocketClose", ov_ret_zero);
+HOST_OVERRIDE("nnsocketClose", ov_sock_close);
 HOST_OVERRIDE("nnsocketConnect", ov_sock_fail);
 HOST_OVERRIDE("nnsocketFcntl", ov_ret_zero);
 HOST_OVERRIDE("nnsocketFreeAddrInfo", ov_noop);
@@ -1379,7 +1502,7 @@ HOST_OVERRIDE("nnsocketInetHtons", ov_sock_htons);
 HOST_OVERRIDE("nnsocketInetNtohl", ov_sock_htonl);
 HOST_OVERRIDE("nnsocketInetNtohs", ov_sock_htons);
 HOST_OVERRIDE("nnsocketListen", ov_sock_fail);
-HOST_OVERRIDE("nnsocketPoll", ov_ret_zero);
+HOST_OVERRIDE("nnsocketPoll", ov_sock_poll);
 HOST_OVERRIDE("nnsocketRecv", ov_sock_fail);
 HOST_OVERRIDE("nnsocketRecvMsg", ov_sock_fail);
 HOST_OVERRIDE("nnsocketResolverGetOption", ov_ret_zero);

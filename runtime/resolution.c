@@ -792,6 +792,28 @@ void __wrap_f_700049829c(Cpu *c) {
         GuestFn orig = rt_dispatch_lookup(0x700049829cull);
         if (orig) orig(c);
     }
+    if (game_profile_has(GAME_QUIRK_UE5_NO_HANG_DETECTOR) && plat_mem_readable(0x7009635d70ull, 8)) {
+        uint64_t mgr = LD64(0x7009635d70ull);
+        if (mgr) {
+            uint64_t saved_x[31];
+            uint64_t saved_pc = c->pc;
+            memcpy(saved_x, c->x, sizeof saved_x);
+            ue5_cvar_set_ascii(c, mgr, "gc.EnableTimeoutOnPendingDestroyedObjectInShipping", "0");
+            memcpy(c->x, saved_x, sizeof saved_x);
+            c->pc = saved_pc;
+            uint8_t cur = plat_mem_readable(0x70091c55f0ull, 1) ? LD8(0x70091c55f0ull) : 0xff;
+            if (cur != 0 && plat_mem_readable(0x70091c55f0ull, 1)) {
+                ST8(0x70091c55f0ull, 0u);
+                cur = LD8(0x70091c55f0ull);
+            }
+            static int gc_logged;
+            if (!gc_logged) {
+                gc_logged = 1;
+                rt_log("ue5: GC pending-destroy timeout disabled (gc.EnableTimeoutOnPendingDestroyedObjectInShipping=%u)",
+                       (unsigned)cur);
+            }
+        }
+    }
     if (!game_profile_has(GAME_QUIRK_UE5_CVAR_RES)) return;
     int lines = res_mtf_lines();
     if (lines <= 0) return;

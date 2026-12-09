@@ -462,12 +462,14 @@ static int child_exchange(Svc *v, const char *line, char *reply, size_t reply_si
     return ok;
 }
 
-// Children allowed at run time: TOTK_XLATE_PROCS, default 2.
+// Children allowed at run time: TOTK_XLATE_PROCS, default clamp(cpus / 4, 2, 4).
 static int svc_runtime_limit(void) {
     static volatile int32_t n;
     if (!n) {
         const char *e = cfg_get("TOTK_XLATE_PROCS");
-        int v = e && *e ? atoi(e) : 2;
+        int cpus = (int)plat_cpu_usable();
+        int def = cpus / 4 < 2 ? 2 : cpus / 4 > 4 ? 4 : cpus / 4;
+        int v = e && *e ? atoi(e) : def;
         plat_xchg32(&n, v < 1 ? 1 : v > MAX_SVC ? MAX_SVC : v);
     }
     return (int)n;
