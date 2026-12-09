@@ -380,13 +380,11 @@ static void antilag_apply_locked(void) {
     if (!c) return;
     if (c->has_amd_antilag && !g_antilag_update)
         g_antilag_update = (AntiLagUpdateFn)vkGetDeviceProcAddr(c->device, "vkAntiLagUpdateAMD");
-    int mode = !strcmp(cfg_value("DKB_ANTILAG2"), "on") ? 1 : 0;
+    int mode = (c->has_amd_antilag && g_antilag_update && !strcmp(cfg_value("DKB_ANTILAG2"), "on")) ? 1 : 0;
     if (mode == g_antilag_mode) return;
     g_antilag_mode = mode;
-    vk_upscaler_log("ANTILAG2: AMD Anti-Lag 2 -> %s (VK_AMD_anti_lag=%s, GPU='%s')", mode ? "ON" : "OFF",
-                    c->has_amd_antilag && g_antilag_update ? "ENGAGED"
-                    : c->gpu_is_nvidia                     ? "PAIRED_WITH_NVIDIA_REFLEX"
-                                                           : "DRIVER_PACING",
+    if (!c->has_amd_antilag) return;
+    vk_upscaler_log("ANTILAG2: AMD Anti-Lag 2 -> %s (VK_AMD_anti_lag=ENGAGED, GPU='%s')", mode ? "ON" : "OFF",
                     c->props.deviceName);
 }
 
@@ -402,48 +400,15 @@ void vk_antilag_sleep(void) {
     g_antilag_update(c->device, &ad);
 }
 
-// ---- Hardware-Aware Frame Generation (Nodix Super Motion MSM-FG, FSR 3.1 FG, XeSS FG)
+// ---- Frame Generation (disabled; keep symbol for menu/telemetry compatibility)
 static int g_fg_mult = 1;
-static char g_fg_logged[160];
 
 static void fg_apply_locked(void) {
-    VkCtx *c = vk_ctx();
-    if (!c) return;
-    const char *mode = cfg_value("DKB_FG_MODE");
-    const char *explicit_mode = cfg_get("DKB_FG_MODE");
-    const char *mult_s = cfg_value("DKB_FG_MULT");
-    if (!mode || !*mode || !strcmp(mode, "off")) {
-        const char *fg_en = (!explicit_mode || !*explicit_mode) ? cfg_value("DKB_FRAME_GEN") : NULL;
-        if ((!fg_en || !*fg_en) && (!explicit_mode || !*explicit_mode)) fg_en = cfg_value("TOTK_FRAME_GEN");
-        if (fg_en && (!strcmp(fg_en, "1") || !strcmp(fg_en, "on"))) {
-            mode = "msm_fg";
-        } else {
-            __atomic_store_n(&g_fg_mult, 1, __ATOMIC_RELAXED);
-            if (strcmp(g_fg_logged, "off")) {
-                snprintf(g_fg_logged, sizeof g_fg_logged, "off");
-                vk_upscaler_log("SUPER MOTION: OFF");
-            }
-            return;
-        }
-    }
-    const char *eff_mode = !strcmp(mode, "dlss_fg") ? "msm_fg" : mode;
-    int mult = !strcmp(mult_s, "6x") ? 6 : !strcmp(mult_s, "4x") ? 4 : !strcmp(mult_s, "3x") ? 3 : 2;
-    __atomic_store_n(&g_fg_mult, mult, __ATOMIC_RELAXED);
-    char sig[160];
-    snprintf(sig, sizeof sig, "%s|%d", eff_mode, mult);
-    if (strcmp(sig, g_fg_logged)) {
-        snprintf(g_fg_logged, sizeof g_fg_logged, "%s", sig);
-        const char *mname = !strcmp(eff_mode, "xefg") ? "Intel XeSS Frame Generation"
-                          : !strcmp(eff_mode, "fsr3_fg") ? "AMD FidelityFX FSR 3.1 Frame Generation"
-                          : "Nodix Super Motion (SMFG 1.3 Compute)";
-        vk_upscaler_log("SUPER MOTION: ENGAGED -> %s | Multiplier=%dx (%d generated frame(s) per render) | GPU='%s'",
-                        mname, mult, mult - 1, c->props.deviceName);
-    }
+    __atomic_store_n(&g_fg_mult, 1, __ATOMIC_RELAXED);
 }
 
 int vk_fg_active_multiplier(void) {
-    int m = __atomic_load_n(&g_fg_mult, __ATOMIC_RELAXED);
-    return m > 1 ? m : 1;
+    return 1;
 }
 
 static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {

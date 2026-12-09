@@ -36,6 +36,8 @@ dualsense = 0
 
 [audio]
 volume = 100
+# audio_channels = stereo (options: stereo, 5.1, or auto; also configurable in F1 -> Sound and YATMBLauncher)
+audio_channels = stereo
 
 [language]
 # Optional override (leave unset for automatic Windows language detection)

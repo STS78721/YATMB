@@ -104,8 +104,13 @@ static struct {
     PFN_vkCmdSetColorWriteMaskEXT set_wmask;
     PFN_vkCmdSetAlphaToCoverageEnableEXT set_a2c;
     char cache_path[PLAT_PATH_MAX * 2];
+    int skip_cache_save;               // skip vkGetPipelineCacheData (Intel driver safety or PIPELINE_CACHE=off)
     VkPipeStats stats;
 } P = {.lock = PLAT_MUTEX_INIT};
+
+// Reader-writer guard around P.cache: pipeline workers hold shared (concurrent compiles stay lock-free against each
+// other), while vkGetPipelineCacheData / vkDestroyPipelineCache hold exclusive (prevents driver races on Intel Arc).
+static PlatMutex cache_rw = PLAT_MUTEX_INIT;
 
 typedef struct Layout {
     struct Layout *next;
@@ -152,11 +157,26 @@ static uint64_t key_hash(const void *k, size_t n) { return nvn_hm_hash(k, (uint3
 
 // The cache file lives next to totk.exe, so every build dir (the main build and each private fork) has its own:
 // forks that shared build\v121's cache broke each other's runs (2026-10-22).
-static void cache_path_init(void) {
+static void cache_path_init(const VkCtx *c) {
+    P.skip_cache_save = 0;
     const char *cfg_path = cfg_get("TOTK_PIPELINE_CACHE");
-    if (cfg_path && *cfg_path && strlen(cfg_path) < sizeof P.cache_path) {
-        strcpy(P.cache_path, cfg_path);
-        return;
+    if (cfg_path && *cfg_path) {
+        if (!strcmp(cfg_path, "0") || !strcmp(cfg_path, "off") || !strcmp(cfg_path, "none")) {
+            P.cache_path[0] = 0;
+            P.skip_cache_save = 1;
+            rt_log("vk_pipeline: disk pipeline cache disabled (PIPELINE_CACHE=%s)", cfg_path);
+            return;
+        }
+        if (strlen(cfg_path) < sizeof P.cache_path) {
+            strcpy(P.cache_path, cfg_path);
+            return;
+        }
+    }
+    if (c && c->gpu_is_intel) {
+        // Intel Windows Vulkan drivers (igvk64.dll) can access-violate inside vkGetPipelineCacheData when
+        // serializing GPL/compute pipeline caches, and Intel already maintains its own on-disk shader cache.
+        P.skip_cache_save = 1;
+        rt_log("vk_pipeline: Intel Vulkan driver detected; using driver disk cache (skipping vkGetPipelineCacheData)");
     }
     P.cache_path[0] = 0;
     char exe[PLAT_PATH_MAX * 2];
@@ -170,10 +190,10 @@ static void cache_path_init(void) {
 
 // Cache data whose header names another device or driver is dropped before Vulkan sees it.
 static void cache_load(VkCtx *c) {
-    cache_path_init();
+    cache_path_init(c);
     void *data = NULL;
     size_t size = 0;
-    FILE *f = P.cache_path[0] ? fopen(P.cache_path, "rb") : NULL;
+    FILE *f = (!P.skip_cache_save && P.cache_path[0]) ? fopen(P.cache_path, "rb") : NULL;
     if (f) {
         fseek(f, 0, SEEK_END);
         long len = ftell(f);
@@ -2743,7 +2763,9 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
     if (k->fbl & 2) pi.flags |= VK_PIPELINE_CREATE_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
     pi.flags |= vk_pipeline_capture_flags();
     uint64_t p0 = perf_begin();
+    plat_mutex_lock_shared(&cache_rw);
     VkResult r = vkCreateGraphicsPipelines(P.device, P.cache, 1, &pi, NULL, &pipe);
+    plat_mutex_unlock_shared(&cache_rw);
     perf_end(PERF_PIPE, p0);   // counts on the render thread only, so background builds stay out of it
     if (r != VK_SUCCESS) {
         rt_log("vk_pipeline: vkCreateGraphicsPipelines failed (%d)", (int)r);
@@ -2902,7 +2924,10 @@ static VkPipeline lib_create(int kind, const VkPipeState *s, const GKey *k, VkPi
         ri.depthAttachmentFormat = (VkFormat)k->depth, ri.stencilAttachmentFormat = (VkFormat)k->stencil;
         pi.pColorBlendState = &cb, pi.pMultisampleState = &ms;
     }
-    if (vkCreateGraphicsPipelines(P.device, P.cache, 1, &pi, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+    plat_mutex_lock_shared(&cache_rw);
+    VkResult lr = vkCreateGraphicsPipelines(P.device, P.cache, 1, &pi, NULL, &pipe);
+    plat_mutex_unlock_shared(&cache_rw);
+    if (lr != VK_SUCCESS) pipe = VK_NULL_HANDLE;
 out:
     if (m) vkDestroyShaderModule(P.device, m, NULL);
     free(patched);
@@ -3963,7 +3988,10 @@ static VkPipeline compute_create(const GfxShader *cs, const Layout *l) {
                                       .flags = vk_pipeline_capture_flags(), .layout = l->layout};
     pin_subgroup32(&ci.stage, &rqc, code, words);
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (vkCreateComputePipelines(P.device, P.cache, 1, &ci, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+    plat_mutex_lock_shared(&cache_rw);
+    VkResult cr = vkCreateComputePipelines(P.device, P.cache, 1, &ci, NULL, &pipe);
+    plat_mutex_unlock_shared(&cache_rw);
+    if (cr != VK_SUCCESS) pipe = VK_NULL_HANDLE;
     vkDestroyShaderModule(P.device, m, NULL);
     return pipe;
 }
@@ -4500,20 +4528,21 @@ void vk_pipeline_save(void) {
                    (unsigned long long)P.g.pre_used[LIB_FS], (unsigned long long)LB.cs_draw);
     }
     gfx_shader_record_flush(1);
-    if (!P.ready || !P.cache || !P.cache_path[0]) return;
-    // Not under P.lock: the driver synchronises P.cache, and holding P.lock through the copy and the file write (about
-    // 60 ms on the 1.4.3 fight) stopped every pipeline lookup of the replay, a freeze at each 20 s autosave.
+    if (!P.ready || !P.cache || !P.cache_path[0] || P.skip_cache_save) return;
+    // Hold cache_rw exclusively only during vkGetPipelineCacheData (copy to memory) so pipeline workers never race
+    // driver cache serialization (e.g. Intel Arc igvk64.dll), then release before writing to disk.
     plat_mutex_lock(&save_lock);
-    if (!P.cache) {   // vk_pipeline_shutdown destroyed it
-        plat_mutex_unlock(&save_lock);
-        return;
-    }
+    plat_mutex_lock(&cache_rw);
     size_t size = 0;
     void *data = NULL;
-    if (vkGetPipelineCacheData(P.device, P.cache, &size, NULL) == VK_SUCCESS && size && (data = malloc(size)) &&
+    int got = 0;
+    if (P.cache && vkGetPipelineCacheData(P.device, P.cache, &size, NULL) == VK_SUCCESS && size && (data = malloc(size)) &&
         vkGetPipelineCacheData(P.device, P.cache, &size, data) == VK_SUCCESS) {
-        if (!plat_file_write_atomic(P.cache_path, data, size)) rt_log("vk_pipeline: cannot write %s", P.cache_path);
+        got = 1;
     }
+    plat_mutex_unlock(&cache_rw);
+    if (got && !plat_file_write_atomic(P.cache_path, data, size))
+        rt_log("vk_pipeline: cannot write %s", P.cache_path);
     free(data);
     plat_mutex_unlock(&save_lock);
 }
@@ -4524,6 +4553,7 @@ static void autosave_once(void) {
     static uint64_t last_n, last_ms, last_keys;
     if (!P.ready) return;
     uint64_t now = plat_now_ms();
+    if (!last_ms) last_ms = now;   // wait a full 20 s interval instead of firing 500 ms into boot prebuild
     if (*(volatile uint32_t *)&K.pend_n && now - last_keys >= 2000) last_keys = now, keys_flush();
     gfx_shader_record_flush(0);
     if (now - last_ms < 20000) return;
@@ -4584,8 +4614,10 @@ void vk_pipeline_shutdown(void) {
         layouts[i] = NULL;
     }
     plat_mutex_lock(&save_lock);   // not while the autosave thread copies it
+    plat_mutex_lock(&cache_rw);
     if (P.cache) vkDestroyPipelineCache(P.device, P.cache, NULL);
     P.cache = VK_NULL_HANDLE;
+    plat_mutex_unlock(&cache_rw);
     plat_mutex_unlock(&save_lock);
     memset(&P.stats, 0, sizeof P.stats);
     plat_xchg32(&P.ready, 0);

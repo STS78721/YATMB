@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "game_profile.h"
 #include "host.h"
 #include "input.h"
 #include "ov.h"
@@ -28,11 +29,35 @@ enum { STYLE_FULL_KEY = 1, STYLE_HANDHELD = 2, ATTR_CONNECTED = 1 };
 
 static PlatMutex lock = PLAT_MUTEX_INIT;
 static uint32_t styles = STYLE_FULL_KEY;
-static int enabled, allowed = 1, mouse_ready, keyboard_ready;
+static uint32_t supported_ids_mask = ~0u; // bit 0..7 = No1..No8, bit 31 = Handheld (0x20)
+static int enabled, disconnected, mouse_ready, keyboard_ready;
 static int64_t sample;
 
-static uint32_t pad_id(void) { return ov_handheld() ? 0x20u : 0u; }
-static uint32_t pad_style(void) { return ov_handheld() ? STYLE_HANDHELD : STYLE_FULL_KEY; }
+static uint32_t id_bit(uint32_t id) {
+    if (id < 8u) return 1u << id;
+    if (id == 0x20u) return 1u << 31;
+    return 0u;
+}
+static int id_allowed_locked(uint32_t id) {
+    return !disconnected && (supported_ids_mask & id_bit(id)) != 0;
+}
+// Use NpadId::Handheld (0x20) in handheld mode only when the game actually allows 0x20 + STYLE_HANDHELD
+// and does not require Player 1 (UE5 titles such as YATMB keep Player 1 bound to NpadId::No1 / FullKey).
+static int use_handheld_npad_locked(void) {
+    if (!ov_handheld()) return 0;
+    if (game_profile_has(GAME_QUIRK_UE5_CVAR_RES) && (supported_ids_mask & 1u) && (styles & STYLE_FULL_KEY))
+        return 0;
+    if ((supported_ids_mask & (1u << 31)) && (styles & STYLE_HANDHELD)) return 1;
+    return 0;
+}
+static uint32_t pad_id_locked(void) { return use_handheld_npad_locked() ? 0x20u : 0u; }
+static uint32_t pad_style_locked(void) { return use_handheld_npad_locked() ? STYLE_HANDHELD : STYLE_FULL_KEY; }
+static uint32_t pad_id(void) {
+    plat_mutex_lock_shared(&lock);
+    uint32_t v = pad_id_locked();
+    plat_mutex_unlock_shared(&lock);
+    return v;
+}
 
 static const uint32_t *need_id(Cpu *c, int i, const char *fn) {
     const uint32_t *id = arg_p(c, i);
@@ -47,7 +72,7 @@ static void ov_initialize_npad(Cpu *c) {
     enabled = 1;
     plat_mutex_unlock(&lock);
     rt_log("hid: controllers initialized (one connected %s controller)",
-           ov_handheld() ? "handheld" : "full-key");
+           pad_id() == 0x20u ? "handheld" : "full-key");
 }
 
 // void SetSupportedNpadIdType(const NpadIdType *ids, size_t count)
@@ -55,10 +80,11 @@ static void ov_supported_ids(Cpu *c) {
     const uint32_t *ids = arg_p(c, 0);
     uint64_t n = arg_x(c, 1);
     if (n > 10 || (!ids && n)) rt_fatal("nn::hid::SetSupportedNpadIdType: invalid id list (%llu ids)", (unsigned long long)n);
-    int ok = 0;
-    for (uint64_t i = 0; i < n; i++) ok |= ids[i] == pad_id();
+    uint32_t mask = 0;
+    for (uint64_t i = 0; i < n; i++) mask |= id_bit(ids[i]);
     plat_mutex_lock(&lock);
-    allowed = ok;
+    supported_ids_mask = mask;
+    disconnected = 0;
     plat_mutex_unlock(&lock);
 }
 
@@ -73,7 +99,8 @@ static void ov_supported_styles(Cpu *c) {
 static void ov_style_set(Cpu *c) {
     uint32_t id = *need_id(c, 0, "GetNpadStyleSet");
     plat_mutex_lock_shared(&lock);
-    uint32_t v = enabled && allowed && id == pad_id() ? styles & pad_style() : 0;
+    uint32_t pid = pad_id_locked(), pst = pad_style_locked();
+    uint32_t v = enabled && id_allowed_locked(pid) && id == pid ? (styles & pst) : 0;
     plat_mutex_unlock_shared(&lock);
     ret_x(c, v);
 }
@@ -88,7 +115,8 @@ static void npad_states(Cpu *c, uint32_t want) {
     if (!out) rt_fatal("nn::hid::GetNpadStates: null output");
     plat_mutex_lock(&lock);
     NpadState s = {.sampling = ++sample};
-    int live = want && enabled && allowed && id == pad_id() && want == pad_style() && (styles & want);
+    uint32_t pid = pad_id_locked(), pst = pad_style_locked();
+    int live = want && enabled && id_allowed_locked(pid) && id == pid && want == pst && (styles & want);
     plat_mutex_unlock(&lock);
     if (live) {
         s.attributes = ATTR_CONNECTED;
@@ -109,7 +137,8 @@ static void npad_state(Cpu *c, uint32_t want) {
     if (!out) rt_fatal("nn::hid::GetNpadState: null output");
     plat_mutex_lock(&lock);
     NpadState s = {.sampling = ++sample};
-    int live = want && enabled && allowed && id == pad_id() && want == pad_style() && (styles & want);
+    uint32_t pid = pad_id_locked(), pst = pad_style_locked();
+    int live = want && enabled && id_allowed_locked(pid) && id == pid && want == pst && (styles & want);
     plat_mutex_unlock(&lock);
     if (live) {
         s.attributes = ATTR_CONNECTED;
@@ -162,9 +191,8 @@ static void ov_get_hold_type(Cpu *c) { ret_x(c, (uint32_t)hold_type); }
 // void DisconnectNpad(const NpadIdType &id): only the controller in use (handheld mode disconnects player 1)
 static void ov_disconnect(Cpu *c) {
     uint32_t id = *need_id(c, 0, "DisconnectNpad");
-    if (id != pad_id()) return;
     plat_mutex_lock(&lock);
-    allowed = 0;
+    if (id == pad_id_locked()) disconnected = 1;
     plat_mutex_unlock(&lock);
 }
 
@@ -284,7 +312,7 @@ static void rumble_cfg(void) {
 }
 static uint16_t motor(float a) { return rumble_motor(a, rumble_curve, rumble_strength); }
 
-static uint32_t pad_style_index(void) { return ov_handheld() ? STYLE_INDEX_HANDHELD : STYLE_INDEX_FULL_KEY; }
+static uint32_t pad_style_index(void) { return pad_id() == 0x20u ? STYLE_INDEX_HANDHELD : STYLE_INDEX_FULL_KEY; }
 
 // The SDK's id check (utility functions): players 1-8, other (0x10) and handheld (0x20); the public functions abort
 // on another id.

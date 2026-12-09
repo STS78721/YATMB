@@ -1,5 +1,6 @@
 // Horizon / Switch 2 audio output service (audout:u and aud:u cmd 1 IAudioOutManager / IAudioOut)
 // backed by SDL3 audio stream playback and real-time buffer release pacing.
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,12 +9,17 @@
 
 #include "audren.h"
 #include "cfg.h"
+#include "game_profile.h"
 #include "host.h"
 #include "ipc.h"
 #include "platform/platform.h"
 
 #define AUDOUT_MAX_QUEUED 32u
 #define AUDOUT_MAX_RELEASED 64u
+
+static int audout_ue5_surround(void) {
+    return game_profile_has(GAME_QUIRK_UE5_CVAR_RES) && audio_output_channels() == 6;
+}
 
 typedef struct {
     uint64_t tag;
@@ -70,6 +76,14 @@ static int drain_queued_to_released_locked(AudioOut *o) {
     return moved;
 }
 
+static float audout_host_volume(void) {
+    if (!cfg_get("TOTK_VOLUME")) return 1.0f;
+    double pct = cfg_double("TOTK_VOLUME");
+    if (pct <= 0.0) return 0.0f;
+    if (pct >= 100.0) return 1.0f;
+    return (float)(pct / 100.0);
+}
+
 static void open_sdl_stream(AudioOut *o) {
     const char *mode = cfg_get("TOTK_AUDIO");
     if ((mode && !strcmp(mode, "none")) || cfg_get("TOTK_AUDIO_OFF")) {
@@ -86,15 +100,25 @@ static void open_sdl_stream(AudioOut *o) {
         rt_log("audout: no output device (%s): running silently", SDL_GetError());
         return;
     }
-    SDL_SetAudioStreamGain(o->stream, o->volume);
+    float gain = o->volume * audout_host_volume();
+    SDL_SetAudioStreamGain(o->stream, gain);
+    SDL_AudioSpec dev = {0};
+    SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(o->stream), &dev, NULL);
+    const char *dname = SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(o->stream));
+    rt_log("audout: SDL device '%s' opened (%u Hz %u ch PCM16, host device %d ch, gain=%.2f)",
+           dname ? dname : "default", o->sample_rate, o->channels, dev.channels, gain);
 }
 
 static void audout_thread(void *arg) {
     AudioOut *o = arg;
+    float last_gain = -1.0f;
+    uint32_t logged_bufs = 0;
+    uint32_t logged_nonzero = 0;
     while (__atomic_load_n(&o->alive, __ATOMIC_ACQUIRE)) {
         AudoutBuf b = {0};
         int have = 0;
         uint32_t rate = 48000, ch = 2;
+        float vol = 1.0f;
         SDL_AudioStream *stream = NULL;
 
         plat_mutex_lock(&o->lock);
@@ -104,6 +128,7 @@ static void audout_thread(void *arg) {
             o->q_count--;
             rate = o->sample_rate;
             ch = o->channels;
+            vol = o->volume;
             stream = o->stream;
             have = 1;
         }
@@ -114,8 +139,53 @@ static void audout_thread(void *arg) {
             continue;
         }
 
+        if (stream) {
+            float gain = vol * audout_host_volume();
+            if (gain != last_gain) {
+                SDL_SetAudioStreamGain(stream, gain);
+                last_gain = gain;
+            }
+        }
+
         if (stream && b.data_size > 0 && b.data_size <= (16ull << 20) &&
             plat_mem_readable((uintptr_t)b.data_addr, (size_t)b.data_size)) {
+            if (logged_bufs == 0 || logged_nonzero == 0 ||
+                ((rt_trace & RT_TRACE_AUDIO) && ch == 6 && (logged_bufs % 120u) == 0u)) {
+                const int16_t *pcm = (const int16_t *)(uintptr_t)b.data_addr;
+                size_t n = (size_t)(b.data_size / 2u);
+                int peak = 0;
+                int ch_peak[6] = {0};
+                for (size_t i = 0; i < n; i++) {
+                    int v = pcm[i] < 0 ? -(int)pcm[i] : (int)pcm[i];
+                    if (v > peak) peak = v;
+                    if (ch >= 1 && ch <= 6) {
+                        size_t cidx = i % ch;
+                        if (v > ch_peak[cidx]) ch_peak[cidx] = v;
+                    }
+                }
+                if (logged_bufs == 0) {
+                    rt_log("audout: first buffer submitted (%llu bytes, %u ch, peak=%d)",
+                           (unsigned long long)b.data_size, ch, peak);
+                }
+                if (peak > 0 && logged_nonzero == 0) {
+                    if (ch == 6) {
+                        rt_log("audout: first non-silent 5.1 PCM buffer #%u (%llu bytes, peaks FL=%d FR=%d C=%d LFE=%d RL=%d RR=%d)",
+                               logged_bufs, (unsigned long long)b.data_size,
+                               ch_peak[0], ch_peak[1], ch_peak[2], ch_peak[3], ch_peak[4], ch_peak[5]);
+                    } else {
+                        rt_log("audout: first non-silent PCM buffer #%u (%llu bytes, peak=%d)",
+                               logged_bufs, (unsigned long long)b.data_size, peak);
+                    }
+                    logged_nonzero = 1;
+                } else if ((rt_trace & RT_TRACE_AUDIO) && ch == 6 && (logged_bufs % 120u) == 0u && logged_bufs > 0) {
+                    rt_log("audout: 5.1 PCM buf #%u (%llu bytes, peaks FL=%d FR=%d C=%d LFE=%d RL=%d RR=%d)",
+                           logged_bufs, (unsigned long long)b.data_size,
+                           ch_peak[0], ch_peak[1], ch_peak[2], ch_peak[3], ch_peak[4], ch_peak[5]);
+                }
+                logged_bufs++;
+            } else {
+                logged_bufs++;
+            }
             SDL_PutAudioStreamData(stream, (const void *)(uintptr_t)b.data_addr, (int)b.data_size);
         }
 
@@ -193,8 +263,14 @@ static void audout_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
         IpcBuffer in = pick_buf(rq->a, rq->na, rq->x, rq->nx, 0);
         if (in.size < 40) { rs->result = 0x299u; return; }
         const uint64_t *d = ipc_guest(in.addr, 40);
-        uint64_t data_addr = d[1] + d[4];
+        uint64_t buf_addr = d[1];
+        uint64_t buf_size = d[2];
         uint64_t data_size = d[3];
+        uint64_t data_off = d[4];
+        // Switch 2 SetAudioOutBufferInfo(buf, ptr, cap, size) does not zero d[4] (data_offset);
+        // ignore uninitialized garbage in d[4] so valid PCM buffers are not rejected as unreadable.
+        if (data_off > buf_size || data_size > buf_size - data_off) data_off = 0;
+        uint64_t data_addr = buf_addr + data_off;
         if (data_addr < d[1]) { rs->result = 0x299u; return; }
         plat_mutex_lock(&o->lock);
         if (o->q_count >= AUDOUT_MAX_QUEUED) {
@@ -269,7 +345,7 @@ static void audout_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
         float vol = IPC_ARG(rq, float, 0);
         plat_mutex_lock(&o->lock);
         o->volume = vol;
-        if (o->stream) SDL_SetAudioStreamGain(o->stream, vol);
+        if (o->stream) SDL_SetAudioStreamGain(o->stream, vol * audout_host_volume());
         plat_mutex_unlock(&o->lock);
         return;
     }
@@ -307,7 +383,13 @@ void audout_manager_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs
         uint32_t rate = rq->data_size >= 4 ? IPC_ARG(rq, uint32_t, 0) : 0;
         uint16_t ch = rq->data_size >= 6 ? IPC_ARG(rq, uint16_t, 4) : 0;
         rate = rate ? rate : 48000;
-        ch = (ch >= 1 && ch <= 6) ? ch : 2;
+        int want = audio_output_channels();
+        if (ch == 0 || ch > 6) {
+            ch = (uint16_t)want;
+        } else if (ch == 2 && audout_ue5_surround()) {
+            ch = 6;
+            rt_log("audout: upgrading UE5 OpenAudioOut channel count 2 -> 6 for native 5.1 surround");
+        }
 
         IpcBuffer out = pick_buf(rq->b, rq->nb, rq->c, rq->nc, 0);
         if (out.size > 0) {
@@ -344,3 +426,177 @@ void audout_manager_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs
         ipc_unimplemented(s, rq);
     }
 }
+
+// ---- nn::audio::*Resampler* host overrides for native 5.1 surround on UE5 NintendoAudioMixer
+// UE5's NintendoAudioMixer dynamically queries GetAudioOutChannelCount() for its internal spatial
+// mixer and OutputChannelArray ([FL, FR, C, LFE, RL, RR]), but passes literal 2 to OpenDefaultAudioOut,
+// GetRequiredBufferSizeForResampler, InitializeResampler, and uses (sampleCount << 2) for byte sizing.
+// When 5.1 surround is active on a UE5 title, we upgrade the resampler workspace and processing from
+// 2 ch -> 6 ch and scale the reported sample count by (6/2 = 3) so the caller's (count << 2) yields
+// the exact 6-channel PCM16 byte size (outFrames * 6 * 2) with zero overflow and exact rational pacing.
+#define HOST_RSMP_MAGIC 0x52534D50u
+
+typedef struct {
+    uint64_t buf_addr;
+    uint64_t buf_size;
+    int32_t in_rate;
+    int32_t out_rate;
+    int32_t channels;
+    int32_t pad;
+} GuestResamplerType;
+
+typedef struct {
+    uint32_t magic;
+    int32_t in_rate;
+    int32_t out_rate;
+    int32_t channels;    // actual channels processed (1..6)
+    int32_t guest_ch;    // channel count caller passed (e.g. 2)
+    int64_t phase_num;   // exact rational phase numerator (denominator = out_rate)
+    int16_t hist[6][3];  // last 3 input samples per channel: [0]=s[-3], [1]=s[-2], [2]=s[-1]
+} HostResamplerState;
+
+static inline int16_t rsmp_catmull_rom(double p0, double p1, double p2, double p3, double t) {
+    double t2 = t * t, t3 = t2 * t;
+    double v = 0.5 * ((2.0 * p1) +
+                      (-p0 + p2) * t +
+                      (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
+                      (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+    long iv = lrint(v);
+    if (iv > 32767) iv = 32767;
+    else if (iv < -32768) iv = -32768;
+    return (int16_t)iv;
+}
+
+static void ov_resampler_required_size(Cpu *c) {
+    int32_t ch = (int32_t)(uint32_t)arg_x(c, 0);
+    int32_t eff = (ch == 2 && audout_ue5_surround()) ? 6 : ch;
+    if (eff < 1) eff = 1;
+    ret_x(c, (uint64_t)eff * 0x260ull);
+}
+
+static void ov_resampler_init(Cpu *c) {
+    uint64_t r_addr = arg_x(c, 0);
+    uint64_t buf_addr = arg_x(c, 1);
+    uint64_t buf_size = arg_x(c, 2);
+    int32_t in_rate = (int32_t)(uint32_t)arg_x(c, 3);
+    int32_t out_rate = (int32_t)(uint32_t)arg_x(c, 4);
+    int32_t guest_ch = (int32_t)(uint32_t)arg_x(c, 5);
+    int32_t eff_ch = (guest_ch == 2 && audout_ue5_surround()) ? 6 : guest_ch;
+    if (!r_addr || !buf_addr || buf_size < sizeof(HostResamplerState) ||
+        in_rate <= 0 || out_rate <= 0 || eff_ch < 1 || eff_ch > 6) {
+        ret_x(c, 0x899u);
+        return;
+    }
+    GuestResamplerType *gr = (GuestResamplerType *)(uintptr_t)r_addr;
+    gr->buf_addr = buf_addr;
+    gr->buf_size = buf_size;
+    gr->in_rate = in_rate;
+    gr->out_rate = out_rate;
+    gr->channels = eff_ch;
+    gr->pad = 0;
+
+    HostResamplerState *st = (HostResamplerState *)(uintptr_t)buf_addr;
+    memset(st, 0, sizeof *st);
+    st->magic = HOST_RSMP_MAGIC;
+    st->in_rate = in_rate;
+    st->out_rate = out_rate;
+    st->channels = eff_ch;
+    st->guest_ch = guest_ch > 0 ? guest_ch : eff_ch;
+    st->phase_num = 0;
+    rt_log("audout: resampler initialized %d Hz -> %d Hz (%d ch, guest requested %d ch)",
+           in_rate, out_rate, eff_ch, guest_ch);
+    ret_x(c, 0u);
+}
+
+static void ov_resampler_output_count(Cpu *c) {
+    uint64_t r_addr = arg_x(c, 0);
+    int32_t in_samples = (int32_t)(uint32_t)arg_x(c, 1);
+    if (!r_addr || in_samples <= 0) {
+        ret_x(c, 0u);
+        return;
+    }
+    const GuestResamplerType *gr = (const GuestResamplerType *)(uintptr_t)r_addr;
+    int32_t scale = 1;
+    if (gr->buf_addr && gr->buf_size >= sizeof(HostResamplerState)) {
+        const HostResamplerState *st = (const HostResamplerState *)(uintptr_t)gr->buf_addr;
+        if (st->magic == HOST_RSMP_MAGIC && st->guest_ch > 0 && st->channels >= st->guest_ch)
+            scale = st->channels / st->guest_ch;
+    }
+    int32_t out_frames = (int32_t)ceil((double)in_samples * (double)gr->out_rate / (double)gr->in_rate) + 2;
+    ret_x(c, (uint32_t)(out_frames * scale));
+}
+
+static void ov_resampler_process(Cpu *c) {
+    uint64_t r_addr = arg_x(c, 0);
+    uint64_t out_cnt_addr = arg_x(c, 1);
+    uint64_t out_buf_addr = arg_x(c, 2);
+    uint64_t out_buf_bytes = arg_x(c, 3);
+    uint64_t in_buf_addr = arg_x(c, 4);
+    int32_t in_frames = (int32_t)(uint32_t)arg_x(c, 5);
+    if (!r_addr || !out_cnt_addr || !out_buf_addr || !in_buf_addr || in_frames < 0) {
+        ret_x(c, 0x899u);
+        return;
+    }
+    GuestResamplerType *gr = (GuestResamplerType *)(uintptr_t)r_addr;
+    if (!gr->buf_addr || gr->buf_size < sizeof(HostResamplerState)) {
+        ret_x(c, 0x899u);
+        return;
+    }
+    HostResamplerState *st = (HostResamplerState *)(uintptr_t)gr->buf_addr;
+    if (st->magic != HOST_RSMP_MAGIC || st->channels < 1 || st->channels > 6 ||
+        st->in_rate <= 0 || st->out_rate <= 0) {
+        ret_x(c, 0x899u);
+        return;
+    }
+    const int ch = st->channels;
+    const int scale = (st->guest_ch > 0 && ch >= st->guest_ch) ? (ch / st->guest_ch) : 1;
+    const int16_t *in_pcm = (const int16_t *)(uintptr_t)in_buf_addr;
+    int16_t *out_pcm = (int16_t *)(uintptr_t)out_buf_addr;
+    const int32_t max_out = (int32_t)(out_buf_bytes / ((uint64_t)ch * sizeof(int16_t)));
+    int32_t out_frames = 0;
+
+    if (in_frames > 0 && max_out > 0) {
+        const int64_t in_step = st->in_rate;
+        const int64_t den = st->out_rate;
+        const int64_t limit = (int64_t)in_frames * den;
+        int64_t num = st->phase_num;
+        while (num < limit && out_frames < max_out) {
+            int32_t i = (int32_t)(num / den);
+            double t = (double)(num % den) / (double)den;
+            for (int k = 0; k < ch; k++) {
+                double p0 = (i - 3 < 0) ? (double)st->hist[k][i]     : (double)in_pcm[(size_t)(i - 3) * (size_t)ch + (size_t)k];
+                double p1 = (i - 2 < 0) ? (double)st->hist[k][i + 1] : (double)in_pcm[(size_t)(i - 2) * (size_t)ch + (size_t)k];
+                double p2 = (i - 1 < 0) ? (double)st->hist[k][i + 2] : (double)in_pcm[(size_t)(i - 1) * (size_t)ch + (size_t)k];
+                double p3 = (double)in_pcm[(size_t)i * (size_t)ch + (size_t)k];
+                out_pcm[(size_t)out_frames * (size_t)ch + (size_t)k] = rsmp_catmull_rom(p0, p1, p2, p3, t);
+            }
+            out_frames++;
+            num += in_step;
+        }
+        st->phase_num = num - limit;
+
+        // Update 3-sample per-channel history for click-free continuity across buffers.
+        if (in_frames >= 3) {
+            for (int k = 0; k < ch; k++) {
+                st->hist[k][0] = in_pcm[(size_t)(in_frames - 3) * (size_t)ch + (size_t)k];
+                st->hist[k][1] = in_pcm[(size_t)(in_frames - 2) * (size_t)ch + (size_t)k];
+                st->hist[k][2] = in_pcm[(size_t)(in_frames - 1) * (size_t)ch + (size_t)k];
+            }
+        } else {
+            for (int f = 0; f < in_frames; f++) {
+                for (int k = 0; k < ch; k++) {
+                    st->hist[k][0] = st->hist[k][1];
+                    st->hist[k][1] = st->hist[k][2];
+                    st->hist[k][2] = in_pcm[(size_t)f * (size_t)ch + (size_t)k];
+                }
+            }
+        }
+    }
+    *(int32_t *)(uintptr_t)out_cnt_addr = out_frames * scale;
+    ret_x(c, 0u);
+}
+
+HOST_OVERRIDE("_ZN2nn5audio33GetRequiredBufferSizeForResamplerEi", ov_resampler_required_size);
+HOST_OVERRIDE("_ZN2nn5audio19InitializeResamplerEPNS0_13ResamplerTypeEPvmiii", ov_resampler_init);
+HOST_OVERRIDE("_ZN2nn5audio29GetResamplerOutputSampleCountEPKNS0_13ResamplerTypeEi", ov_resampler_output_count);
+HOST_OVERRIDE("_ZN2nn5audio22ProcessResamplerBufferEPNS0_13ResamplerTypeEPiPsmPKsi", ov_resampler_process);

@@ -1,5 +1,18 @@
 # Changelog
 
+## SteelTemple YATMB 0.3.3 — Intel Arc Crash Fix, Handheld Controls Fix & Native 5.1 Surround Sound
+
+- **Fixed Intel Arc Crash on Launch / Vulkan Pipeline Cache Race (#14):**
+  - Added a reader-writer lock (`cache_rw`) around `VkPipelineCache` creation and serialization in `runtime/vk_pipeline.c` so background GPL/compute prebuild threads never race `vkGetPipelineCacheData()`.
+  - Fixed `autosave_once()` so the first disk pipeline cache save waits a full 20 seconds instead of firing ~500 ms after window creation during boot prebuild.
+  - Automatically skips `vkGetPipelineCacheData()` disk serialization on Intel Vulkan drivers (relying on Intel's native driver shader cache) to eliminate `igvk64.dll` `0xc0000005` crashes on Intel Arc GPUs, and added `pipeline_cache = off` (`YATMB_PIPELINE_CACHE=off`) opt-out support.
+  - Suppressed false `AMD Anti-Lag 2 -> ON (DRIVER_PACING)` logging/activation on non-AMD GPUs in `runtime/gfx_present.c`.
+- **Fixed Gamepad & Keyboard Lockout in Handheld Mode (#11):**
+  - Updated `runtime/ov_input.c` to track supported Npad IDs via a bitmask and keep Player 1 (`NpadId::No1` / full-key controller) connected when `operation_mode = handheld` is selected on UE5 titles, keeping gamepads and keyboards responsive in both Docked and Handheld modes (including live mode switches).
+- **Added Native 5.1 Surround Sound Support (#13):**
+  - Implemented true 6-channel discrete 5.1 LPCM output (`FL, FR, C, LFE, RL, RR` matching SDL3's 6-channel layout 1:1 with zero artificial upmixing of stereo BGM) across both `audren:u` (`runtime/audio_mixer.c`) and UE5 `NintendoAudioMixer` (`runtime/audout.c`, including 6-channel `OpenAudioOut` and exact-rational Catmull-Rom `nn::audio::*Resampler*` processing).
+  - Configurable via **YATMBLauncher -> Settings -> Audio Channels**, in-game **F1 -> Sound -> Audio channel format**, or `audio_channels = stereo | 5.1 | auto` in `yatmb.ini` (defaults cleanly to `stereo` on fresh installs).
+
 ## SteelTemple YATMB 0.3.2 — Slow-Drive RomFS Packing & Extended UE5 Shader Prewarm Coverage
 
 - **Fixed 300 s Watchdog Timeout When Packing Large RomFS Files on HDD / External Drives (#12):**
