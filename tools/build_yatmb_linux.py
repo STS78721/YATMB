@@ -544,34 +544,39 @@ def build_ffmpeg_h264(appdir: Path, llvm: Path, sysroot: Path, dl_dir: Path, wor
         bld = work_dir / "ffmpeg-build"
         shutil.rmtree(bld, ignore_errors=True)
         bld.mkdir(parents=True)
-        run(
-            [
-                src / "configure",
-                f"--prefix={prefix}",
-                f"--cc={llvm / 'bin' / 'clang'}",
-                f"--ar={llvm / 'bin' / 'llvm-ar'}",
-                f"--ranlib={llvm / 'bin' / 'llvm-ranlib'}",
-                f"--strip={llvm / 'bin' / 'llvm-strip'}",
-                f"--extra-cflags=--target=x86_64-linux-gnu --sysroot={sysroot} -O2",
-                f"--extra-ldflags=--target=x86_64-linux-gnu --sysroot={sysroot} -fuse-ld=lld -Wl,-rpath,$ORIGIN",
-                "--disable-everything",
-                "--disable-programs",
-                "--disable-doc",
-                "--disable-network",
-                "--disable-autodetect",
-                "--disable-avdevice",
-                "--disable-avformat",
-                "--disable-swresample",
-                "--disable-swscale",
-                "--disable-avfilter",
-                "--disable-postproc",
-                "--disable-static",
-                "--enable-shared",
-                "--enable-decoder=h264",
-                "--enable-parser=h264",
-            ],
-            cwd=bld,
-        )
+        cfg_cmd = [
+            str(src / "configure"),
+            f"--prefix={prefix}",
+            f"--cc={llvm / 'bin' / 'clang'}",
+            f"--ar={llvm / 'bin' / 'llvm-ar'}",
+            f"--ranlib={llvm / 'bin' / 'llvm-ranlib'}",
+            f"--strip={llvm / 'bin' / 'llvm-strip'}",
+            f"--extra-cflags=--target=x86_64-linux-gnu --sysroot={sysroot} -O2",
+            f"--extra-ldflags=--target=x86_64-linux-gnu --sysroot={sysroot} -fuse-ld=lld",
+            "--disable-everything",
+            "--disable-programs",
+            "--disable-doc",
+            "--disable-network",
+            "--disable-autodetect",
+            "--disable-avdevice",
+            "--disable-avformat",
+            "--disable-swresample",
+            "--disable-swscale",
+            "--disable-avfilter",
+            "--disable-postproc",
+            "--disable-static",
+            "--enable-shared",
+            "--enable-decoder=h264",
+            "--enable-parser=h264",
+        ]
+        print("+", " ".join(cfg_cmd), flush=True)
+        res = subprocess.run(cfg_cmd, cwd=bld)
+        if res.returncode != 0:
+            clog = bld / "ffbuild" / "config.log"
+            if clog.is_file():
+                print("=== ffbuild/config.log (tail) ===", flush=True)
+                print("\n".join(clog.read_text(encoding="utf-8", errors="replace").splitlines()[-60:]), flush=True)
+            sys.exit(f"FFmpeg configure failed (rc={res.returncode})")
         run(["make", f"-j{os.cpu_count() or 4}"], cwd=bld, stdout=subprocess.DEVNULL)
         run(["make", "install"], cwd=bld, stdout=subprocess.DEVNULL)
         lic = work_dir / "licenses"
