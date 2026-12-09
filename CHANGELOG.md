@@ -12,6 +12,10 @@
 - **Added Native 5.1 Surround Sound Support (#13):**
   - Implemented true 6-channel discrete 5.1 LPCM output (`FL, FR, C, LFE, RL, RR` matching SDL3's 6-channel layout 1:1 with zero artificial upmixing of stereo BGM) across both `audren:u` (`runtime/audio_mixer.c`) and UE5 `NintendoAudioMixer` (`runtime/audout.c`, including 6-channel `OpenAudioOut` and exact-rational Catmull-Rom `nn::audio::*Resampler*` processing).
   - Configurable via **YATMBLauncher -> Settings -> Audio Channels**, in-game **F1 -> Sound -> Audio channel format**, or `audio_channels = stereo | 5.1 | auto` in `yatmb.ini` (defaults cleanly to `stereo` on fresh installs).
+- **Initial Linux & Steam Deck Release (`x86_64` AppImage) (#6):**
+  - Added a self-contained 100% Pure-Rust **`SteelTemple-YATMB-0.3.3-x86_64.AppImage`** built against Steam Runtime 3 (`sniper` glibc 2.31) with zero Python and zero `.NET` dependencies.
+  - Bundles `YATMBLauncher`, `st-recomp`, `ns2_xlate` (`st-sm86-spirv`), `libyatmbrt.a` (with bundled LGPL FFmpeg H.264 movie decoding), SDL3, Ninja, LLVM Clang/lld, and a pruned Steam Runtime 3 sysroot so Linux and Steam Deck users can lift and link `yatmb` natively without installing system compilers.
+  - Separates the read-only AppImage bundle from writable per-user data (`~/.local/share/SteelTemple-YATMB`, overridable via `YATMB_DATA_DIR`), supports `--play` for SteamOS Gaming Mode launch shortcuts, and includes built-in AppImage 1-click self-updates.
 
 ## SteelTemple YATMB 0.3.2 — Slow-Drive RomFS Packing & Extended UE5 Shader Prewarm Coverage
 

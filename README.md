@@ -4,11 +4,11 @@
 
 # 📖 SteelTemple YATMB
 
-### Yoshi and the Mysterious Book, running natively on Windows PC
+### Yoshi and the Mysterious Book, running natively on Windows PC, Linux & Steam Deck
 
 *A 100% Pure-Rust static recompilation of the Nintendo Switch 2 game, not an emulator.*
 
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white)](#-requirements)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux%20%26%20Steam%20Deck-0078D6?style=for-the-badge&logo=linux&logoColor=white)](#-requirements)
 [![Toolchain](https://img.shields.io/badge/toolchain-Pure%20Rust%200.3.3-CE422B?style=for-the-badge&logo=rust&logoColor=white)](#-under-the-hood)
 [![Vulkan](https://img.shields.io/badge/Vulkan-1.3-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#-under-the-hood)
 [![Game version](https://img.shields.io/badge/game-1.0.2-60E244?style=for-the-badge&labelColor=0C1E12)](#-quick-start)
@@ -40,7 +40,7 @@ Zero Python runtime, zero `.NET` / C# shader translator. All 5 ARM64 modules (`m
 Switch cleanly between **Original**, **720p**, **900p**, **1080p**, **1440p**, and **native 4K (2160p)** internal resolutions with linear UI DPI scaling, AMD FSR 1.0, Bilinear scaling, and colour presets.
 
 ### 🎨 Vulkan 1.3 Renderer, AMD/Intel Stability & H.264 Movies
-Translates Switch 2 NVN 2 commands onto **Vulkan 1.3** with GPU compute mirror diff write-back, per-level GPU texture ownership, Graphics Pipeline Libraries, host H.264 movie decoding via Windows Media Foundation, and UE5 hang-watchdog protection for AMD and Intel GPUs.
+Translates Switch 2 NVN 2 commands onto **Vulkan 1.3** with GPU compute mirror diff write-back, per-level GPU texture ownership, Graphics Pipeline Libraries, host H.264 movie decoding (Windows Media Foundation on Windows; bundled LGPL FFmpeg H.264 on Linux/Steam Deck), and UE5 hang-watchdog protection for AMD and Intel GPUs.
 
 </td>
 <td width="50%" valign="top">
@@ -48,8 +48,8 @@ Translates Switch 2 NVN 2 commands onto **Vulkan 1.3** with GPU compute mirror d
 ### 📖 Storybook Meadow F1 Menu & Themes
 Press **F1** or **Esc** (or **Back + Y** on a controller) for the native settings overlay in the **Storybook Meadow** theme, with live switching to **Light (White)** and **Dark (Black)** themes, live telemetry (`F10`), and config saving to `yatmb.ini`.
 
-### 🖥️ Native Setup Wizard, YATMBLauncher & 1-Click Updates
-Install cleanly with **`SteelTemple-YATMB-0.3.3-Full-Setup-Wizard.exe`** or the portable archive. The native Rust **YATMBLauncher** verifies your `1.0.2` `.nup` or dump folders, builds `yatmb.exe` locally with bundled LLVM & Ninja, pre-warms shaders, and checks GitHub Releases for 1-click updates.
+### 🖥️ Native Setup Wizard, Linux / Steam Deck AppImage & 1-Click Updates
+Install cleanly on Windows with **`SteelTemple-YATMB-0.3.3-Full-Setup-Wizard.exe`** or the portable archive, or run **`SteelTemple-YATMB-0.3.3-x86_64.AppImage`** directly on Linux & Steam Deck (SteamOS 3.x / glibc 2.31+, zero system compilers required). The native Rust **YATMBLauncher** verifies your `1.0.2` `.nup` or dump folders, builds `yatmb` locally with bundled LLVM & Ninja, pre-warms shaders, and checks GitHub Releases for 1-click updates.
 
 ### 🕹️ Controllers, 14 Official Locales & Safe Locale Fallback
 Supports Xbox, DualSense, Nintendo Switch / Switch 2 Pro controllers, and keyboard out of the box, plus all **14 official game languages** (`Auto` + `en-US`, `en-GB`, `ja`, `fr`, `fr-CA`, `de`, `it`, `es`, `es-419`, `nl`, `pt-BR`, `ko`, `zh-Hans`, `zh-Hant`) with safe locale fallback on unsupported OS locales.
@@ -67,9 +67,12 @@ Supports Xbox, DualSense, Nintendo Switch / Switch 2 Pro controllers, and keyboa
 | Pure-Rust `st-sm86-spirv` SM86 shader pipeline | ✅ Working (zero validation errors, graphics glitches resolved) |
 | Native internal resolution (`original` – `2160p` 4K) | ✅ Working |
 | Audio (Stereo 2.0 & Native 5.1 Surround), saves, 14 locales & controller input | ✅ Working |
+| Linux & Steam Deck (`x86_64` AppImage, initial release) | 🧪 Initial release (feedback welcome on [#6](https://github.com/STS78721/YATMB/issues/6)) |
 | Online play | ❌ Not supported, by design |
 
 ## 🚀 Quick start
+
+### Windows
 
 **1. Install SteelTemple YATMB `0.3.3`**
 
@@ -83,6 +86,29 @@ YATMBLauncher verifies all 7 `1.0.2` ExeFS SHA-256 hashes, packs RomFS, lifts al
 
 **3. Play:** click **PLAY YOSHI AND THE MYSTERIOUS BOOK** (or run `yatmb.exe`).
 
+### Linux & Steam Deck (Initial Release)
+
+**1. Download the self-contained AppImage**
+
+Download **`SteelTemple-YATMB-0.3.3-x86_64.AppImage`** from the **[Releases page](https://github.com/STS78721/YATMB/releases/tag/0.3.3)** (includes bundled LLVM Clang, pruned Steam Runtime 3 `sniper` sysroot, Ninja, SDL3, FFmpeg H.264, `st-recomp`, `ns2_xlate`, and `YATMBLauncher` — zero Python, zero `.NET`, no system compilers required):
+
+```bash
+chmod +x SteelTemple-YATMB-0.3.3-x86_64.AppImage
+./SteelTemple-YATMB-0.3.3-x86_64.AppImage
+```
+
+**2. Build & play (Desktop Mode on Steam Deck)**
+
+- Open **Setup & Build** in **YATMBLauncher**, select your `1.0.2` `.nup` or `exefs/` + `romfs/` dump folder, and click **RUN SETUP & BUILD GAME**.
+- All writable data (built `yatmb` binary, `romfs_packed/`, `yatmb.ini`, shader cache, and `profile/` saves) is stored cleanly under **`~/.local/share/SteelTemple-YATMB`** (override anytime with `YATMB_DATA_DIR=/path/to/dir`).
+- Click **PLAY YOSHI AND THE MYSTERIOUS BOOK**, or run **`./SteelTemple-YATMB-0.3.3-x86_64.AppImage --play`** directly.
+
+**3. SteamOS Gaming Mode (optional)**
+
+- In Desktop Mode, right-click `SteelTemple-YATMB-0.3.3-x86_64.AppImage` → **Add to Steam** (or add `~/.local/share/SteelTemple-YATMB/yatmb` directly after first-time build).
+- Under **Properties → Launch Options**, add `--play` on the AppImage entry to jump straight into the game from Gaming Mode, and set **Compatibility** OFF (it runs natively on Linux Vulkan without Proton).
+- If FUSE is unavailable on your distro, run with `APPIMAGE_EXTRACT_AND_RUN=1 ./SteelTemple-YATMB-0.3.3-x86_64.AppImage`.
+
 ## 🔄 Upgrading from `0.1.x` / `0.2.0`
 
 - **From `0.1.x`:** Use the built-in updater in `YATMBLauncher` or run **`SteelTemple-YATMB-0.3.3-Full-Setup-Wizard.exe`** over your existing folder. Legacy Python files are cleaned automatically while preserving `profile/`, `yatmb.ini`, `exefs/`, `romfs_packed/`, and `mods/`.
@@ -93,10 +119,10 @@ YATMBLauncher verifies all 7 `1.0.2` ExeFS SHA-256 hashes, packs RomFS, lifts al
 
 | | Minimum | Recommended |
 |---|---|---|
-| OS | Windows 10 64-bit | Windows 11 |
-| CPU | x86-64 with AVX2 | 8 cores or more |
-| GPU | Vulkan 1.3, 6 GB VRAM | NVIDIA RTX 30/40/50, AMD RX 6000/7000/9000, or Intel Arc (8+ GB VRAM) |
-| RAM | 16 GB | 32 GB |
+| OS | Windows 10 64-bit, or Linux `x86_64` / SteamOS 3.x (glibc 2.31+) | Windows 11, Steam Deck (SteamOS 3.x), or modern Linux `x86_64` |
+| CPU | x86-64 with AVX2 | 8 cores or more (or Steam Deck Zen 2 APU) |
+| GPU | Vulkan 1.3, 6 GB VRAM (or Steam Deck RDNA 2 / Mesa RADV) | NVIDIA RTX 30/40/50, AMD RX 6000/7000/9000, Intel Arc, or Steam Deck |
+| RAM | 16 GB | 32 GB (16 GB unified on Steam Deck) |
 | Disk | ~25 GB free during setup | NVMe SSD |
 
 ## ⚙️ Settings
@@ -118,7 +144,7 @@ flowchart LR
 
 - **CPU:** *Yoshi and the Mysterious Book*'s five ARM64 modules (`main`, `subsdk0`, `subsdk1`, `subsdk2`, `sdk`) are statically lifted to portable C by **`st-recomp`**; [`runtime/`](runtime/) supplies the Horizon OS kernel, load-order symbol resolution, H.264 decoding, memory management, audio, input, and the Storybook Meadow settings UI.
 - **GPU:** Switch 2 NVN 2 commands execute on **Vulkan 1.3** with Graphics Pipeline Libraries, **`st-sm86-spirv`** native Ampere SM86 → SPIR-V shader compilation, 128-bit coalesced GPU compute mirror diff write-back, AMD FSR 1.0, and frame pacing.
-- **Launcher & Packaging:** **`YATMBLauncher.exe`** (native Rust / egui) and the native MSVC SDL3/ImGui Setup Wizard ship with zero Python and zero `.NET` dependencies.
+- **Launcher & Packaging:** **`YATMBLauncher`** (native Rust / egui), the Windows MSVC SDL3/ImGui Setup Wizard, and the self-contained Linux / Steam Deck **`x86_64` AppImage** (built against Steam Runtime 3 `sniper` glibc 2.31) ship with zero Python and zero `.NET` dependencies.
 
 ## 🙏 Credits & licence
 
