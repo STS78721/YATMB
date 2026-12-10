@@ -1,5 +1,18 @@
 # Changelog
 
+## SteelTemple YATMB 0.3.4 — Linux / Steam Deck GPU Hang Fix, Wave64 Shaders, SSA Shader Optimizer & UMA Memory Fix
+
+- **Fixed Linux / Steam Deck / AMD RADV 3D GPU Hang (`VK_ERROR_DEVICE_LOST -4`) (#6):**
+  - Fixed shadow-storage CPU/GPU synchronization in `runtime/vk_memory.c`, `runtime/vk_exec_draw.c`, and `runtime/vk_exec_xfer.c`: recording a GPU write into a transient pool no longer self-blocks `vk_mem_shadow_sync()` from syncing CPU-initialized indirect draw arguments into the shadow buffer before submission.
+  - Added byte-exact 3-way CPU/GPU shadow diff tracking (`r->sbase`) and extended `runtime/shaders/mirror_diff_wb.comp` with a 1-bit-per-4 KiB-page dirty bitmask so guarded unbounded storage-buffer writes sync cleanly back to guest memory in both `mirror` and `import` modes without clobbering adjacent CPU bytes on shared 4 KiB pages.
+  - Re-enabled lazy shadow pool allocation (`TOTK_POOL_LAZY`) under shadow storage, reducing active shadow RAM footprint by over **1 GiB** (`1,292 MiB → 243.6 MiB`).
+- **Reduced Integrated / UMA GPU Memory Overhead (Steam Deck, Radeon 890M, Handhelds & Laptops):**
+  - Automatically disables background 256 MiB spare VMA headroom blocks on integrated / unified-memory (`UMA`) GPUs in `runtime/vk_headroom.c` (saving up to ~4.75 GiB of shared system RAM on Steam Deck and AMD/Intel iGPUs while keeping discrete GPUs unaffected; overrideable with `TOTK_VRAM_HEADROOM=1`).
+- **Pure-Rust SM86 Shader Compiler SSA Optimizer & Wave64 (`subgroup > 32`) Fixes:**
+  - Added the SPIR-V SSA optimization pass (`opt.rs`) and `uvec4[4096]` UBO constant-buffer lowering to `bin/ns2_xlate` (`st-sm86-spirv`), improving runtime shader efficiency across Windows and Linux.
+  - Fixed all four Wave64 (`subgroupSize = 64`) subgroup instructions for Mesa RADV vertex/fragment/geometry stages (`SR_LANEID` 32-lane warp masking, `SR_LANEMASK_*` `.x`/`.y` half-warp word selection, half-warp ballot `VOTE`, and 32-lane `ClusteredReduce` for `REDUX`).
+  - Automatic shader-cache invalidation via updated `ns2_xlate.id` ensures existing installations transparently recompile shaders on first launch.
+
 ## SteelTemple YATMB 0.3.3 — Intel Arc Crash Fix, Handheld Controls Fix & Native 5.1 Surround Sound
 
 - **Fixed Intel Arc Crash on Launch / Vulkan Pipeline Cache Race (#14):**
