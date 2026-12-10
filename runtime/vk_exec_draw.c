@@ -335,7 +335,7 @@ static void note_written(VkExec *ex, uint64_t addr, uint64_t size) {
     if (r->nwritten == r->cwritten) r->written = grow(r->written, &r->cwritten, sizeof *r->written);
     r->written[r->nwritten++] = (Range){addr, size};
     r->written_slot[at] = (uint32_t)r->nwritten;
-    vk_mem_gpu_pending(addr, size);
+    vk_mem_gpu_pending_stage(addr, size);
 }
 
 static int reset_mapped(void *context, uint64_t addr, uint32_t size) {
@@ -1867,7 +1867,7 @@ static VkDescriptorBufferInfo ssbo_info(VkExec *ex, int st, const GfxShaderRes *
                 return (VkDescriptorBufferInfo){sb, so, b->size};
             }
         }
-        int writeback = written && (!guarded || guarded_is_declared_ssbo(st, r, b));
+        int writeback = written && b->size && (!guarded || guarded_is_declared_ssbo(st, r, b));
         if (bind_range(ex, b->addr - lead, b->size ? b->size + lead : 0, align, max, ubo ? VK_MUSE_UBO : VK_MUSE_SSBO,
                        written, writeback, guarded, &bi)) {
             if (writeback && bi.buffer != VK_NULL_HANDLE) {

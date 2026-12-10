@@ -127,6 +127,12 @@ void vk_headroom_stop(void) {
 
 void vk_headroom_start(void) {
     if (!H.on || H.started) return;
+    const VkCtx *c = vk_ctx();
+    if (c && c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && !cfg_get("TOTK_VRAM_HEADROOM")) {
+        H.on = 0;
+        rt_log("vk: headroom: off on integrated/UMA GPU (TOTK_VRAM_HEADROOM=1 forces it on)");
+        return;
+    }
     plat_mutex_init(&H.lock);
     plat_event_init(&H.ev, 0, 0);
     if (!plat_thread_spawn(headroom_main, NULL, "vk headroom", 0)) {

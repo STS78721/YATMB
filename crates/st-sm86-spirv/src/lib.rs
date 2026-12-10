@@ -3,6 +3,7 @@
 pub mod cfg;
 pub mod decode;
 pub mod emit;
+pub mod opt;
 pub mod protocol;
 pub mod resources;
 pub mod sph;
@@ -35,7 +36,8 @@ pub fn compile_shader(code: &[u8], job: &JobConfig) -> Result<CompiledShader> {
     let insts = decode::decode_stream(code, start_off);
     let cfg = cfg::build_cfg(&insts, job);
     let res_map = resources::analyze_resources(&cfg, job, sph.as_ref());
-    let spirv = emit::emit_spirv(&cfg, &res_map, job, sph.as_ref());
+    let raw_spirv = emit::emit_spirv(&cfg, &res_map, job, sph.as_ref());
+    let spirv = opt::optimize_spirv_bytes(&raw_spirv);
     let res_json = res_map.to_res_json(job, sph.as_ref());
 
     Ok(CompiledShader { spirv, res_json })
@@ -153,11 +155,13 @@ mod tests {
     #[test]
     fn test_no_contraction_and_workgroup_u32x8_array_stride_isolation() {
         // Compute shader with shared_bytes=32 (8 u32s -> previously collided with support_buffer uint[8] ArrayStride 16!)
-        // + FADD.R R0, R0, R1 + LDS R2, [R0 + 0] + EXIT
+        // + LDS R0, [RZ + 0] + LDS R1, [RZ + 4] + FADD.R R0, R0, R1 + STS [RZ + 0], R0 + EXIT
+        let lds_r0: u64 = (0b11101111010010u64 << 50) | (7u64 << 16) | (255u64 << 8) | 0;
+        let lds_r1: u64 = (0b11101111010010u64 << 50) | (4u64 << 20) | (7u64 << 16) | (255u64 << 8) | 1;
         let fadd_r: u64 = (0b01011100010110u64 << 50) | (1u64 << 20) | (7u64 << 16) | (0u64 << 8) | 0;
-        let lds_32: u64 = (0b11101111010010u64 << 50) | (7u64 << 16) | (0u64 << 8) | 2;
+        let sts_r0: u64 = (0b11101111010110u64 << 50) | (7u64 << 16) | (255u64 << 8) | 0;
         let exit: u64 = (0b11100011000000u64 << 50) | (7u64 << 16) | 15;
-        let code = pack_cs_insts(&[fadd_r, lds_32, exit]);
+        let code = pack_cs_insts(&[lds_r0, lds_r1, fadd_r, sts_r0, exit]);
 
         let job_val: Map<String, Value> = serde_json::from_str(
             r#"{"key":"test_nc_wg8","stage":"cs","local":[8,1,1],"shared":32}"#,
@@ -235,20 +239,26 @@ mod tests {
 
     #[test]
     fn test_ldc_emits_oob_bounds_check() {
-        // LDC.32 R0, c[3][R1 + 0] + EXIT
+        // LDS R1, [RZ + 0] + LDC.32 R0, c[3][R1 + 0] + STS [RZ + 0], R0 + EXIT
         // LDC opcode top bits: 11101111100100xx -> slot at [40:36]=3, size at [50:48]=2 (U32)
+        let lds_r1: u64 = (0b11101111010010u64 << 50) | (7u64 << 16) | (255u64 << 8) | 1;
         let ldc: u64 = (0b11101111100100u64 << 50) | (2u64 << 48) | (3u64 << 36) | (7u64 << 16) | (1u64 << 8) | 0;
+        let sts_r0: u64 = (0b11101111010110u64 << 50) | (7u64 << 16) | (255u64 << 8) | 0;
         let exit: u64 = (0b11100011000000u64 << 50) | (7u64 << 16) | 15;
-        let code = pack_cs_insts(&[ldc, exit]);
+        let code = pack_cs_insts(&[lds_r1, ldc, sts_r0, exit]);
 
         let job_val: Map<String, Value> = serde_json::from_str(
-            r#"{"key":"test_ldc_oob","stage":"cs","local":[8,1,1]}"#,
+            r#"{"key":"test_ldc_oob","stage":"cs","local":[8,1,1],"shared":32,"mkw_mode":true}"#,
         )
         .unwrap();
         let cfg = JobConfig::parse(&job_val, &code).unwrap();
         let out = compile_shader(&code, &cfg).unwrap();
         let words = spv_words(&out.spirv);
 
+        assert!(
+            out.res_json.cbufs.iter().all(|c| (c.flags & 2) == 0),
+            "MKW dynamic LDC must use UBO without flags:2 CBW SSBO"
+        );
         assert!(
             spv_has_op(&words, spirv_writer::OP_VECTOR_EXTRACT_DYNAMIC),
             "expected OpVectorExtractDynamic for LDC"
@@ -312,24 +322,28 @@ mod tests {
 
     #[test]
     fn test_ldc64_self_clobber_reads_ra_once() {
-        // LDC.64 R12, c[1][R12 + 0] (Rd == Ra == 12): must read R12 ONCE before storing word 0!
-        // LDC: top13 = 1110111110010, ls_size=5 (B64) at [50:48], slot=1 at [40:36], ra=12 at [15:8], rd=12 at [7:0]
+        // LDS R12, [RZ + 0]; LDC.64 R12, c[1][R12 + 0]; STS [RZ + 0], R12; STS [RZ + 4], R13; EXIT
+        // In SSA form, both word-0 and word-1 LDC accesses must derive from the original LDS R12 value
+        // (word 0's loaded OpSelect result must NOT feed into word 1's index calculation), and all
+        // scalar Function OpVariables must be promoted away by opt::optimize_spirv_bytes.
+        let lds_r12: u64 = (0b11101111010010u64 << 50) | (7u64 << 16) | (255u64 << 8) | 12;
         let ldc64: u64 = (0b1110111110010u64 << 51) | (5u64 << 48) | (1u64 << 36) | (7u64 << 16) | (12u64 << 8) | 12;
+        let sts_r12: u64 = (0b11101111010110u64 << 50) | (7u64 << 16) | (255u64 << 8) | 12;
+        let sts_r13: u64 = (0b11101111010110u64 << 50) | (4u64 << 20) | (7u64 << 16) | (255u64 << 8) | 13;
         let exit: u64 = (0b11100011000000u64 << 50) | (7u64 << 16) | 15;
-        let code = pack_cs_insts(&[ldc64, exit]);
+        let code = pack_cs_insts(&[lds_r12, ldc64, sts_r12, sts_r13, exit]);
 
         let job_val: Map<String, Value> = serde_json::from_str(
-            r#"{"key":"test_ldc64_self","stage":"cs","local":[32,1,1]}"#,
+            r#"{"key":"test_ldc64_self","stage":"cs","local":[32,1,1],"shared":32}"#,
         )
         .unwrap();
         let cfg = JobConfig::parse(&job_val, &code).unwrap();
         let out = compile_shader(&code, &cfg).unwrap();
         let words = spv_words(&out.spirv);
 
-        // Count OpLoad on Function-scope variables before the two OpStores to R12/R13:
-        // In LDC.64 R12, c[1][R12], R12 must be loaded exactly once (not reloaded between word 0 and word 1).
-        let mut r12_var: Option<u32> = None;
-        let mut r12_loads = 0u32;
+        let mut fn_vars = 0u32;
+        let mut selects = Vec::new();
+        let mut i_adds = Vec::new();
         let mut i = 5;
         while i < words.len() {
             let wc = (words[i] >> 16) as usize;
@@ -337,18 +351,21 @@ mod tests {
             if wc == 0 || i + wc > words.len() {
                 break;
             }
-            // First OpVariable Function u32 is R12 (lowest used GPR in this shader)
-            if op == spirv_writer::OP_VARIABLE && wc >= 4 && words[i + 3] == spirv_writer::SC_FUNCTION && r12_var.is_none() {
-                r12_var = Some(words[i + 2]);
-            }
-            if op == spirv_writer::OP_LOAD && wc >= 4 && Some(words[i + 3]) == r12_var {
-                r12_loads += 1;
+            if op == spirv_writer::OP_VARIABLE && wc >= 4 && words[i + 3] == spirv_writer::SC_FUNCTION {
+                fn_vars += 1;
+            } else if op == spirv_writer::OP_SELECT && wc >= 6 {
+                selects.push(words[i + 2]);
+            } else if op == spirv_writer::OP_I_ADD && wc >= 5 {
+                i_adds.push((words[i + 3], words[i + 4]));
             }
             i += wc;
         }
-        assert_eq!(
-            r12_loads, 1,
-            "LDC.64 R12, c[1][R12] must read base register R12 exactly once before storing word 0"
+        assert_eq!(fn_vars, 0, "Pure-Rust SSA optimizer must promote all scalar Function vars");
+        assert_eq!(selects.len(), 2, "expected 2 LDC.64 word selects");
+        let w0_res = selects[0];
+        assert!(
+            i_adds.iter().all(|&(a, b)| a != w0_res && b != w0_res),
+            "LDC.64 word 1 address calculation must not depend on word 0 result (self-clobber bug)"
         );
     }
 
@@ -513,5 +530,115 @@ mod tests {
             (w[0] & 0xffff) == spirv_writer::OP_CONSTANT as u32 && w[3] == 256.0f32.to_bits()
         });
         assert!(has_256, "TMML must scale by 256.0f32");
+    }
+
+    #[test]
+    fn test_wave64_subgroup_ops_cluster_to_32_lanes() {
+        let exit: u64 = (0b11100011000000u64 << 50) | (7u64 << 16) | 15;
+        let sts_r0: u64 = (0b11101111010110u64 << 50) | (7u64 << 16) | (255u64 << 8) | 0;
+        let lds_r1: u64 = (0b11101111010010u64 << 50) | (7u64 << 16) | (255u64 << 8) | 1;
+
+        let has_cap = |words: &[u32], cap: u32| -> bool {
+            let mut i = 5;
+            while i < words.len() {
+                let wc = (words[i] >> 16) as usize;
+                let op = (words[i] & 0xffff) as u16;
+                if wc == 0 || i + wc > words.len() { break; }
+                if op == spirv_writer::OP_CAPABILITY && wc == 2 && words[i + 1] == cap {
+                    return true;
+                }
+                i += wc;
+            }
+            false
+        };
+        let has_builtin = |words: &[u32], bi: u32| -> bool {
+            let mut i = 5;
+            while i < words.len() {
+                let wc = (words[i] >> 16) as usize;
+                let op = (words[i] & 0xffff) as u16;
+                if wc == 0 || i + wc > words.len() { break; }
+                if op == spirv_writer::OP_DECORATE && wc >= 4
+                    && words[i + 2] == spirv_writer::DEC_BUILTIN && words[i + 3] == bi
+                {
+                    return true;
+                }
+                i += wc;
+            }
+            false
+        };
+
+        // 1. S2R SR_LANEID under subgroup=64 must mask raw lane ID by 31
+        {
+            let s2r_lane: u64 = (0b11110000110010u64 << 50) | (0u64 << 20) | (7u64 << 16) | 0;
+            let code = pack_cs_insts(&[s2r_lane, sts_r0, exit]);
+            let jv: Map<String, Value> = serde_json::from_str(
+                r#"{"key":"w64_lane","stage":"cs","local":[64,1,1],"shared":32,"subgroup":64}"#,
+            ).unwrap();
+            let out = compile_shader(&code, &JobConfig::parse(&jv, &code).unwrap()).unwrap();
+            let words = spv_words(&out.spirv);
+            assert!(has_builtin(&words, spirv_writer::BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID));
+            assert!(spv_has_op(&words, spirv_writer::OP_BITWISE_AND), "Wave64 SR_LANEID must mask with & 31");
+        }
+
+        // 2. S2R SR_LANEMASK_LT (without SR_LANEID) under subgroup=64 must declare lane_id + OpSelect .x/.y
+        {
+            let s2r_lt: u64 = (0b11110000110010u64 << 50) | (57u64 << 20) | (7u64 << 16) | 0;
+            let code = pack_cs_insts(&[s2r_lt, sts_r0, exit]);
+            let jv: Map<String, Value> = serde_json::from_str(
+                r#"{"key":"w64_lt","stage":"cs","local":[64,1,1],"shared":32,"subgroup":64}"#,
+            ).unwrap();
+            let out = compile_shader(&code, &JobConfig::parse(&jv, &code).unwrap()).unwrap();
+            let words = spv_words(&out.spirv);
+            assert!(has_builtin(&words, spirv_writer::BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID));
+            assert!(has_builtin(&words, spirv_writer::BUILTIN_SUBGROUP_LT_MASK));
+            assert!(spv_has_op(&words, spirv_writer::OP_SELECT), "Wave64 SR_LANEMASK_LT must select .x/.y");
+        }
+
+        // 3. VOTE.ALL / VOTE.ANY / VOTE.ALL_EQUAL under subgroup=64 must use half-warp ballot, never full-subgroup ALL/ANY/ALL_EQUAL
+        for mode in 0..3u64 {
+            // ISET.NE.U32 P0, R1, RZ -> VOTE.<mode> R0, P1, P0 -> SEL R0, R0, RZ, P1 -> STS
+            let iset_p0: u64 = (0b01011011011010u64 << 50) | (5u64 << 49) | (7u64 << 16) | (1u64 << 8) | (255u64 << 20) | (0u64 << 3);
+            let vote: u64 = (0b01010000110110u64 << 50) | (mode << 48) | (1u64 << 45) | (0u64 << 39) | (7u64 << 16) | 0;
+            let sel: u64 = (0b01011100101000u64 << 50) | (1u64 << 39) | (255u64 << 20) | (7u64 << 16) | (0u64 << 8) | 0;
+            let code = pack_cs_insts(&[lds_r1, iset_p0, vote, sel, sts_r0, exit]);
+            let jv: Map<String, Value> = serde_json::from_str(
+                r#"{"key":"w64_vote","stage":"cs","local":[64,1,1],"shared":32,"subgroup":64}"#,
+            ).unwrap();
+            let out = compile_shader(&code, &JobConfig::parse(&jv, &code).unwrap()).unwrap();
+            let words = spv_words(&out.spirv);
+            assert!(has_builtin(&words, spirv_writer::BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID));
+            assert!(spv_has_op(&words, spirv_writer::OP_GROUP_NON_UNIFORM_BALLOT));
+            assert!(spv_has_op(&words, spirv_writer::OP_SELECT));
+            assert!(!spv_has_op(&words, spirv_writer::OP_GROUP_NON_UNIFORM_ALL));
+            assert!(!spv_has_op(&words, spirv_writer::OP_GROUP_NON_UNIFORM_ANY));
+            assert!(!spv_has_op(&words, spirv_writer::OP_GROUP_NON_UNIFORM_ALL_EQUAL));
+        }
+
+        // 4. REDUX.IADD under subgroup=64 must emit ClusteredReduce (3) with clusterSize=32 and GroupNonUniformClustered
+        {
+            let redux_add: u64 = (0b01010000110100u64 << 50) | (0u64 << 20) | (7u64 << 16) | (1u64 << 8) | 0;
+            let code = pack_cs_insts(&[lds_r1, redux_add, sts_r0, exit]);
+            let jv: Map<String, Value> = serde_json::from_str(
+                r#"{"key":"w64_redux","stage":"cs","local":[64,1,1],"shared":32,"subgroup":64}"#,
+            ).unwrap();
+            let out = compile_shader(&code, &JobConfig::parse(&jv, &code).unwrap()).unwrap();
+            let words = spv_words(&out.spirv);
+            assert!(
+                has_cap(&words, spirv_writer::CAP_GROUP_NON_UNIFORM_CLUSTERED),
+                "Wave64 REDUX must declare GroupNonUniformClustered (67)"
+            );
+            let mut found_clustered = false;
+            let mut i = 5;
+            while i < words.len() {
+                let wc = (words[i] >> 16) as usize;
+                let op = (words[i] & 0xffff) as u16;
+                if wc == 0 || i + wc > words.len() { break; }
+                if op == spirv_writer::OP_GROUP_NON_UNIFORM_I_ADD && wc == 7 && words[i + 4] == 3 {
+                    found_clustered = true;
+                }
+                i += wc;
+            }
+            assert!(found_clustered, "Wave64 REDUX.IADD must emit GroupOperation::ClusteredReduce (3) with clusterSize");
+        }
     }
 }

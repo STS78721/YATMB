@@ -306,6 +306,12 @@ fn translate_in_file(path: &Path, key: &str, out_dir: &Path) -> Result<()> {
         job.insert("gs_input".into(), Value::String(gname.into()));
     }
 
+    if let Ok(sg_str) = env::var("ST_BENCH_SUBGROUP") {
+        if let Ok(sg) = sg_str.parse::<u32>() {
+            job.insert("subgroup".into(), Value::from(sg));
+        }
+    }
+
     let cfg = JobConfig::parse(&job, code)?;
     let compiled = compile_shader(code, &cfg)?;
     fs::write(out_dir.join(format!("{key}.spv")), &compiled.spirv)?;

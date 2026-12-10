@@ -9,6 +9,7 @@ pub const GENERATOR_MAGIC: u32 = 0;
 
 // SPIR-V Opcodes
 pub const OP_NOP: u16 = 0;
+pub const OP_UNDEF: u16 = 1;
 pub const OP_NAME: u16 = 5;
 pub const OP_MEMBER_NAME: u16 = 6;
 pub const OP_EXTENSION: u16 = 10;
@@ -141,6 +142,7 @@ pub const OP_ATOMIC_U_MAX: u16 = 239;
 pub const OP_ATOMIC_AND: u16 = 240;
 pub const OP_ATOMIC_OR: u16 = 241;
 pub const OP_ATOMIC_XOR: u16 = 242;
+pub const OP_PHI: u16 = 245;
 pub const OP_LOOP_MERGE: u16 = 246;
 pub const OP_SELECTION_MERGE: u16 = 247;
 pub const OP_LABEL: u16 = 248;
@@ -198,6 +200,7 @@ pub const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 pub const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 pub const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 pub const CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE: u32 = 66;
+pub const CAP_GROUP_NON_UNIFORM_CLUSTERED: u32 = 67;
 pub const CAP_SHADER_LAYER: u32 = 69;
 pub const CAP_SHADER_VIEWPORT_INDEX: u32 = 70;
 pub const CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT: u32 = 5254;

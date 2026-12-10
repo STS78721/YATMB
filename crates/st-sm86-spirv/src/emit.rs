@@ -363,11 +363,19 @@ impl<'a> Emitter<'a> {
         }
         if self.res.uses_subgroup_vote {
             self.b.cap(CAP_GROUP_NON_UNIFORM);
-            self.b.cap(CAP_GROUP_NON_UNIFORM_VOTE);
+            if self.job.subgroup > 32 {
+                self.b.cap(CAP_GROUP_NON_UNIFORM_BALLOT);
+            } else {
+                self.b.cap(CAP_GROUP_NON_UNIFORM_VOTE);
+            }
         }
         if self.res.uses_subgroup_arithmetic {
             self.b.cap(CAP_GROUP_NON_UNIFORM);
-            self.b.cap(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
+            if self.job.subgroup > 32 {
+                self.b.cap(CAP_GROUP_NON_UNIFORM_CLUSTERED);
+            } else {
+                self.b.cap(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
+            }
         }
         if self.res.uses_subgroup_shuffle {
             self.b.cap(CAP_GROUP_NON_UNIFORM);
@@ -422,10 +430,10 @@ impl<'a> Emitter<'a> {
         self.b.decorate(sb_var, DEC_BINDING, &[0]);
         self.support_buf_var = sb_var;
 
-        // 2. Constant buffers (UBO + optional MKW flags:2 64 KiB read-only SSBO word view)
+        // 2. Constant buffers (std140 uvec4[4096] UBO — bit-exact for both uint/jump-table and float loads)
         if self.res.cbufs.iter().any(|c| (c.flags & 2) == 0) {
             let c4096 = self.b.const_u32(4096);
-            let arr_v4 = self.b.ty_array_strided(self.t_v4f, c4096, 16);
+            let arr_v4 = self.b.ty_array_strided(self.t_v4u, c4096, 16);
             let cb_struct = self.b.ty_struct(&[arr_v4]);
             self.b.decorate(cb_struct, DEC_BLOCK, &[]);
             self.b.member_decorate(cb_struct, 0, DEC_OFFSET, &[0]);
@@ -828,8 +836,12 @@ impl<'a> Emitter<'a> {
             }
         }
 
-        // Subgroup built-ins (any stage)
-        if self.res.uses_lane_id {
+        // Subgroup built-ins (any stage). On Wave64+ hosts, lane masks and VOTE need SubgroupLocalInvocationId
+        // to select the 32-lane half-warp word (.x for lanes 0..31, .y for lanes 32..63).
+        let needs_lane_id = self.res.uses_lane_id
+            || (self.job.subgroup > 32
+                && (self.res.uses_lane_mask_bits != 0 || self.res.uses_subgroup_vote));
+        if needs_lane_id {
             self.var_lane_id = Some(self.decl_builtin_var(SC_INPUT, self.t_u32, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID));
         }
         if (self.res.uses_lane_mask_bits & (1 << 0)) != 0 {
@@ -2320,53 +2332,26 @@ impl<'a> Emitter<'a> {
     }
 
     fn load_cbuf_f32(&mut self, slot: u32, word_off: u32) -> u32 {
-        if let Some(dp) = self.load_cbuf_draw_param_i32(slot, word_off) {
-            return self.b.bitcast(self.t_f32, dp);
-        }
-        let Some(&var) = self.cbuf_vars.get(&slot) else {
-            return self.b.const_f32(0.0);
-        };
-        let c0 = self.b.const_i32(0);
-        let vec_idx = self.b.const_i32(((word_off >> 2) & 4095) as i32);
-        let comp = self.b.const_i32((word_off & 3) as i32);
-        let ptr_f = self.b.ty_ptr(SC_UNIFORM, self.t_f32);
-        let p = self.b.access_chain(ptr_f, var, &[c0, vec_idx, comp]);
-        self.b.load(self.t_f32, p)
+        let u = self.load_cbuf_u32(slot, word_off);
+        self.b.bitcast(self.t_f32, u)
     }
 
     fn load_cbuf_u32(&mut self, slot: u32, word_off: u32) -> u32 {
         if let Some(dp) = self.load_cbuf_draw_param_i32(slot, word_off) {
             return self.b.bitcast(self.t_u32, dp);
         }
-        let f = self.load_cbuf_f32(slot, word_off);
-        self.b.bitcast(self.t_u32, f)
+        let Some(&var) = self.cbuf_vars.get(&slot) else {
+            return self.b.const_u32(0);
+        };
+        let c0 = self.b.const_i32(0);
+        let vec_idx = self.b.const_i32(((word_off >> 2) & 4095) as i32);
+        let comp = self.b.const_i32((word_off & 3) as i32);
+        let ptr_u = self.b.ty_ptr(SC_UNIFORM, self.t_u32);
+        let p = self.b.access_chain(ptr_u, var, &[c0, vec_idx, comp]);
+        self.b.load(self.t_u32, p)
     }
 
     fn load_cbuf_dyn_u32(&mut self, slot: u32, word_idx: u32) -> u32 {
-        if let Some(&cbw_var) = self.cbuf_w_vars.get(&slot) {
-            // Bounded 64 KiB read-only SSBO view (`flags: 2`, `uint w[16384]`).
-            // Guard `word_idx >= 16384u` first and branch around the load so NVIDIA
-            // Blackwell never issues an OOB load or dynamic UBO indexing fault.
-            let c0_u = self.b.const_u32(0);
-            let res_v = self.b.local_var(self.p_fn_u32, Some(c0_u));
-            self.b.store(res_v, c0_u);
-            let c16384 = self.b.const_u32(16384);
-            let oob = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, self.t_bool, &[word_idx, c16384]);
-            let inb_l = self.b.alloc_id();
-            let merge_l = self.b.alloc_id();
-            self.b.selection_merge(merge_l);
-            self.b.branch_cond(oob, merge_l, inb_l);
-            self.b.label(inb_l);
-            let ci0 = self.b.const_i32(0);
-            let ssbo_sc = self.ssbo_storage_class();
-            let ptr_u = self.b.ty_ptr(ssbo_sc, self.t_u32);
-            let p = self.b.access_chain(ptr_u, cbw_var, &[ci0, word_idx]);
-            let val = self.b.load(self.t_u32, p);
-            self.b.store(res_v, val);
-            self.b.branch(merge_l);
-            self.b.label(merge_l);
-            return self.b.load(self.t_u32, res_v);
-        }
         let Some(&var) = self.cbuf_vars.get(&slot) else {
             return self.b.const_u32(0);
         };
@@ -2379,11 +2364,10 @@ impl<'a> Emitter<'a> {
         let in_bounds = self.b.emit_res(OP_U_LESS_THAN, self.t_bool, &[v_raw, c4096]);
         let vec_idx = self.b.emit_res(OP_BITWISE_AND, self.t_u32, &[v_raw, c4095]);
         let comp = self.b.emit_res(OP_BITWISE_AND, self.t_u32, &[word_idx, c3]);
-        let ptr_v4 = self.b.ty_ptr(SC_UNIFORM, self.t_v4f);
+        let ptr_v4 = self.b.ty_ptr(SC_UNIFORM, self.t_v4u);
         let p = self.b.access_chain(ptr_v4, var, &[c0, vec_idx]);
-        let v4 = self.b.load(self.t_v4f, p);
-        let f = self.b.emit_res(OP_VECTOR_EXTRACT_DYNAMIC, self.t_f32, &[v4, comp]);
-        let val = self.b.bitcast(self.t_u32, f);
+        let v4 = self.b.load(self.t_v4u, p);
+        let val = self.b.emit_res(OP_VECTOR_EXTRACT_DYNAMIC, self.t_u32, &[v4, comp]);
         let cz = self.b.const_u32(0);
         self.b.select(self.t_u32, in_bounds, val, cz)
     }
@@ -4854,7 +4838,15 @@ impl<'a> Emitter<'a> {
     fn emit_s2r(&mut self, inst: &DecodedInst) {
         let sreg = ((inst.raw >> 20) & 0xff) as u32;
         let val = match sreg {
-            0 => self.var_lane_id.map(|v| self.b.load(self.t_u32, v)).unwrap_or_else(|| self.b.const_u32(0)),
+            0 => self.var_lane_id.map(|v| {
+                let raw = self.b.load(self.t_u32, v);
+                if self.job.subgroup > 32 {
+                    let c31 = self.b.const_u32(31);
+                    self.b.emit_res(OP_BITWISE_AND, self.t_u32, &[raw, c31])
+                } else {
+                    raw
+                }
+            }).unwrap_or_else(|| self.b.const_u32(0)),
             17 => self.var_invocation_id.map(|v| {
                 let i = self.b.load(self.t_i32, v);
                 self.b.bitcast(self.t_u32, i)
@@ -4915,10 +4907,32 @@ impl<'a> Emitter<'a> {
         self.write_gpr_u32(inst, inst.rd(), val_u);
     }
 
+    fn extract_warp_ballot(&mut self, v4: u32) -> u32 {
+        if self.job.subgroup <= 32 {
+            self.b.emit_res(OP_COMPOSITE_EXTRACT, self.t_u32, &[v4, 0])
+        } else if self.job.subgroup <= 64 {
+            let raw_lane = self.var_lane_id.map(|v| self.b.load(self.t_u32, v))
+                .unwrap_or_else(|| self.b.const_u32(0));
+            let c0 = self.b.const_u32(0);
+            let c32 = self.b.const_u32(32);
+            let bit = self.b.emit_res(OP_BITWISE_AND, self.t_u32, &[raw_lane, c32]);
+            let hi = self.b.emit_res(OP_I_NOT_EQUAL, self.t_bool, &[bit, c0]);
+            let lo_w = self.b.emit_res(OP_COMPOSITE_EXTRACT, self.t_u32, &[v4, 0]);
+            let hi_w = self.b.emit_res(OP_COMPOSITE_EXTRACT, self.t_u32, &[v4, 1]);
+            self.b.select(self.t_u32, hi, hi_w, lo_w)
+        } else {
+            let raw_lane = self.var_lane_id.map(|v| self.b.load(self.t_u32, v))
+                .unwrap_or_else(|| self.b.const_u32(0));
+            let c5 = self.b.const_u32(5);
+            let word_idx = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[raw_lane, c5]);
+            self.b.emit_res(OP_VECTOR_EXTRACT_DYNAMIC, self.t_u32, &[v4, word_idx])
+        }
+    }
+
     fn load_lane_mask_x(&mut self, var: Option<u32>) -> u32 {
         if let Some(v) = var {
             let v4 = self.b.load(self.t_v4u, v);
-            self.b.emit_res(OP_COMPOSITE_EXTRACT, self.t_u32, &[v4, 0])
+            self.extract_warp_ballot(v4)
         } else {
             self.b.const_u32(0)
         }
@@ -4930,12 +4944,34 @@ impl<'a> Emitter<'a> {
         let sp = self.read_pred(((inst.raw >> 39) & 7) as u8, ((inst.raw >> 42) & 1) != 0);
         let scope = self.b.const_u32(SCOPE_SUBGROUP);
         let ballot_v4 = self.b.emit_res(OP_GROUP_NON_UNIFORM_BALLOT, self.t_v4u, &[scope, sp]);
-        let ballot_x = self.b.emit_res(OP_COMPOSITE_EXTRACT, self.t_u32, &[ballot_v4, 0]);
-        let vpred = match mode {
-            0 => self.b.emit_res(OP_GROUP_NON_UNIFORM_ALL, self.t_bool, &[scope, sp]),
-            1 => self.b.emit_res(OP_GROUP_NON_UNIFORM_ANY, self.t_bool, &[scope, sp]),
-            2 => self.b.emit_res(OP_GROUP_NON_UNIFORM_ALL_EQUAL, self.t_bool, &[scope, sp]),
-            _ => sp,
+        let ballot_x = self.extract_warp_ballot(ballot_v4);
+        let vpred = if self.job.subgroup <= 32 {
+            match mode {
+                0 => self.b.emit_res(OP_GROUP_NON_UNIFORM_ALL, self.t_bool, &[scope, sp]),
+                1 => self.b.emit_res(OP_GROUP_NON_UNIFORM_ANY, self.t_bool, &[scope, sp]),
+                2 => self.b.emit_res(OP_GROUP_NON_UNIFORM_ALL_EQUAL, self.t_bool, &[scope, sp]),
+                _ => sp,
+            }
+        } else {
+            let c0 = self.b.const_u32(0);
+            match mode {
+                0 => {
+                    let c_true = self.b.const_bool(true);
+                    let act_v4 = self.b.emit_res(OP_GROUP_NON_UNIFORM_BALLOT, self.t_v4u, &[scope, c_true]);
+                    let act_x = self.extract_warp_ballot(act_v4);
+                    self.b.emit_res(OP_I_EQUAL, self.t_bool, &[ballot_x, act_x])
+                }
+                1 => self.b.emit_res(OP_I_NOT_EQUAL, self.t_bool, &[ballot_x, c0]),
+                2 => {
+                    let c_true = self.b.const_bool(true);
+                    let act_v4 = self.b.emit_res(OP_GROUP_NON_UNIFORM_BALLOT, self.t_v4u, &[scope, c_true]);
+                    let act_x = self.extract_warp_ballot(act_v4);
+                    let all_false = self.b.emit_res(OP_I_EQUAL, self.t_bool, &[ballot_x, c0]);
+                    let all_true = self.b.emit_res(OP_I_EQUAL, self.t_bool, &[ballot_x, act_x]);
+                    self.b.emit_res(OP_LOGICAL_OR, self.t_bool, &[all_false, all_true])
+                }
+                _ => sp,
+            }
         };
         self.write_pred(inst, vp_dest, vpred);
         self.write_gpr_u32(inst, inst.rd(), ballot_x);
@@ -4945,24 +4981,33 @@ impl<'a> Emitter<'a> {
         let src_u = self.read_gpr_u32(inst.ra());
         let op = ((inst.raw >> 20) & 7) as u32;
         let scope = self.b.const_u32(SCOPE_SUBGROUP);
-        // GroupOperation::Reduce = 0 (literal operand)
+        let clustered = self.job.subgroup > 32;
+        let c32 = if clustered { self.b.const_u32(32) } else { 0 };
+        // GroupOperation::Reduce = 0, GroupOperation::ClusteredReduce = 3 (clusterSize = 32 for 32-lane warp)
+        let emit_op = |b: &mut SpirvBuilder, opcode: u16, ty: u32, val: u32| -> u32 {
+            if clustered {
+                b.emit_res(opcode, ty, &[scope, 3, val, c32])
+            } else {
+                b.emit_res(opcode, ty, &[scope, 0, val])
+            }
+        };
         let res_u = match op {
-            0 => self.b.emit_res(OP_GROUP_NON_UNIFORM_I_ADD, self.t_u32, &[scope, 0, src_u]),
-            1 => self.b.emit_res(OP_GROUP_NON_UNIFORM_U_MIN, self.t_u32, &[scope, 0, src_u]),
+            0 => emit_op(&mut self.b, OP_GROUP_NON_UNIFORM_I_ADD, self.t_u32, src_u),
+            1 => emit_op(&mut self.b, OP_GROUP_NON_UNIFORM_U_MIN, self.t_u32, src_u),
             2 => {
                 let src_i = self.b.bitcast(self.t_i32, src_u);
-                let r_i = self.b.emit_res(OP_GROUP_NON_UNIFORM_S_MIN, self.t_i32, &[scope, 0, src_i]);
+                let r_i = emit_op(&mut self.b, OP_GROUP_NON_UNIFORM_S_MIN, self.t_i32, src_i);
                 self.b.bitcast(self.t_u32, r_i)
             }
-            3 => self.b.emit_res(OP_GROUP_NON_UNIFORM_U_MAX, self.t_u32, &[scope, 0, src_u]),
+            3 => emit_op(&mut self.b, OP_GROUP_NON_UNIFORM_U_MAX, self.t_u32, src_u),
             4 => {
                 let src_i = self.b.bitcast(self.t_i32, src_u);
-                let r_i = self.b.emit_res(OP_GROUP_NON_UNIFORM_S_MAX, self.t_i32, &[scope, 0, src_i]);
+                let r_i = emit_op(&mut self.b, OP_GROUP_NON_UNIFORM_S_MAX, self.t_i32, src_i);
                 self.b.bitcast(self.t_u32, r_i)
             }
-            5 => self.b.emit_res(OP_GROUP_NON_UNIFORM_BITWISE_OR, self.t_u32, &[scope, 0, src_u]),
-            6 => self.b.emit_res(OP_GROUP_NON_UNIFORM_BITWISE_AND, self.t_u32, &[scope, 0, src_u]),
-            _ => self.b.emit_res(OP_GROUP_NON_UNIFORM_BITWISE_XOR, self.t_u32, &[scope, 0, src_u]),
+            5 => emit_op(&mut self.b, OP_GROUP_NON_UNIFORM_BITWISE_OR, self.t_u32, src_u),
+            6 => emit_op(&mut self.b, OP_GROUP_NON_UNIFORM_BITWISE_AND, self.t_u32, src_u),
+            _ => emit_op(&mut self.b, OP_GROUP_NON_UNIFORM_BITWISE_XOR, self.t_u32, src_u),
         };
         self.write_gpr_u32(inst, inst.rd(), res_u);
     }

@@ -2320,17 +2320,16 @@ pub fn analyze_resources(cfg: &Cfg, job: &JobConfig, sph: Option<&ShaderHeader>)
     map.used_gprs = used_gprs;
     map.used_preds = used_preds;
 
-    // Assign bindings to constant buffers (after textures/images/sbufs, or deterministic sorted order)
+    // Assign bindings to constant buffers (after textures/images/sbufs, or deterministic sorted order).
+    // Dynamic cbuf reads index directly into the std140 uvec4[4096] UBO via branchless masking + OpSelect,
+    // avoiding separate flags:2 CB{n}W readonly SSBO views (which trigger NVIDIA Blackwell 621.xx IP-invalid
+    // device faults and 64 KiB per-miss scratch churn).
+    let _ = cbuf_dyn_slots;
     for slot in cbuf_slots {
         let binding = next_binding;
         next_binding += 1;
         map.cbuf_slot_to_binding.insert(slot, binding);
         map.cbufs.push(CbufDesc { binding, slot, flags: 0 });
-        if job.mkw_mode && cbuf_dyn_slots.contains(&slot) {
-            let binding_w = next_binding;
-            next_binding += 1;
-            map.cbufs.push(CbufDesc { binding: binding_w, slot, flags: 2 });
-        }
     }
 
     // Ensure local/shared memory sizes respect SPH/job hints
