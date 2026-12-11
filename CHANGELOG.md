@@ -1,5 +1,29 @@
 # Changelog
 
+## SteelTemple YATMB 0.3.5 — Automatic Vulkan 1.4 Fast-Path & Universal SSE4.2 CPU Support
+
+Performance, hardware-reach, and rendering efficiency update introducing an automatic **Vulkan 1.4 fast-path** (with seamless fallback to Vulkan 1.3) alongside **universal SSE4.2 (`x86-64-v2`) & auto-AVX2 (`x86-64-v3`) CPU compatibility** for older processors.
+
+### Highlights
+
+- **Automatic Vulkan 1.4 Fast-Path (Auto-Fallback to Vulkan 1.3):**
+  - Automatically negotiates `VK_API_VERSION_1_4` when both the system loader and GPU driver support Vulkan 1.4, and falls back cleanly to Vulkan 1.3 on older GPUs or drivers (disable anytime with `TOTK_VK14=0`).
+  - **`hostImageCopy` Direct CPU-to-VRAM Texture Uploads:** Streams uncompressed and BCn/ASTC textures directly from CPU memory into GPU-tiled VRAM (`vkCopyMemoryToImage`) with zero-submit host layout transitions (`vkTransitionImageLayout`), bypassing staging buffer copies and queue submits.
+  - **`hostImageCopy` Zero-Submit VRAM-to-CPU Readbacks:** Performs direct host-side texture readbacks (`vkCopyImageToMemory`) whenever a texture's GPU write fence has already completed, eliminating staging buffers and extra command submissions.
+  - **`maintenance5` Inline Shader Modules & `maintenance6`:** Chains `VkShaderModuleCreateInfo` directly onto graphics, Graphics Pipeline Library, and compute pipeline creation, eliminating `vkCreateShaderModule`/`vkDestroyShaderModule` churn during shader loading and warmup.
+  - **Zero-Copy `indexTypeUint8` Byte Index Buffers:** Feeds 8-bit guest index buffers natively to Vulkan via `VK_INDEX_TYPE_UINT8`, skipping CPU-side 8-to-16-bit widening copies.
+  - Verified with **0 Vulkan validation errors** under `TOTK_VK_VALIDATION=1` on cold pipeline caches (`mean 59.6 fps`, `1% low 55.6 fps`).
+- **Universal SSE4.2 (`x86-64-v2`) & Auto-AVX2 (`x86-64-v3`) CPU Support (#16):**
+  - Shipped prebuilt runtime libraries (`libyatmbrt.a`) now target **`x86-64-v2` (SSE4.2)** (`0` AVX2/FMA/BMI2 instructions), resolving `STATUS_ILLEGAL_INSTRUCTION` (`0xC000001D`) crashes on older non-AVX2 CPUs (e.g., Intel Core i7-3xxx / Xeon / AMD FX).
+  - Both `st-recomp` (Windows Pure-Rust pipeline) and `tools/build_game.py` (Linux/Steam Deck AppImage & source builds) automatically detect AVX2+FMA+BMI2+F16C at build time: modern CPUs compile lifted game code at full `x86-64-v3` speed while older CPUs automatically target `x86-64-v2` (overrideable via `ST_CPU_ARCH=v2|v3`).
+- **Clean Zero-Config Defaults:** No personal `.ini` settings, saves, shader caches, or game files are bundled.
+
+### Install & Update
+
+- **From `0.3.0+` (Windows & Linux):** Click **Check Updates** inside **YATMBLauncher** for 1-click in-app updates, then click **Update & Relink v0.3.5** to link the updated Vulkan 1.4 & SSE4.2 runtime into your existing built game (your saves, `yatmb.ini`, dumps, and mods are preserved).
+- **New Install (Windows):** Run `SteelTemple-YATMB-0.3.5-Full-Setup-Wizard.exe` (no admin required) or extract `SteelTemple-YATMB-0.3.5-Portable-StandAlone.zip`.
+- **Linux & Steam Deck:** Download `SteelTemple-YATMB-0.3.5-x86_64.AppImage`, make it executable (`chmod +x`), and launch directly (no Proton or system compilers required).
+
 ## SteelTemple YATMB 0.3.4 — Linux / Steam Deck GPU Hang Fix, Wave64 Shaders, SSA Shader Optimizer & UMA Memory Fix
 
 - **Fixed Linux / Steam Deck / AMD RADV 3D GPU Hang (`VK_ERROR_DEVICE_LOST -4`) (#6):**

@@ -47,8 +47,17 @@ typedef struct VkCtx {
         gpu_is_intel_arc,
         has_astc_ldr,                       // textureCompressionASTC_LDR (enabled when reported)
         has_image_compression_control,      // VK_EXT_image_compression_control: depth/colour images can refuse the metadata tail
-        has_depth_bias_control;             // VK_EXT_depth_bias_control + FORCE_UNORM (Orchid/Maxwell format-dependent r)
+        has_depth_bias_control,             // VK_EXT_depth_bias_control + FORCE_UNORM (Orchid/Maxwell format-dependent r)
+        has_maintenance5,                   // Vulkan 1.4 core: maintenance5 (inline VkShaderModuleCreateInfo)
+        has_maintenance6,                   // Vulkan 1.4 core: maintenance6
+        has_host_image_copy,                // Vulkan 1.4 core: hostImageCopy (direct CPU->VRAM tiled uploads & host transitions)
+        has_host_image_copy_src,            // Vulkan 1.4 core: hostImageCopy direct readbacks (VRAM->CPU from GENERAL)
+        has_index_type_uint8;               // Vulkan 1.4 core: indexTypeUint8 (zero-copy byte index buffers)
+    uint32_t api_version;                   // negotiated Vulkan API version (VK_API_VERSION_1_4 when supported, else 1_3)
     PFN_vkCmdSetDepthBias2EXT cmd_set_depth_bias2;  // set when has_depth_bias_control
+    PFN_vkCopyMemoryToImage copy_memory_to_image;
+    PFN_vkCopyImageToMemory copy_image_to_memory;
+    PFN_vkTransitionImageLayout transition_image_layout;
     // Feedback loops (maxwell.md 1.9, vk_exec_draw.c feedback_prepare): a draw samples a target of its open pass that
     // an earlier draw of the pass wrote. TOTK_FEEDBACK=0: VK_FEEDBACK_OFF (sampled in GENERAL without a barrier, the
     // old behaviour); VK_FEEDBACK_LAYOUT with VK_EXT_attachment_feedback_loop_layout and dynamicRenderingLocalRead
@@ -273,7 +282,6 @@ void vk_mem_mirror_prologue(VkCommandBuffer cb);
 // which copies the bytes back into guest memory before telling the texture cache (vk_guest_written).
 void vk_mem_shadow_sync(void);
 void vk_mem_gpu_pending(uint64_t addr, uint64_t size);
-void vk_mem_gpu_pending_stage(uint64_t addr, uint64_t size);
 void vk_gpu_written(uint64_t addr, uint64_t size);
 int vk_mem_mirror_probe(uint64_t addr);   // --probe-vkexec: the pool at addr gets its mirror as on a first buffer use;
                                           // 1 when it has one

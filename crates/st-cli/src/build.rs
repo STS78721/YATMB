@@ -88,6 +88,36 @@ fn parse_hex_u64(s: &str) -> Result<u64> {
     u64::from_str_radix(trimmed, 16).with_context(|| format!("invalid hex integer: {s:?}"))
 }
 
+/// Pick the safest fast x86-64 microarchitecture for this host CPU.
+/// Modern CPUs (AVX2 + FMA + BMI2 + F16C) compile lifted ARM64 FP/SIMD code with `-march=x86-64-v3`.
+/// Older SSE4.2 CPUs (Nehalem/Sandy Bridge/Ivy Bridge/older Xeon) automatically fall back to `-march=x86-64-v2`
+/// so player-built executables never crash with STATUS_ILLEGAL_INSTRUCTION (0xC000001D).
+/// Override with `ST_CPU_ARCH=v2` or `ST_CPU_ARCH=v3`.
+pub fn host_x86_march() -> &'static str {
+    if let Ok(v) = std::env::var("ST_CPU_ARCH") {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "v2" | "sse" | "sse4.2" | "x86-64-v2" => return "x86-64-v2",
+            "v3" | "avx2" | "x86-64-v3" => return "x86-64-v3",
+            _ => {}
+        }
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("bmi2")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            return "x86-64-v3";
+        }
+        return "x86-64-v2";
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        "x86-64-v2"
+    }
+}
+
 fn find_clang(toolchain: &Path) -> Result<(PathBuf, PathBuf)> {
     let bin = toolchain.join("bin");
     let exe_sfx = if cfg!(windows) { ".exe" } else { "" };
@@ -373,6 +403,8 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
         )
     };
 
+    let march = host_x86_march();
+    eprintln!("st-recomp build: CPU ISA target = -march={march} (set ST_CPU_ARCH=v2|v3 to override)");
     let mut nj = String::with_capacity(gen_files.len() * 140 + 4096);
     writeln!(nj, "# Written by st-recomp (Rust); do not edit.")?;
     writeln!(nj, "ninja_required_version = 1.10")?;
@@ -380,7 +412,7 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
     writeln!(nj, "cc = {}", quote_arg(&clang))?;
     writeln!(
         nj,
-        "genflags = {sysroot_flags}-O1 -fno-strict-aliasing -Wno-return-type -Wno-unused-label -fvisibility=hidden -march=x86-64-v3 -I {} -I {}",
+        "genflags = {sysroot_flags}-O1 -fno-strict-aliasing -Wno-return-type -Wno-unused-label -fvisibility=hidden -march={march} -I {} -I {}",
         quote_arg(&cfg.runtime_dir),
         quote_arg(&cfg.gen_dir)
     )?;
@@ -396,7 +428,7 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
     };
     writeln!(
         nj,
-        "rtflags = {sysroot_flags}-O2 -g -Wall -fno-strict-aliasing -march=x86-64-v3{win_def} -I {} -I {} -I {} -I {}{vma_inc_flag} -I {}",
+        "rtflags = {sysroot_flags}-O2 -g -Wall -fno-strict-aliasing -march={march}{win_def} -I {} -I {} -I {} -I {}{vma_inc_flag} -I {}",
         quote_arg(&cfg.runtime_dir),
         quote_arg(&cfg.gen_dir),
         quote_arg(&cfg.out_dir),

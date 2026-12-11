@@ -96,9 +96,37 @@ NINJA = UCRT / 'ninja.exe' if WIN else on_path('ninja')
 SDL3_DLLS = [UCRT / 'SDL3.dll', UCRT / 'libiconv-2.dll', UCRT / 'libopus-0.dll'] if WIN else []
 
 # Flags for generated code as LAS Recomp builds it (Makefile GENFLAGS, Windows), plus -march for the FP/SIMD lowering.
+# Shipped prebuilt runtime libraries use x86-64-v2 (SSE4.2) so older non-AVX2 CPUs never hit ILLEGAL_INSTRUCTION;
+# local player builds auto-use x86-64-v3 on AVX2+FMA CPUs or override via ST_CPU_ARCH=v2|v3.
+def _host_has_x86_v3() -> bool:
+    if sys.platform == 'win32':
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            # PF_AVX2_INSTRUCTIONS_AVAILABLE = 40
+            return bool(k32.IsProcessorFeaturePresent(40))
+        except Exception:
+            return False
+    try:
+        txt = Path('/proc/cpuinfo').read_text(errors='ignore')
+        for line in txt.splitlines():
+            if line.lower().startswith('flags'):
+                flags = set(line.split(':', 1)[1].split())
+                return {'avx2', 'fma', 'bmi1', 'bmi2', 'f16c'}.issubset(flags)
+    except OSError:
+        pass
+    return False
+
+
+_CPU_ENV = os.environ.get('ST_CPU_ARCH', '').strip().lower()
+_DEFAULT_MARCH = 'x86-64-v2' if _CPU_ENV in ('v2', 'sse', 'sse4.2', 'x86-64-v2') else (
+    'x86-64-v3' if _CPU_ENV in ('v3', 'avx2', 'x86-64-v3') else (
+        'x86-64-v2' if '--make-runtime-lib' in sys.argv else ('x86-64-v3' if _host_has_x86_v3() else 'x86-64-v2')
+    )
+)
 GEN_FLAGS = ['-O1', '-fno-strict-aliasing', '-Wno-return-type', '-Wno-unused-label', '-fvisibility=hidden',
-             '-march=x86-64-v3']
-RT_FLAGS = ['-O2', '-g', '-Wall', '-fno-strict-aliasing', '-march=x86-64-v3']
+             f'-march={_DEFAULT_MARCH}']
+RT_FLAGS = ['-O2', '-g', '-Wall', '-fno-strict-aliasing', f'-march={_DEFAULT_MARCH}']
 if WIN:
     # _WIN32_WINNT: Windows 10, the port's minimum. MSYS2's headers default to it, llvm-mingw's (the release toolchain)
     # to Windows 7, which hides the per-monitor DPI functions gfx_window_win.c and dpi_probe_win.c call.

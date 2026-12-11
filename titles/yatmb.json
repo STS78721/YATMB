@@ -3,7 +3,7 @@
   "short_name": "yatmb",
   "display_name": "Yoshi and the Mysterious Book",
   "subtitle": "SteelTemple YATMB  \u00b7  Native PC Recompilation",
-  "port_version": "0.3.4",
+  "port_version": "0.3.5",
   "display_version": "1.0.2",
   "exe_name": "yatmb.exe",
   "ini_name": "yatmb.ini",
