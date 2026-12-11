@@ -1,5 +1,23 @@
 # Changelog
 
+## SteelTemple YATMB 0.3.6 — Discrete GPU Performance Hotfix
+
+Quick hotfix for the Vulkan 1.4 fast path introduced in `0.3.5`.
+
+### Fixes
+
+- **Fixed possible frame-rate drops on discrete graphics cards:** The direct VRAM-to-CPU texture readback path (`vkCopyImageToMemory`) reads video memory over PCIe at uncached speed. On desktop NVIDIA, AMD and Intel Arc cards this could stall rendering when the game reads larger textures back. On discrete GPUs these readbacks now go through the GPU's copy engine again; integrated GPUs and Steam Deck (shared memory) keep the direct path.
+- **All other Vulkan 1.4 gains stay active:** direct CPU-to-VRAM texture uploads (`hostImageCopy`), inline shader modules (`maintenance5`), `maintenance6` and zero-copy byte index buffers (`indexTypeUint8`).
+- Override for testing: `TOTK_VK14_HOST_READBACK=1` (force on) or `=0` (force off).
+
+### Install & Update
+
+- **From `0.3.0+` (Windows & Linux):** Click **Check Updates** in **YATMBLauncher**, then **Update & Relink v0.3.6**. Saves, `yatmb.ini`, dumps and mods are kept.
+- **New install (Windows):** Run `SteelTemple-YATMB-0.3.6-Full-Setup-Wizard.exe` or extract `SteelTemple-YATMB-0.3.6-Portable-StandAlone.zip`.
+- **Linux & Steam Deck:** Download `SteelTemple-YATMB-0.3.6-x86_64.AppImage`, `chmod +x` it and run it.
+
+---
+
 ## SteelTemple YATMB 0.3.5 — Automatic Vulkan 1.4 Fast-Path & Universal SSE4.2 CPU Support
 
 Performance, hardware-reach, and rendering efficiency update introducing an automatic **Vulkan 1.4 fast-path** (with seamless fallback to Vulkan 1.3) alongside **universal SSE4.2 (`x86-64-v2`) & auto-AVX2 (`x86-64-v3`) CPU compatibility** for older processors.
