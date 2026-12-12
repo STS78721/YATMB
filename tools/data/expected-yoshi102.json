@@ -2,7 +2,7 @@
   "_comment": "Yoshi and the Mysterious Book (1.0.2) ExeFS. Hashes only; no game data.",
   "short_name": "yatmb",
   "display_name": "Yoshi and the Mysterious Book",
-  "port_version": "0.3.7",
+  "port_version": "0.3.8",
   "display_version": "1.0.2",
   "title_id": "0400245021D2C000",
   "wraps": [
