@@ -3,7 +3,7 @@
   "short_name": "yatmb",
   "display_name": "Yoshi and the Mysterious Book",
   "subtitle": "SteelTemple YATMB  \u00b7  Native PC Recompilation",
-  "port_version": "0.3.6",
+  "port_version": "0.3.7",
   "display_version": "1.0.2",
   "exe_name": "yatmb.exe",
   "ini_name": "yatmb.ini",
@@ -21,21 +21,66 @@
     "sdk"
   ],
   "supported_languages": [
-    { "code": "auto", "label": "Auto (System)" },
-    { "code": "en-US", "label": "English (US)" },
-    { "code": "en-GB", "label": "English (UK)" },
-    { "code": "ja", "label": "Japanese (ja)" },
-    { "code": "fr", "label": "French (fr)" },
-    { "code": "fr-CA", "label": "French - Canada (fr-CA)" },
-    { "code": "de", "label": "German (de)" },
-    { "code": "it", "label": "Italian (it)" },
-    { "code": "es", "label": "Spanish (es)" },
-    { "code": "es-419", "label": "Spanish - Latin America (es-419)" },
-    { "code": "nl", "label": "Dutch (nl)" },
-    { "code": "pt-BR", "label": "Portuguese - Brazil (pt-BR)" },
-    { "code": "ko", "label": "Korean (ko)" },
-    { "code": "zh-Hans", "label": "Chinese - Simplified (zh-Hans)" },
-    { "code": "zh-Hant", "label": "Chinese - Traditional (zh-Hant)" }
+    {
+      "code": "auto",
+      "label": "Auto (System)"
+    },
+    {
+      "code": "en-US",
+      "label": "English (US)"
+    },
+    {
+      "code": "en-GB",
+      "label": "English (UK)"
+    },
+    {
+      "code": "ja",
+      "label": "Japanese (ja)"
+    },
+    {
+      "code": "fr",
+      "label": "French (fr)"
+    },
+    {
+      "code": "fr-CA",
+      "label": "French - Canada (fr-CA)"
+    },
+    {
+      "code": "de",
+      "label": "German (de)"
+    },
+    {
+      "code": "it",
+      "label": "Italian (it)"
+    },
+    {
+      "code": "es",
+      "label": "Spanish (es)"
+    },
+    {
+      "code": "es-419",
+      "label": "Spanish - Latin America (es-419)"
+    },
+    {
+      "code": "nl",
+      "label": "Dutch (nl)"
+    },
+    {
+      "code": "pt-BR",
+      "label": "Portuguese - Brazil (pt-BR)"
+    },
+    {
+      "code": "ko",
+      "label": "Korean (ko)"
+    },
+    {
+      "code": "zh-Hans",
+      "label": "Chinese - Simplified (zh-Hans)"
+    },
+    {
+      "code": "zh-Hant",
+      "label": "Chinese - Traditional (zh-Hant)"
+    }
   ],
   "theme": {
     "accent_hex": "#60E244",
@@ -49,11 +94,23 @@
   "features": {
     "smaa": false,
     "frame_gen": false,
-    "fps_options": ["30", "60"],
+    "fps_options": [
+      "30",
+      "60"
+    ],
     "menu_themes": [
-      { "code": "storybook", "label": "Storybook (Emerald Forest)" },
-      { "code": "light", "label": "Light (White)" },
-      { "code": "dark", "label": "Dark (Black)" }
+      {
+        "code": "storybook",
+        "label": "Storybook (Emerald Forest)"
+      },
+      {
+        "code": "light",
+        "label": "Light (White)"
+      },
+      {
+        "code": "dark",
+        "label": "Dark (Black)"
+      }
     ]
   },
   "shaders": {

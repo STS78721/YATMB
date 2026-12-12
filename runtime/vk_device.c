@@ -473,6 +473,33 @@ static int create_device(void) {
         }
         if (!g_vk.copy_memory_to_image || !g_vk.transition_image_layout || !gen_dst)
             g_vk.has_host_image_copy = 0;
+        // On discrete GPUs without full Resizable BAR (e.g. 214-256 MiB BAR on RTX 2060/3080) or when
+        // identicalMemoryTypeRequirements is VK_FALSE, adding VK_IMAGE_USAGE_HOST_TRANSFER_BIT removes
+        // DEVICE_LOCAL VRAM from image memory types and spills UE5 render targets/textures into system RAM
+        // over PCIe (collapsing FPS to ~8-16 fps). Gate host_image_copy to UMA/iGPUs and full-ReBAR GPUs.
+        if (g_vk.has_host_image_copy) {
+            VkPhysicalDeviceMemoryProperties mp;
+            vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mp);
+            uint64_t rebar_mib = 0;
+            for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+                VkMemoryPropertyFlags fl = mp.memoryTypes[i].propertyFlags;
+                if ((fl & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) ==
+                    (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+                    uint64_t mib = mp.memoryHeaps[mp.memoryTypes[i].heapIndex].size >> 20;
+                    if (mib > rebar_mib) rebar_mib = mib;
+                }
+            }
+            int is_discrete = (p2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+            int ident_mem = (hicp.identicalMemoryTypeRequirements != VK_FALSE);
+            int hc_want = !is_discrete || (ident_mem && rebar_mib >= 512);
+            const char *hc_env = getenv("TOTK_VK14_HOST_COPY");
+            if (hc_env && *hc_env) hc_want = (*hc_env != '0');
+            if (!hc_want) {
+                g_vk.has_host_image_copy = 0;
+                rt_log("vk: Vulkan 1.4 host_image_copy off on discrete GPU (rebar=%llu MiB, identical_mem=%d): keeping images in fast DEVICE_LOCAL VRAM",
+                       (unsigned long long)rebar_mib, ident_mem);
+            }
+        }
         // vkCopyImageToMemory performs direct CPU reads from VRAM: fast on UMA/integrated GPUs,
         // but uncached PCIe reads on discrete GPUs stall on multi-MiB readbacks.
         int rb_want = (p2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);

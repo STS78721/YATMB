@@ -464,7 +464,10 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
                    (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
     if (fb_usage) ci.usage = usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
     int host_copy = 0;
-    if (c->has_host_image_copy && !ds && samples == 1 && !block_views && tex_mirrored(t) && !nvn_gpu_only(k->addr)) {
+    const uint32_t rt_flags = NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET;
+    const int astc_gpu_img = f.astc_bw && vk_astc_mode() == VK_ASTC_GPU;
+    if (c->has_host_image_copy && !ds && samples == 1 && !block_views && !astc_gpu_img &&
+        !(d->flags & rt_flags) && tex_mirrored(t) && !nvn_gpu_only(k->addr)) {
         VkFormatProperties3 fp3 = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
         VkFormatProperties2 fp2 = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &fp3};
         vkGetPhysicalDeviceFormatProperties2(c->phys, ci.format, &fp2);
