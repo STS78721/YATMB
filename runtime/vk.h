@@ -96,6 +96,13 @@ int vk_gpu_is_rx9000(void);
 int vk_gpu_is_intel(void);
 int vk_gpu_is_intel_arc(void);
 int vk_has_amd_antilag(void);
+int vk_has_reflex(void);
+uint64_t vk_reflex_begin_frame(void);
+uint64_t vk_reflex_current_present_id(void);
+void vk_reflex_sleep(void);
+void vk_reflex_marker(int marker);
+void vk_antilag_sleep(void);
+void vk_antilag_present(void);
 
 VkCtx *vk_ctx(void);                        // NULL until vk_init() succeeded
 int vk_init(void);                          // idempotent; 1 on success, 0 on failure (reason logged with rt_log)
@@ -143,14 +150,34 @@ void vk_crumbs_report_address(uint64_t address);
 // window on first use. A minimised window or a lost swapchain skips the frame. Calls serialise on an internal lock.
 void vk_present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]);
 // vk_present_image split in two: vk_present_blit submits the blit and leaves the present waiting, vk_present_flip
-// queues it. The next blit or a swapchain rebuild queues a waiting present first.
+// queues it. The ticketed variant lets present_main submit frame N+1 while flip_main paces and presents frame N.
+typedef struct {
+    int ok;
+    uint32_t sc_idx;
+    uint64_t sc_gen;
+    uint64_t pid;
+    int fg_ready;
+    int fg_prev;
+    int fg_cur;
+} VkPresentTicket;
 void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]);
+void vk_present_blit_ticket(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4],
+                            uint64_t pid, VkPresentTicket *out);
+void vk_present_flip_ticket(const VkPresentTicket *t);
 // FSR 1 on the present (vk_fsr.c): records EASU (+ RCAS) of src's crop rectangle {x, y, w, h} into the rectangle out
 // {x, y, w, h} of dst, a swapchain image in TRANSFER_DST; src is in GENERAL and fmt its format. 0 = nothing recorded
 // (the setting says bilinear, no upscale is needed, or FSR is not available): the caller blits.
 int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, int sw, int sh, const int crop[4],
                   VkImage dst, const int out[4]);
 void vk_fsr_release(void);   // before the device goes away
+enum { VK_UPSCALE_NIS = 1, VK_UPSCALE_MAKO = 2 };
+int vk_upscale_record(int mode, VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, const int crop[4],
+                      VkImage dst, const int out[4]);
+void vk_upscale_release(void);
+int vk_fg_active_multiplier(void);
+int vk_fg_history_ready(void);
+int vk_present_fg_frame(float alpha);
+int vk_present_fg_frame_ticket(float alpha, const VkPresentTicket *t);
 // Colour adjustment on the present (vk_color.c): with TOTK_COLOR_* away from their defaults, records a pass that writes
 // src's crop rectangle {x, y, w, h}, adjusted, into an RGBA16F image of that size in GENERAL and returns it (the caller
 // scales that one instead, crop {0, 0, w, h}); VK_NULL_HANDLE = nothing recorded. src is in GENERAL, fmt its format.
@@ -335,6 +362,7 @@ void vk_defer_view(VkImageView view);
 void vk_defer_buffer_view(VkBufferView view);
 void vk_exec_image_gone(VkImage image);   // destroy_tex, texture lock held: the replay's views of image go with it
 void vk_defer_buffer(VkBuffer buf, VmaAllocation alloc);
+void vk_defer_buffer_at(VkBuffer buf, VmaAllocation alloc, uint64_t tl);
 void vk_exec_buffer_gone(VkBuffer buf);
 // ---- ASTC (vk_astc.c). TOTK_ASTC = auto | gpu | native | cpu | check; see vk_astc.c.
 enum { VK_ASTC_CPU, VK_ASTC_GPU, VK_ASTC_NATIVE, VK_ASTC_CHECK };
@@ -415,6 +443,7 @@ const VkTexImage *vk_texture_by_id(const dpool_ref *pool, int id, view_t *view, 
 // _locked lookups; vk_texture_slots_gen changes whenever a slot may resolve to another image or view.
 void vk_texture_lock(void);
 void vk_texture_unlock(void);
+int vk_texture_evict_oom_locked(void); // texture lock held: evict released textures + collect deferred views/images on OOM
 const VkTexImage *vk_texture_by_id_locked(const dpool_ref *pool, int id, view_t *view, int *has_view);
 int vk_texture_buffer_desc_locked(const dpool_ref *pool, int id, uint64_t *addr, uint64_t *size, VkFormat *vk_fmt,
                                   uint32_t *bpb, int storage);
@@ -439,6 +468,7 @@ void vk_texture_storage_bound_locked(const VkTexImage *img, int written);   // b
 uint64_t vk_texture_last_write(const tex_t *t);    // timeline value of the newest submission recorded to write it; 0: none
 size_t vk_texture_texel_span(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uint64_t row, uint64_t img);   // bytes ReadTexels spans; 0 for a bad region
 int vk_texture_small_dirty(void);                   // a small mirrored target holds GPU texels its storage lacks
+int vk_texture_record_small_readbacks(VkCommandBuffer cb, uint64_t fence); // piggyback wb_at_fence copies at submission end
 void vk_texture_write_back_small(uint64_t fence);   // writes those rendered by work up to fence back to storage
 void vk_texture_debug(const VkTexImage *img, uint32_t *uploads, int *last_change, int *pages_written);   // vk_dump
 int vk_texture_slot_swz(const dpool_ref *pool, int id, uint8_t swz[4]);
@@ -510,6 +540,7 @@ void rdoc_init(void);                     // runtime/rdoc.c: TOTK_RDOC debug cap
 int rdoc_active(void);
 void rdoc_after_present(uint64_t frame);
 void vk_present_drain(void);               // returns once every queued present was submitted to gfx_queue
+void vk_present_drain_range(uint64_t addr, uint64_t size); // drain only if active/queued present overlaps [addr, addr+size)
 int vk_replay_async(void);                 // TOTK_REPLAY_ASYNC (default 0): submissions replay on the replay thread
 void vk_program_release(const prog_t *p);  // GfxBackend.program_release: vk_pipeline.c; weak no-op in vk_backend.c
 void vk_backend_shutdown(void);            // presents, vk_sync_shutdown, vk_mem_shutdown, vk_shutdown in that order

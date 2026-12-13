@@ -900,7 +900,7 @@ impl LauncherApp {
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new(
-                        "Starts on a hardware-agnostic baseline: 1920x1080 Windowed, Original internal resolution, FSR upscaling, Mailbox present, Auto system language, and Auto Vulkan discrete GPU selection. Press F1 in-game anytime for live settings.",
+                        "Starts on a hardware-agnostic baseline: 1920x1080 Windowed, Original internal resolution, FSR upscaling, V-Sync (FIFO) present, Auto system language, and Auto Vulkan discrete GPU selection. Press F1 in-game anytime for live settings.",
                     )
                     .size(11.5)
                     .color(self.pal.text_dim),
@@ -1111,11 +1111,28 @@ impl LauncherApp {
                         "Output / Window Size",
                         "output_res",
                         &[
-                            ("1280x720", "1280x720 (720p / Deck)"),
+                            ("1280x720", "1280x720 (720p)"),
+                            ("1280x800", "1280x800 (16:10 Deck)"),
                             ("1600x900", "1600x900"),
                             ("1920x1080", "1920x1080 (1080p)"),
+                            ("2560x1080", "2560x1080 (21:9 UW)"),
                             ("2560x1440", "2560x1440 (1440p)"),
+                            ("3440x1440", "3440x1440 (21:9 UW)"),
                             ("3840x2160", "3840x2160 (4K)"),
+                        ],
+                    );
+                    self.draw_combo_setting(
+                        ui,
+                        "set_aspect",
+                        "Aspect Ratio",
+                        "aspect",
+                        &[
+                            ("fit", "Fit 16:9 (Default)"),
+                            ("auto", "Auto (Match Display)"),
+                            ("16:9", "16:9 Widescreen"),
+                            ("21:9", "21:9 Ultrawide"),
+                            ("16:10", "16:10 (Steam Deck)"),
+                            ("stretch", "Stretch"),
                         ],
                     );
                     self.draw_combo_setting(
@@ -1126,7 +1143,43 @@ impl LauncherApp {
                         &[("0", "Windowed"), ("2", "Borderless"), ("1", "Fullscreen")],
                     );
                     if self.manifest.features.dlss {
-                        let up_opts: &[(&str, &str)] = if self.manifest.features.xess {
+                        let up_opts: &[(&str, &str)] = if self.manifest.features.fsr4 {
+                            #[cfg(windows)]
+                            {
+                                &[
+                                    ("fsr", "AMD FSR 1.0 (Default)"),
+                                    ("fsr4", "AMD FSR 4 (4.1.2 ML)"),
+                                    ("fsr3", "AMD FSR 3.1 (Temporal)"),
+                                    ("dlss", "NVIDIA DLSS (Streamline)"),
+                                    ("xess", "Intel XeSS 2"),
+                                    ("nis", "NVIDIA NIS"),
+                                    ("mako", "MAKO Scaler"),
+                                    ("bilinear", "Bilinear"),
+                                    ("off", "Off (Native)"),
+                                ]
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                &[
+                                    ("fsr", "AMD FSR 1.0 (Default)"),
+                                    ("fsr4", "AMD FSR 4 (4.1.2 ML / Steam Deck)"),
+                                    ("fsr3", "AMD FSR 3.1 (Temporal)"),
+                                    ("nis", "NVIDIA NIS"),
+                                    ("mako", "MAKO Scaler"),
+                                    ("bilinear", "Bilinear"),
+                                    ("off", "Off (Native)"),
+                                ]
+                            }
+                        } else if self.manifest.features.nis_mako {
+                            &[
+                                ("fsr", "AMD FSR 1.0 (Default)"),
+                                ("dlss", "NVIDIA DLSS (Streamline)"),
+                                ("nis", "NVIDIA NIS"),
+                                ("mako", "MAKO Scaler"),
+                                ("bilinear", "Bilinear"),
+                                ("off", "Off (Native)"),
+                            ]
+                        } else if self.manifest.features.xess {
                             &[
                                 ("off", "Off (Native)"),
                                 ("fsr", "AMD FSR 1.0"),
@@ -1151,10 +1204,11 @@ impl LauncherApp {
                             "Upscaler",
                             "upscaler",
                             &[
-                                ("fsr", "AMD FSR 1"),
+                                ("fsr", "AMD FSR 1.0"),
+                                ("nis", "NVIDIA NIS"),
+                                ("mako", "MAKO Scaler"),
                                 ("bilinear", "Bilinear"),
                                 ("off", "Off (Nearest)"),
-                                ("smrs", "SMRS"),
                             ],
                         );
                     }
@@ -1188,6 +1242,32 @@ impl LauncherApp {
                             ],
                         );
                     }
+                    if self.manifest.features.dlss_model {
+                        self.draw_combo_setting(
+                            ui,
+                            "set_dlss_model",
+                            "DLSS AI Model",
+                            "dlss_model",
+                            &[
+                                ("auto", "Auto"),
+                                ("transformer2", "Transformer 2 (DLSS 4.5 M/L)"),
+                                ("transformer", "Transformer (DLSS 4 K)"),
+                                ("cnn", "CNN (Preset F)"),
+                            ],
+                        );
+                    }
+                    if self.manifest.features.fsr4 {
+                        self.draw_combo_setting(
+                            ui,
+                            "set_fsr4_model",
+                            "FSR 4 Neural Model",
+                            "fsr4_model",
+                            &[
+                                ("auto", "Auto (GPU Optimal)"),
+                                ("lite", "INT8 Lite (Handheld / Fast)"),
+                            ],
+                        );
+                    }
                     if self.manifest.features.render_scale {
                         self.draw_combo_setting(
                             ui,
@@ -1197,10 +1277,13 @@ impl LauncherApp {
                             &[
                                 ("game", "Game Default"),
                                 ("50", "50% (Performance)"),
-                                ("67", "67% (Balanced)"),
-                                ("75", "75% (Quality)"),
-                                ("83", "83% (Ultra Quality)"),
+                                ("58", "58% (Balanced)"),
+                                ("67", "67% (Quality)"),
+                                ("75", "75% (Ultra Quality)"),
+                                ("85", "85% (High)"),
                                 ("100", "100% (Native)"),
+                                ("125", "125% (Supersample)"),
+                                ("150", "150% (Extreme)"),
                             ],
                         );
                     }
@@ -1252,13 +1335,31 @@ impl LauncherApp {
                         self.draw_combo_setting(
                             ui,
                             "set_reflex",
-                            "Low Latency / Reflex",
+                            "NVIDIA Reflex Low Latency",
                             "reflex",
                             &[
                                 ("off", "Off (Default)"),
                                 ("on", "On"),
                                 ("boost", "On + Boost"),
                             ],
+                        );
+                    }
+                    if self.manifest.features.antilag2 {
+                        self.draw_combo_setting(
+                            ui,
+                            "set_antilag2",
+                            "AMD Anti-Lag 2",
+                            "antilag2",
+                            &[("off", "Off (Default)"), ("on", "On")],
+                        );
+                    }
+                    if self.manifest.features.framewarp {
+                        self.draw_combo_setting(
+                            ui,
+                            "set_framewarp",
+                            "Frame Warp (Reflex 2 — Experimental)",
+                            "framewarp",
+                            &[("0", "Off (Default)"), ("1", "On (Experimental)")],
                         );
                     }
                     if self.manifest.features.smaa {
@@ -1271,32 +1372,45 @@ impl LauncherApp {
                         );
                     }
                     if self.manifest.features.frame_gen {
-                        self.draw_combo_setting(
-                            ui,
-                            "set_fg",
-                            "Frame Generation",
-                            "fg_mode",
+                        let fg_opts: &[(&str, &str)] = if self.manifest.features.dlss && self.manifest.features.nis_mako {
+                            &[
+                                ("off", "Off (Default)"),
+                                ("dlss_fg", "NVIDIA DLSS FG (Streamline)"),
+                                ("optical_flow", "Optical Flow (GPU)"),
+                            ]
+                        } else if self.manifest.features.dlss {
                             &[
                                 ("off", "Off (Default)"),
                                 ("dlss_fg", "NVIDIA DLSS FG"),
-                                ("msm_fg", "Optical Flow FG"),
+                                ("optical_flow", "Optical Flow (GPU)"),
                                 ("fsr3_fg", "FSR 3 FG"),
                                 ("xefg", "XeFG"),
-                            ],
-                        );
+                            ]
+                        } else {
+                            &[
+                                ("off", "Off (Default)"),
+                                ("optical_flow", "Optical Flow (GPU)"),
+                            ]
+                        };
+                        self.draw_combo_setting(ui, "set_fg", "Frame Generation", "fg_mode", fg_opts);
                     }
                     if self.manifest.features.fg_mult {
-                        self.draw_combo_setting(
-                            ui,
-                            "set_fg_mult",
-                            "Frame Gen Multiplier",
-                            "fg_mult",
+                        let mult_opts: &[(&str, &str)] = if self.manifest.features.dlss {
                             &[
                                 ("2x", "2x (Default)"),
                                 ("3x", "3x"),
                                 ("4x", "4x"),
                                 ("6x", "6x (RTX 50 Series)"),
-                            ],
+                            ]
+                        } else {
+                            &[("2x", "2x (Default)"), ("3x", "3x"), ("4x", "4x")]
+                        };
+                        self.draw_combo_setting(
+                            ui,
+                            "set_fg_mult",
+                            "Frame Gen Multiplier",
+                            "fg_mult",
+                            mult_opts,
                         );
                     }
                 });

@@ -100,25 +100,49 @@ pub fn find_st_recomp(root: &Path, bundle_dir: &Path) -> Option<PathBuf> {
     cands.into_iter().find(|p| p.is_file())
 }
 
+pub fn find_all_expected_jsons(
+    manifest: &TitleManifest,
+    root: &Path,
+    bundle_dir: &Path,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for raw in std::iter::once(manifest.expected_json.as_str())
+        .chain(manifest.alt_expected_jsons.iter().map(String::as_str))
+    {
+        let rel = Path::new(raw);
+        let found = if rel.is_absolute() && rel.is_file() {
+            Some(rel.to_path_buf())
+        } else {
+            let cands = [
+                root.join(rel),
+                bundle_dir.join(rel),
+                root.join("tools")
+                    .join("data")
+                    .join(rel.file_name().unwrap_or_default()),
+                bundle_dir
+                    .join("tools")
+                    .join("data")
+                    .join(rel.file_name().unwrap_or_default()),
+            ];
+            cands.into_iter().find(|p| p.is_file())
+        };
+        if let Some(p) = found
+            && !out.contains(&p)
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
 pub fn find_expected_json(
     manifest: &TitleManifest,
     root: &Path,
     bundle_dir: &Path,
 ) -> Option<PathBuf> {
-    let rel = Path::new(&manifest.expected_json);
-    if rel.is_absolute() && rel.is_file() {
-        return Some(rel.to_path_buf());
-    }
-    let cands = [
-        root.join(rel),
-        bundle_dir.join(rel),
-        root.join("tools").join("data").join(rel.file_name().unwrap_or_default()),
-        bundle_dir
-            .join("tools")
-            .join("data")
-            .join(rel.file_name().unwrap_or_default()),
-    ];
-    cands.into_iter().find(|p| p.is_file())
+    find_all_expected_jsons(manifest, root, bundle_dir)
+        .into_iter()
+        .next()
 }
 
 pub fn compute_expected_build_stamp(manifest: &TitleManifest, bundle_dir: &Path) -> String {
@@ -233,6 +257,20 @@ pub fn sync_runtime_assets(
         "SDL3.dll",
         "libopus-0.dll",
         "libiconv-2.dll",
+        "sl.interposer.dll",
+        "sl.common.dll",
+        "sl.dlss.dll",
+        "nvngx_dlss.dll",
+        "sl.dlss_g.dll",
+        "nvngx_dlssg.dll",
+        "sl.reflex.dll",
+        "sl.pcl.dll",
+        "amd_fidelityfx_loader_vk.dll",
+        "amd_fidelityfx_upscaler_vk.dll",
+        "LICENSE-AMD-FSR-SDK.md",
+        "libxess.dll",
+        "LICENSE-INTEL-XESS-SDK.txt",
+        "THIRD-PARTY-INTEL-XESS-SDK.txt",
         "libSDL3.so.0",
         "libavcodec.so.61",
         "libavutil.so.59",
@@ -256,7 +294,55 @@ pub fn sync_runtime_assets(
         }
     }
 
+    // Sync Linux / Steam Deck native FSR 4 bridge directory (bin/fsr4/* -> <root>/fsr4/*)
+    let fsr4_src = bin_dir.join("fsr4");
+    if fsr4_src.is_dir() {
+        let fsr4_dst = root.join("fsr4");
+        let _ = fs::create_dir_all(&fsr4_dst);
+        for extra in [
+            "libffx_vk_linux.so",
+            "amd_fidelityfx_upscaler_vk.so",
+            "amd_fidelityfx_loader_vk.dll",
+            "amd_fidelityfx_upscaler_vk.dll",
+            "LICENSE-AMD-FSR-SDK.md",
+        ] {
+            let src = fsr4_src.join(extra);
+            let dst = fsr4_dst.join(extra);
+            if src.is_file() {
+                let need_copy = match (fs::metadata(&src), fs::metadata(&dst)) {
+                    (Ok(sm), Ok(dm)) => sm.len() != dm.len(),
+                    (Ok(_), Err(_)) => true,
+                    _ => false,
+                };
+                if need_copy {
+                    let _ = fs::remove_file(&dst);
+                    if fs::copy(&src, &dst).is_ok() {
+                        rep.files_synced += 1;
+                    }
+                }
+            }
+        }
+    }
+
     Ok(rep)
+}
+
+fn inspect_totkrfs2_nup_path(index_path: &Path) -> Option<PathBuf> {
+    let bytes = fs::read(index_path).ok()?;
+    if bytes.len() < 72 || &bytes[0..8] != b"TOTKRFS2" {
+        return None;
+    }
+    let strings_offset = u64::from_le_bytes(bytes[16..24].try_into().ok()?) as usize;
+    let nup_path_len = u32::from_le_bytes(bytes[64..68].try_into().ok()?) as usize;
+    if nup_path_len <= 1 || strings_offset.checked_add(nup_path_len)? > bytes.len() {
+        return None;
+    }
+    let s = std::str::from_utf8(&bytes[strings_offset..strings_offset + nup_path_len - 1]).ok()?;
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
 }
 
 pub fn inspect_install_status(
@@ -276,9 +362,12 @@ pub fn inspect_install_status(
             .all(|m| exefs_dir.join(m).is_file());
 
     let romfs_packed = root.join("romfs_packed");
+    let direct_nup_ready = inspect_totkrfs2_nup_path(&root.join("romfs-index.bin"))
+        .is_some_and(|p| p.is_file());
     let romfs_ready = (romfs_packed.join("romfs.bin").is_file()
         && romfs_packed.join("index.json").is_file())
         || (root.join("romfs").join("romfs.bin").is_file() && root.join("romfs-index.bin").is_file())
+        || direct_nup_ready
         || root.join("romfs").is_dir();
 
     let expected_stamp = compute_expected_build_stamp(manifest, bundle_dir);
@@ -349,6 +438,27 @@ fn kill_process_tree(pid: u32) {
     }
 }
 
+fn maybe_update_build_progress(prog: &SharedProgress, line: &str) {
+    // Parse live Ninja progress lines: `[42/268] CC ...` -> smoothly advance Step 5 bar (0.78..0.98)
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+        && let Some((a, b)) = rest[..end].split_once('/')
+        && let (Ok(done), Ok(total)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>())
+        && total > 0
+        && done <= total
+        && let Ok(mut p) = prog.lock()
+        && p.progress >= 0.75
+        && p.progress < 0.99
+    {
+        let frac = (done as f32) / (total as f32);
+        let next = 0.78 + frac * 0.20;
+        if next > p.progress {
+            p.progress = next.min(0.98);
+        }
+    }
+}
+
 fn run_streaming_command(
     cmd_path: &Path,
     args: &[String],
@@ -404,6 +514,7 @@ fn run_streaming_command_watched(
         if let Some(s) = stdout {
             for line in BufReader::new(s).lines().map_while(Result::ok) {
                 act_out.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                maybe_update_build_progress(&p_out, &line);
                 push_log(&p_out, line);
             }
         }
@@ -415,6 +526,7 @@ fn run_streaming_command_watched(
         if let Some(s) = stderr {
             for line in BufReader::new(s).lines().map_while(Result::ok) {
                 act_err.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                maybe_update_build_progress(&p_err, &line);
                 push_log(&p_err, line);
             }
         }
@@ -509,22 +621,30 @@ fn run_setup_pipeline_inner(
 ) -> Result<()> {
     let st_recomp = find_st_recomp(root, bundle_dir)
         .context("st-recomp executable not found beside launcher or in bin/")?;
-    let expected = find_expected_json(manifest, root, bundle_dir)
-        .with_context(|| format!("missing expected manifest {}", manifest.expected_json))?;
-    manifest.verify_expected_parity(&expected)?;
+    let expected_cands = find_all_expected_jsons(manifest, root, bundle_dir);
+    if expected_cands.is_empty() {
+        bail!("missing expected manifest {}", manifest.expected_json);
+    }
+    for cand in &expected_cands {
+        manifest.verify_expected_parity(cand)?;
+    }
 
     let exefs_dir = root.join("exefs");
     let romfs_raw = root.join("romfs");
     let romfs_packed = root.join("romfs_packed");
 
-    // Step 1: Extract .nup or locate dump ExeFS/RomFS
-    let (src_exefs, src_romfs) = if dump_source
+    // Step 1: Extract .nup (ExeFS + AOC first; RomFS indexed directly in-place with zero duplication!) or locate dump
+    let dump_is_nup = dump_source
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("nup"))
-        .unwrap_or(false)
-    {
-        set_stage(prog, "1/5 Extracting .nup dump (ExeFS + RomFS + DLC/Upgrade Packs)...", 0.12);
+        .unwrap_or(false);
+    let (src_exefs, src_romfs) = if dump_is_nup {
+        set_stage(
+            prog,
+            "1/5 Extracting ExeFS & DLC/Upgrade Packs from .nup (direct in-place RomFS)...",
+            0.12,
+        );
         let extract_out = root.join("work").join("nup-extracted");
         fs::create_dir_all(&extract_out)?;
         let mut nup_args = vec![
@@ -532,6 +652,8 @@ fn run_setup_pipeline_inner(
             dump_source.display().to_string(),
             "--out".to_owned(),
             extract_out.display().to_string(),
+            "--only".to_owned(),
+            "exefs".to_owned(),
             "--overlay-update".to_owned(),
             "--extract-aoc-to".to_owned(),
             root.display().to_string(),
@@ -540,18 +662,17 @@ fn run_setup_pipeline_inner(
             nup_args.push("--title-id".to_owned());
             nup_args.push(manifest.title_id.trim().to_owned());
         }
-        run_streaming_command(
-            &st_recomp,
-            &nup_args,
-            root,
-            &[],
-            prog,
-        )?;
-        (extract_out.join("exefs"), extract_out.join("romfs"))
+        run_streaming_command(&st_recomp, &nup_args, root, &[], prog)?;
+        (extract_out.join("exefs"), dump_source.to_path_buf())
     } else if dump_source.join("exefs").is_dir() && dump_source.join("romfs_packed").is_dir() {
         (dump_source.join("exefs"), dump_source.join("romfs_packed"))
     } else if dump_source.join("exefs").is_dir() && dump_source.join("romfs").is_dir() {
         (dump_source.join("exefs"), dump_source.join("romfs"))
+    } else if dump_source.join("exefs").is_dir()
+        && let Some(nup_p) = inspect_totkrfs2_nup_path(&dump_source.join("romfs-index.bin"))
+        && nup_p.is_file()
+    {
+        (dump_source.join("exefs"), nup_p)
     } else if dump_source.join("main").is_file() {
         let sibling_romfs = dump_source
             .parent()
@@ -565,21 +686,48 @@ fn run_setup_pipeline_inner(
         );
     };
 
-    // Step 2: Verify ExeFS hashes
+    // Step 2: Verify ExeFS hashes (auto-detects supported game versions via alt_expected_jsons)
     set_stage(prog, "2/5 Verifying ExeFS SHA-256 hashes...", 0.25);
-    run_streaming_command(
-        &st_recomp,
-        &[
-            "verify-exefs".to_owned(),
-            "--exefs".to_owned(),
-            src_exefs.display().to_string(),
-            "--expected".to_owned(),
-            expected.display().to_string(),
-        ],
-        root,
-        &[],
-        prog,
-    )?;
+    let mut matched_expected: Option<PathBuf> = None;
+    let mut last_verify_err = None;
+    for cand in &expected_cands {
+        match run_streaming_command(
+            &st_recomp,
+            &[
+                "verify-exefs".to_owned(),
+                "--exefs".to_owned(),
+                src_exefs.display().to_string(),
+                "--expected".to_owned(),
+                cand.display().to_string(),
+            ],
+            root,
+            &[],
+            prog,
+        ) {
+            Ok(()) => {
+                push_log(
+                    prog,
+                    format!(
+                        "Matched game manifest: {}",
+                        cand.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                );
+                matched_expected = Some(cand.clone());
+                break;
+            }
+            Err(e) => {
+                last_verify_err = Some(e);
+            }
+        }
+    }
+    let expected = match matched_expected {
+        Some(p) => p,
+        None => {
+            return Err(last_verify_err.unwrap_or_else(|| {
+                anyhow::anyhow!("ExeFS verification failed against all supported game manifests")
+            }));
+        }
+    };
 
     // Copy verified ExeFS into install root/exefs if distinct
     if src_exefs != exefs_dir {
@@ -633,8 +781,82 @@ fn run_setup_pipeline_inner(
         }
     }
 
-    // Step 3: Resolve or pack RomFS (supports romfs_packed/, Alpha-1g romfs/romfs.bin + romfs-index.bin, or loose romfs/)
-    let effective_romfs = if romfs_packed.join("romfs.bin").is_file()
+    // Step 3: Resolve or pack RomFS (supports direct in-place .nup TOTKRFS2, romfs_packed/, Alpha-1g romfs/romfs.bin, or loose romfs/)
+    let src_is_nup = src_romfs.is_file()
+        && src_romfs
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("nup"));
+    let effective_romfs = if src_is_nup {
+        set_stage(
+            prog,
+            "3/5 Indexing .nup RomFS directly in-place (zero disk duplication)...",
+            0.42,
+        );
+        let probe_out = root.join("work").join("direct-nup-probe");
+        let _ = fs::create_dir_all(&probe_out);
+        let mut idx_args = vec![
+            "romfs-index".to_owned(),
+            "--romfs".to_owned(),
+            src_romfs.display().to_string(),
+            "--out".to_owned(),
+            probe_out.display().to_string(),
+        ];
+        if !manifest.title_id.trim().is_empty() {
+            idx_args.push("--title-id".to_owned());
+            idx_args.push(manifest.title_id.trim().to_owned());
+        }
+        match run_streaming_command(&st_recomp, &idx_args, root, &[], prog) {
+            Ok(()) => {
+                push_log(
+                    prog,
+                    format!(
+                        "Direct in-place .nup RomFS ready (saving full RomFS disk space): {}",
+                        src_romfs.display()
+                    ),
+                );
+                src_romfs.clone()
+            }
+            Err(err) => {
+                push_log(
+                    prog,
+                    format!(
+                        "Direct .nup indexing skipped ({err:#}); falling back to extracting & packing RomFS..."
+                    ),
+                );
+                let extract_out = root.join("work").join("nup-extracted");
+                fs::create_dir_all(&extract_out)?;
+                let mut nup_args = vec![
+                    "extract-nup".to_owned(),
+                    src_romfs.display().to_string(),
+                    "--out".to_owned(),
+                    extract_out.display().to_string(),
+                    "--only".to_owned(),
+                    "romfs".to_owned(),
+                    "--overlay-update".to_owned(),
+                ];
+                if !manifest.title_id.trim().is_empty() {
+                    nup_args.push("--title-id".to_owned());
+                    nup_args.push(manifest.title_id.trim().to_owned());
+                }
+                run_streaming_command(&st_recomp, &nup_args, root, &[], prog)?;
+                run_streaming_command(
+                    &st_recomp,
+                    &[
+                        "pack-romfs".to_owned(),
+                        "--dir".to_owned(),
+                        extract_out.join("romfs").display().to_string(),
+                        "--out".to_owned(),
+                        romfs_packed.display().to_string(),
+                    ],
+                    root,
+                    &[],
+                    prog,
+                )?;
+                romfs_packed.clone()
+            }
+        }
+    } else if romfs_packed.join("romfs.bin").is_file()
         && romfs_packed.join("index.json").is_file()
     {
         push_log(
@@ -693,10 +915,12 @@ fn run_setup_pipeline_inner(
         "--modules".to_owned(),
         manifest.modules.join(","),
     ];
-    let patches = bundle_dir.join(&manifest.patches_file);
-    if patches.is_file() {
-        lift_args.push("--patches".to_owned());
-        lift_args.push(patches.display().to_string());
+    if !manifest.patches_file.trim().is_empty() {
+        let patches = bundle_dir.join(&manifest.patches_file);
+        if patches.is_file() {
+            lift_args.push("--patches".to_owned());
+            lift_args.push(patches.display().to_string());
+        }
     }
     run_streaming_command(&st_recomp, &lift_args, root, &[], prog)?;
 
@@ -766,6 +990,20 @@ fn run_setup_pipeline_inner(
         "SDL3.dll",
         "libopus-0.dll",
         "libiconv-2.dll",
+        "sl.interposer.dll",
+        "sl.common.dll",
+        "sl.dlss.dll",
+        "nvngx_dlss.dll",
+        "sl.dlss_g.dll",
+        "nvngx_dlssg.dll",
+        "sl.reflex.dll",
+        "sl.pcl.dll",
+        "amd_fidelityfx_loader_vk.dll",
+        "amd_fidelityfx_upscaler_vk.dll",
+        "LICENSE-AMD-FSR-SDK.md",
+        "libxess.dll",
+        "LICENSE-INTEL-XESS-SDK.txt",
+        "THIRD-PARTY-INTEL-XESS-SDK.txt",
         "libSDL3.so.0",
         "libavcodec.so.61",
         "libavutil.so.59",
@@ -854,10 +1092,81 @@ fn run_prewarm_inner(
 
     let romfs = if root.join("romfs_packed").is_dir() {
         root.join("romfs_packed")
+    } else if inspect_totkrfs2_nup_path(&root.join("romfs-index.bin")).is_some_and(|p| p.is_file())
+    {
+        root.join("romfs-index.bin")
     } else {
         root.join("romfs")
     };
     let sh = &manifest.shaders;
+
+    // Scripted live warm-route prewarm (e.g. Fast Fusion / proprietary-archive titles):
+    // 1. Run the game muted on a scratch profile with TOTK_INPUT_SCRIPT=<warm_route> to record
+    //    exact (shader-programs.bin, shader-answers.bin, pipeline-keys.bin) and translate shaders.
+    // 2. Run `<game> --prepare-shaders` to prebuild all variants into the Vulkan driver GPL cache.
+    if let Some(ref route_rel) = sh.warm_route {
+        let route_path = if bundle_dir.join(route_rel).is_file() {
+            bundle_dir.join(route_rel)
+        } else {
+            root.join(route_rel)
+        };
+        if route_path.is_file() {
+            let secs = sh.warm_route_secs.max(10);
+            let scratch_save = root.join("work").join("warm_profile");
+            let _ = fs::remove_dir_all(&scratch_save);
+            let _ = fs::create_dir_all(&scratch_save);
+            set_stage(
+                prog,
+                format!(
+                    "1/2 Recording & translating shaders via warm route ({}s, muted)...",
+                    secs
+                ),
+                0.25,
+            );
+            let env_warm = [
+                ("TOTK_INPUT_SCRIPT", route_path.display().to_string()),
+                ("TOTK_SAVE", scratch_save.display().to_string()),
+                ("TOTK_VOLUME", "0".to_owned()),
+                ("TOTK_FULLSCREEN", "0".to_owned()),
+                ("TOTK_WINDOW_SIZE", "1280x720".to_owned()),
+                ("NS2_VOLUME", "0".to_owned()),
+                ("NS2_FULLSCREEN", "0".to_owned()),
+                ("NS2_WINDOW_SIZE", "1280x720".to_owned()),
+            ];
+            let res_route = run_streaming_command_watched(
+                &exe,
+                &["--seconds".to_owned(), secs.to_string()],
+                root,
+                &env_warm,
+                prog,
+                secs.saturating_add(90),
+            );
+            let _ = fs::remove_dir_all(&scratch_save);
+            res_route?;
+
+            set_stage(
+                prog,
+                format!(
+                    "2/2 Building Vulkan GPL & compute driver cache ({} --prepare-shaders)...",
+                    manifest.platform_exe_name()
+                ),
+                0.75,
+            );
+            let env_prep = [
+                ("TOTK_VOLUME", "0".to_owned()),
+                ("NS2_VOLUME", "0".to_owned()),
+            ];
+            run_streaming_command_watched(
+                &exe,
+                &["--prepare-shaders".to_owned()],
+                root,
+                &env_prep,
+                prog,
+                sh.idle_timeout_secs.max(60),
+            )?;
+            return Ok(());
+        }
+    }
 
     if let Some(st_recomp) = find_st_recomp(root, bundle_dir) {
         set_stage(

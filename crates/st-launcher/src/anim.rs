@@ -172,6 +172,25 @@ pub fn paint_backdrop(painter: &Painter, rect: Rect, style: &str, pal: &Palette,
                 painter.circle_filled(pos2(x, y), 1.5 + (i % 2) as f32 * 0.5, with_alpha(col, (60.0 * tw) as u8));
             }
         }
+        "fusion" => {
+            // Anti-gravity neon slipstream streaks (cyan & plasma-orange speed lanes)
+            for i in 0..16 {
+                let fi = i as f32;
+                let speed = 75.0 + (i % 4) as f32 * 35.0;
+                let len = 48.0 + (i % 3) as f32 * 28.0;
+                let x = rect.left() + ((fi * 173.0 + time * speed).rem_euclid(w + len)) - len;
+                let y = rect.top() + ((fi * 67.3).rem_euclid(h));
+                let col = if i % 3 == 0 {
+                    pal.accent_secondary
+                } else {
+                    pal.accent
+                };
+                painter.line_segment(
+                    [pos2(x, y), pos2(x + len, y)],
+                    Stroke::new(1.5_f32, with_alpha(col, 24)),
+                );
+            }
+        }
         _ => {
             // SteelTemple subtle diagonal metallic sheen
             let sweep_x = rect.left() + ((time * 55.0).rem_euclid(w + 300.0)) - 150.0;
@@ -743,6 +762,41 @@ pub fn paint_hero_banner(painter: &Painter, rect: Rect, style: &str, pal: &Palet
                     with_alpha(col, (200.0 * tw) as u8),
                 );
             }
+        }
+        "fusion" => {
+            // Hypersonic anti-grav magnetic speed rails + dual phase-shift plasma pulses
+            for lane in 0..7 {
+                let lf = lane as f32;
+                let y = rect.top() + h * (0.14 + lf * 0.12);
+                let col = if lane % 2 == 0 {
+                    pal.accent
+                } else {
+                    pal.accent_secondary
+                };
+                painter.line_segment(
+                    [pos2(rect.left(), y), pos2(rect.right(), y)],
+                    Stroke::new(1.0_f32, with_alpha(col, 26)),
+                );
+                // Moving boost chevron / plasma streak along each rail
+                let speed = 150.0 + (lane % 3) as f32 * 65.0;
+                let streak_w = 55.0 + (lane % 2) as f32 * 35.0;
+                let sx = rect.left() + ((lf * 149.0 + time * speed).rem_euclid(w + streak_w)) - streak_w;
+                painter.line_segment(
+                    [pos2(sx, y), pos2(sx + streak_w, y)],
+                    Stroke::new(2.5_f32, with_alpha(col, 115)),
+                );
+                painter.circle_filled(pos2(sx + streak_w, y), 3.0, with_alpha(Color32::WHITE, 160));
+            }
+            // Angled turbine light sweep
+            let sweep_x = rect.left() + ((time * 165.0).rem_euclid(w + 260.0)) - 130.0;
+            painter.line_segment(
+                [pos2(sweep_x, rect.top()), pos2(sweep_x - 95.0, rect.bottom())],
+                Stroke::new(34.0_f32, with_alpha(pal.accent, 22)),
+            );
+            painter.line_segment(
+                [pos2(sweep_x - 24.0, rect.top()), pos2(sweep_x - 119.0, rect.bottom())],
+                Stroke::new(12.0_f32, with_alpha(pal.accent_secondary, 26)),
+            );
         }
         _ => {
             // SteelTemple precision geometric accent waves

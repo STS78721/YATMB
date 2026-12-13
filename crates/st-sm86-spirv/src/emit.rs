@@ -82,6 +82,10 @@ struct Emitter<'a> {
     var_mesh_verts: Option<u32>,
     var_mesh_tris: Option<u32>,
     var_mesh_attrs: [Option<u32>; 16],
+    var_mesh_pc: Option<u32>,
+    var_mesh_wg_index: Option<u32>,
+    ty_psb_u32s: u32,
+    ty_psb_u32: u32,
     var_lane_id: Option<u32>,
     var_eq_mask: Option<u32>,
     var_lt_mask: Option<u32>,
@@ -201,6 +205,10 @@ pub fn emit_spirv(cfg: &Cfg, res: &ResourceMap, job: &JobConfig, sph: Option<&Sh
         var_mesh_verts: None,
         var_mesh_tris: None,
         var_mesh_attrs: [None; 16],
+        var_mesh_pc: None,
+        var_mesh_wg_index: None,
+        ty_psb_u32s: 0,
+        ty_psb_u32: 0,
         var_lane_id: None,
         var_eq_mask: None,
         var_lt_mask: None,
@@ -317,9 +325,15 @@ impl<'a> Emitter<'a> {
             self.b.cap(CAP_DEMOTE_TO_HELPER_INVOCATION);
         }
         if matches!(self.job.stage, Stage::Task | Stage::Mesh) {
-            self.b.set_version(SPIRV_VERSION_1_4);
-            self.b.ext("SPV_EXT_mesh_shader");
-            self.b.cap(CAP_MESH_SHADING_EXT);
+            if self.job.mesh_as_compute {
+                self.b.set_version(SPIRV_VERSION_1_5);
+                self.b.set_addressing_model(ADDR_MODEL_PHYSICAL_STORAGE_BUFFER_64);
+                self.b.cap(CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES);
+            } else {
+                self.b.set_version(SPIRV_VERSION_1_4);
+                self.b.ext("SPV_EXT_mesh_shader");
+                self.b.cap(CAP_MESH_SHADING_EXT);
+            }
         }
         if self.job.stage == Stage::Geometry {
             self.b.cap(CAP_GEOMETRY);
@@ -747,41 +761,47 @@ impl<'a> Emitter<'a> {
                 }
             }
             Stage::Task => {
-                if self.res.uses_workgroup_id {
+                if self.res.uses_workgroup_id || self.job.mesh_as_compute {
                     self.var_workgroup_id = Some(self.decl_builtin_var(SC_INPUT, self.t_v3u, BUILTIN_WORKGROUP_ID));
                 }
                 if self.res.uses_local_inv_id {
                     self.var_local_inv_id = Some(self.decl_builtin_var(SC_INPUT, self.t_v3u, BUILTIN_LOCAL_INVOCATION_ID));
                 }
                 self.var_local_inv_index = Some(self.decl_builtin_var(SC_INPUT, self.t_u32, BUILTIN_LOCAL_INVOCATION_INDEX));
+                let tp_sc = if self.job.mesh_as_compute { SC_WORKGROUP } else { SC_TASK_PAYLOAD_WORKGROUP_EXT };
                 let c1024 = self.b.const_u32(1024);
                 let arr_tp = self.b.ty_array(self.t_u32, c1024);
-                let ptr_tp = self.b.ty_ptr(SC_TASK_PAYLOAD_WORKGROUP_EXT, arr_tp);
-                let tp_var = self.b.global_var(ptr_tp, SC_TASK_PAYLOAD_WORKGROUP_EXT);
+                let ptr_tp = self.b.ty_ptr(tp_sc, arr_tp);
+                let tp_var = self.b.global_var(ptr_tp, tp_sc);
                 self.b.name(tp_var, "tp");
                 self.var_task_payload = Some(tp_var);
                 let ptr_wg_u = self.b.ty_ptr(SC_WORKGROUP, self.t_u32);
                 let tc_var = self.b.global_var(ptr_wg_u, SC_WORKGROUP);
                 self.b.name(tc_var, "task_count");
                 self.var_task_count = Some(tc_var);
+                if self.job.mesh_as_compute {
+                    self.decl_mesh_cs_push_constants();
+                }
             }
             Stage::Mesh => {
-                if self.res.uses_workgroup_id {
+                if self.res.uses_workgroup_id || self.job.mesh_as_compute {
                     self.var_workgroup_id = Some(self.decl_builtin_var(SC_INPUT, self.t_v3u, BUILTIN_WORKGROUP_ID));
                 }
                 if self.res.uses_local_inv_id {
                     self.var_local_inv_id = Some(self.decl_builtin_var(SC_INPUT, self.t_v3u, BUILTIN_LOCAL_INVOCATION_ID));
                 }
                 self.var_local_inv_index = Some(self.decl_builtin_var(SC_INPUT, self.t_u32, BUILTIN_LOCAL_INVOCATION_INDEX));
-                // Check if mesh shader actually reads task payload (Ald with subop == 1)
-                let reads_tp = self.cfg.blocks.iter().any(|blk| {
-                    blk.insts.iter().any(|i| i.kind == OpKind::Ald && ((i.raw >> 32) & 1) == 1)
-                });
+                // Check if mesh shader actually reads task payload (Ald with subop == 1); mesh-as-compute always needs tp[]
+                let reads_tp = self.job.mesh_as_compute
+                    || self.cfg.blocks.iter().any(|blk| {
+                        blk.insts.iter().any(|i| i.kind == OpKind::Ald && ((i.raw >> 32) & 1) == 1)
+                    });
                 if reads_tp {
+                    let tp_sc = if self.job.mesh_as_compute { SC_WORKGROUP } else { SC_TASK_PAYLOAD_WORKGROUP_EXT };
                     let c1024 = self.b.const_u32(1024);
                     let arr_tp = self.b.ty_array(self.t_u32, c1024);
-                    let ptr_tp = self.b.ty_ptr(SC_TASK_PAYLOAD_WORKGROUP_EXT, arr_tp);
-                    let tp_var = self.b.global_var(ptr_tp, SC_TASK_PAYLOAD_WORKGROUP_EXT);
+                    let ptr_tp = self.b.ty_ptr(tp_sc, arr_tp);
+                    let tp_var = self.b.global_var(ptr_tp, tp_sc);
                     self.b.name(tp_var, "tp");
                     self.var_task_payload = Some(tp_var);
                 }
@@ -804,34 +824,42 @@ impl<'a> Emitter<'a> {
                 self.b.name(mp_var, "mprims");
                 self.var_mesh_mprims = Some(mp_var);
 
-                // Output gl_MeshVerticesEXT[32] (struct { vec4 Position })
-                let c32 = self.b.const_u32(32);
-                let mv_struct = self.b.ty_struct(&[self.t_v4f]);
-                self.b.decorate(mv_struct, DEC_BLOCK, &[]);
-                self.b.member_decorate(mv_struct, 0, DEC_BUILTIN, &[BUILTIN_POSITION]);
-                let arr_verts = self.b.ty_array(mv_struct, c32);
-                let ptr_verts = self.b.ty_ptr(SC_OUTPUT, arr_verts);
-                let verts_var = self.b.global_var(ptr_verts, SC_OUTPUT);
-                self.interfaces.push(verts_var);
-                self.var_mesh_verts = Some(verts_var);
+                if self.job.mesh_as_compute {
+                    self.decl_mesh_cs_push_constants();
+                    let ptr_priv_u = self.b.ty_ptr(SC_PRIVATE, self.t_u32);
+                    let wg_var = self.b.global_var(ptr_priv_u, SC_PRIVATE);
+                    self.b.name(wg_var, "wg_index");
+                    self.var_mesh_wg_index = Some(wg_var);
+                } else {
+                    // Output gl_MeshVerticesEXT[32] (struct { vec4 Position })
+                    let c32 = self.b.const_u32(32);
+                    let mv_struct = self.b.ty_struct(&[self.t_v4f]);
+                    self.b.decorate(mv_struct, DEC_BLOCK, &[]);
+                    self.b.member_decorate(mv_struct, 0, DEC_BUILTIN, &[BUILTIN_POSITION]);
+                    let arr_verts = self.b.ty_array(mv_struct, c32);
+                    let ptr_verts = self.b.ty_ptr(SC_OUTPUT, arr_verts);
+                    let verts_var = self.b.global_var(ptr_verts, SC_OUTPUT);
+                    self.interfaces.push(verts_var);
+                    self.var_mesh_verts = Some(verts_var);
 
-                // Output gl_PrimitiveTriangleIndicesEXT[64] (uvec3[64])
-                let c64 = self.b.const_u32(64);
-                let arr_tris = self.b.ty_array(self.t_v3u, c64);
-                let ptr_tris = self.b.ty_ptr(SC_OUTPUT, arr_tris);
-                let tris_var = self.b.global_var(ptr_tris, SC_OUTPUT);
-                self.b.decorate(tris_var, DEC_BUILTIN, &[BUILTIN_PRIMITIVE_TRIANGLE_INDICES_EXT]);
-                self.interfaces.push(tris_var);
-                self.var_mesh_tris = Some(tris_var);
+                    // Output gl_PrimitiveTriangleIndicesEXT[64] (uvec3[64])
+                    let c64 = self.b.const_u32(64);
+                    let arr_tris = self.b.ty_array(self.t_v3u, c64);
+                    let ptr_tris = self.b.ty_ptr(SC_OUTPUT, arr_tris);
+                    let tris_var = self.b.global_var(ptr_tris, SC_OUTPUT);
+                    self.b.decorate(tris_var, DEC_BUILTIN, &[BUILTIN_PRIMITIVE_TRIANGLE_INDICES_EXT]);
+                    self.interfaces.push(tris_var);
+                    self.var_mesh_tris = Some(tris_var);
 
-                // Output generic attributes out_attr0..15[32]
-                let arr_attr = self.b.ty_array(self.t_v4f, c32);
-                let ptr_attr = self.b.ty_ptr(SC_OUTPUT, arr_attr);
-                for g in 0..16usize {
-                    let av = self.b.global_var(ptr_attr, SC_OUTPUT);
-                    self.b.decorate(av, DEC_LOCATION, &[g as u32]);
-                    self.interfaces.push(av);
-                    self.var_mesh_attrs[g] = Some(av);
+                    // Output generic attributes out_attr0..15[32]
+                    let arr_attr = self.b.ty_array(self.t_v4f, c32);
+                    let ptr_attr = self.b.ty_ptr(SC_OUTPUT, arr_attr);
+                    for g in 0..16usize {
+                        let av = self.b.global_var(ptr_attr, SC_OUTPUT);
+                        self.b.decorate(av, DEC_LOCATION, &[g as u32]);
+                        self.interfaces.push(av);
+                        self.var_mesh_attrs[g] = Some(av);
+                    }
                 }
             }
         }
@@ -886,7 +914,41 @@ impl<'a> Emitter<'a> {
             if let Some(v) = self.var_mesh_mv { add_iface(v); }
             if let Some(v) = self.var_mesh_mib { add_iface(v); }
             if let Some(v) = self.var_mesh_mprims { add_iface(v); }
+            if let Some(v) = self.var_mesh_pc { add_iface(v); }
+            if let Some(v) = self.var_mesh_wg_index { add_iface(v); }
         }
+    }
+
+    fn decl_mesh_cs_push_constants(&mut self) {
+        // layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32s { uint d[]; };
+        // layout(push_constant) uniform MeshPass { U32s trec, mvo, mto, map; uint has_task; } mp;
+        let rt_u32 = self.b.ty_runtime_array(self.t_u32);
+        self.b.decorate_array_stride_once(rt_u32, 4);
+        let u32s_struct = self.b.ty_struct(&[rt_u32]);
+        self.b.decorate(u32s_struct, DEC_BLOCK, &[]);
+        self.b.member_decorate(u32s_struct, 0, DEC_OFFSET, &[0]);
+        let ptr_psb_u32s = self.b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, u32s_struct);
+        let ptr_psb_u32 = self.b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, self.t_u32);
+        self.ty_psb_u32s = ptr_psb_u32s;
+        self.ty_psb_u32 = ptr_psb_u32;
+
+        let pc_struct = self.b.ty_struct(&[
+            ptr_psb_u32s,
+            ptr_psb_u32s,
+            ptr_psb_u32s,
+            ptr_psb_u32s,
+            self.t_u32,
+        ]);
+        self.b.decorate(pc_struct, DEC_BLOCK, &[]);
+        self.b.member_decorate(pc_struct, 0, DEC_OFFSET, &[0]);
+        self.b.member_decorate(pc_struct, 1, DEC_OFFSET, &[8]);
+        self.b.member_decorate(pc_struct, 2, DEC_OFFSET, &[16]);
+        self.b.member_decorate(pc_struct, 3, DEC_OFFSET, &[24]);
+        self.b.member_decorate(pc_struct, 4, DEC_OFFSET, &[32]);
+        let ptr_pc = self.b.ty_ptr(SC_PUSH_CONSTANT, pc_struct);
+        let pc_var = self.b.global_var(ptr_pc, SC_PUSH_CONSTANT);
+        self.b.name(pc_var, "mp");
+        self.var_mesh_pc = Some(pc_var);
     }
 
     fn make_per_vertex_struct(&mut self) -> u32 {
@@ -941,8 +1003,12 @@ impl<'a> Emitter<'a> {
             Stage::Geometry => EXEC_MODEL_GEOMETRY,
             Stage::Fragment => EXEC_MODEL_FRAGMENT,
             Stage::Compute => EXEC_MODEL_GL_COMPUTE,
-            Stage::Task => EXEC_MODEL_TASK_EXT,
-            Stage::Mesh => EXEC_MODEL_MESH_EXT,
+            Stage::Task => {
+                if self.job.mesh_as_compute { EXEC_MODEL_GL_COMPUTE } else { EXEC_MODEL_TASK_EXT }
+            }
+            Stage::Mesh => {
+                if self.job.mesh_as_compute { EXEC_MODEL_GL_COMPUTE } else { EXEC_MODEL_MESH_EXT }
+            }
         };
         let ifaces = self.interfaces.clone();
         self.b.entry_point(model, main_id, "main", &ifaces);
@@ -969,9 +1035,11 @@ impl<'a> Emitter<'a> {
             }
             Stage::Mesh => {
                 self.b.exec_mode(main_id, EXEC_MODE_LOCAL_SIZE, &[32, 1, 1]);
-                self.b.exec_mode(main_id, EXEC_MODE_OUTPUT_VERTICES, &[32]);
-                self.b.exec_mode(main_id, EXEC_MODE_OUTPUT_PRIMITIVES_EXT, &[64]);
-                self.b.exec_mode(main_id, EXEC_MODE_OUTPUT_TRIANGLES_EXT, &[]);
+                if !self.job.mesh_as_compute {
+                    self.b.exec_mode(main_id, EXEC_MODE_OUTPUT_VERTICES, &[32]);
+                    self.b.exec_mode(main_id, EXEC_MODE_OUTPUT_PRIMITIVES_EXT, &[64]);
+                    self.b.exec_mode(main_id, EXEC_MODE_OUTPUT_TRIANGLES_EXT, &[]);
+                }
             }
             Stage::Geometry => {
                 if let Some(gs) = &self.job.gs {
@@ -4395,9 +4463,17 @@ impl<'a> Emitter<'a> {
             src_u
         };
         if abs_b {
+            // NVIDIA driver bug workaround (610-621, Turing to Blackwell):
+            // nvgpucomp64 miscompiles SAbs(x) and SMax(x, -x) into an invalid GPU IP
+            // ("instruction pointer invalid", device lost). Multiply-by-sign is bit-exact
+            // for all 2^32 integers (including i32::MIN) and avoids the buggy IABS codegen.
             let vi = self.b.bitcast(self.t_i32, val);
-            let ab = self.b.glsl(self.t_i32, GLSL_S_ABS, &[vi]);
-            val = self.b.bitcast(self.t_u32, ab);
+            let c31 = self.b.const_u32(31);
+            let sgn_i = self.b.emit_res(OP_SHIFT_RIGHT_ARITHMETIC, self.t_i32, &[vi, c31]);
+            let sgn_u = self.b.bitcast(self.t_u32, sgn_i);
+            let c1 = self.b.const_u32(1);
+            let mul_sgn = self.b.emit_res(OP_BITWISE_OR, self.t_u32, &[sgn_u, c1]);
+            val = self.b.emit_res(OP_I_MUL, self.t_u32, &[val, mul_sgn]);
         }
         if neg_b {
             val = self.b.emit_res(OP_S_NEGATE, self.t_u32, &[val]);
@@ -4889,7 +4965,13 @@ impl<'a> Emitter<'a> {
                 }
             }
             37..=39 => {
-                if let Some(v) = self.var_workgroup_id {
+                if sreg == 37 && self.job.stage == Stage::Mesh && self.job.mesh_as_compute {
+                    if let Some(v) = self.var_mesh_wg_index {
+                        self.b.load(self.t_u32, v)
+                    } else {
+                        self.b.const_u32(0)
+                    }
+                } else if let Some(v) = self.var_workgroup_id {
                     let wid = self.b.load(self.t_v3u, v);
                     self.b.emit_res(OP_COMPOSITE_EXTRACT, self.t_u32, &[wid, sreg - 37])
                 } else {
@@ -6451,6 +6533,10 @@ impl<'a> Emitter<'a> {
     // ---- Attribute Instructions ----
 
     fn emit_task_or_mesh_wrapper(&mut self, sm_main_id: u32) {
+        if self.job.mesh_as_compute {
+            self.emit_task_or_mesh_cs_wrapper(sm_main_id);
+            return;
+        }
         let c0 = self.b.const_u32(0);
         let c1 = self.b.const_u32(1);
         let c32 = self.b.const_u32(32);
@@ -6597,13 +6683,303 @@ impl<'a> Emitter<'a> {
         self.b.emit(OP_RETURN, &[]);
     }
 
+    fn emit_task_or_mesh_cs_wrapper(&mut self, sm_main_id: u32) {
+        let c0 = self.b.const_u32(0);
+        let c1 = self.b.const_u32(1);
+        let c2 = self.b.const_u32(2);
+        let c3 = self.b.const_u32(3);
+        let c5 = self.b.const_u32(5);
+        let c31 = self.b.const_u32(31);
+        let c32 = self.b.const_u32(32);
+        let c64 = self.b.const_u32(64);
+        let c68 = self.b.const_u32(68);
+        let c1024 = self.b.const_u32(1024);
+        let c1025 = self.b.const_u32(1025);
+        let ci0 = self.b.const_i32(0);
+        let ci1 = self.b.const_i32(1);
+        let ci2 = self.b.const_i32(2);
+        let ci3 = self.b.const_i32(3);
+        let ci4 = self.b.const_i32(4);
+        let scope_wg = self.b.const_u32(SCOPE_WORKGROUP);
+        let sem_wg = self.b.const_u32(SEM_ACQ_REL | SEM_WORKGROUP);
+        let t_void = self.b.ty_void();
+        let ptr_wg_u = self.b.ty_ptr(SC_WORKGROUP, self.t_u32);
+        let ptr_pc_psb = self.b.ty_ptr(SC_PUSH_CONSTANT, self.ty_psb_u32s);
+        let ptr_pc_u32 = self.b.ty_ptr(SC_PUSH_CONSTANT, self.t_u32);
+        let pc_var = self.var_mesh_pc.unwrap();
+        let v_idx = self.b.load(self.t_u32, self.var_local_inv_index.unwrap());
+        let wid = self.b.load(self.t_v3u, self.var_workgroup_id.unwrap());
+        let g = self.b.emit_res(OP_COMPOSITE_EXTRACT, self.t_u32, &[wid, 0]);
+        let k_var = self.b.local_var(self.p_fn_u32, Some(c0));
+
+        if self.job.stage == Stage::Task {
+            let tc_var = self.var_task_count.unwrap();
+            let tp_var = self.var_task_payload.unwrap();
+            let is_zero = self.b.emit_res(OP_I_EQUAL, self.t_bool, &[v_idx, c0]);
+            let then_l = self.b.alloc_id();
+            let merge_l = self.b.alloc_id();
+            self.b.selection_merge(merge_l);
+            self.b.branch_cond(is_zero, then_l, merge_l);
+            self.b.label(then_l);
+            self.b.store(tc_var, c0);
+            self.b.branch(merge_l);
+            self.b.label(merge_l);
+
+            self.b.emit(OP_CONTROL_BARRIER, &[scope_wg, scope_wg, sem_wg]);
+            let _ = self.b.emit_res(OP_FUNCTION_CALL, t_void, &[sm_main_id]);
+            self.b.emit(OP_CONTROL_BARRIER, &[scope_wg, scope_wg, sem_wg]);
+
+            // uint base = g * 1025u;
+            let base = self.b.emit_res(OP_I_MUL, self.t_u32, &[g, c1025]);
+            let p_trec = self.b.access_chain(ptr_pc_psb, pc_var, &[ci0]);
+            let trec = self.b.load(self.ty_psb_u32s, p_trec);
+
+            // for (uint k = v; k < 1024u; k += 32u) trec.d[base + k] = tp[k];
+            self.b.store(k_var, v_idx);
+            let lh = self.b.alloc_id();
+            let lb = self.b.alloc_id();
+            let lc = self.b.alloc_id();
+            let lm = self.b.alloc_id();
+            self.b.branch(lh);
+            self.b.label(lh);
+            let kv = self.b.load(self.t_u32, k_var);
+            let cond = self.b.emit_res(OP_U_LESS_THAN, self.t_bool, &[kv, c1024]);
+            self.b.loop_merge(lm, lc);
+            self.b.branch_cond(cond, lb, lm);
+            self.b.label(lb);
+            let p_tp = self.b.access_chain(ptr_wg_u, tp_var, &[kv]);
+            let tv = self.b.load(self.t_u32, p_tp);
+            let dst_idx = self.b.emit_res(OP_I_ADD, self.t_u32, &[base, kv]);
+            let p_dst = self.b.access_chain(self.ty_psb_u32, trec, &[ci0, dst_idx]);
+            self.b.store_aligned(p_dst, tv, 4);
+            self.b.branch(lc);
+            self.b.label(lc);
+            let kn = self.b.emit_res(OP_I_ADD, self.t_u32, &[kv, c32]);
+            self.b.store(k_var, kn);
+            self.b.branch(lh);
+            self.b.label(lm);
+
+            // if (v == 0u) trec.d[base + 1024u] = min(task_count, 32u);
+            let is_zero2 = self.b.emit_res(OP_I_EQUAL, self.t_bool, &[v_idx, c0]);
+            let t2 = self.b.alloc_id();
+            let m2 = self.b.alloc_id();
+            self.b.selection_merge(m2);
+            self.b.branch_cond(is_zero2, t2, m2);
+            self.b.label(t2);
+            let raw_cnt = self.b.load(self.t_u32, tc_var);
+            let cnt = self.b.glsl(self.t_u32, GLSL_U_MIN, &[raw_cnt, c32]);
+            let cnt_idx = self.b.emit_res(OP_I_ADD, self.t_u32, &[base, c1024]);
+            let p_cnt = self.b.access_chain(self.ty_psb_u32, trec, &[ci0, cnt_idx]);
+            self.b.store_aligned(p_cnt, cnt, 4);
+            self.b.branch(m2);
+            self.b.label(m2);
+
+            self.b.emit(OP_RETURN, &[]);
+            return;
+        }
+
+        // Mesh stage compute wrapper (matches head.py MESH_MAIN_CS)
+        let tp_var = self.var_task_payload.unwrap();
+        let mv_var = self.var_mesh_mv.unwrap();
+        let mib_var = self.var_mesh_mib.unwrap();
+        let mprims_var = self.var_mesh_mprims.unwrap();
+        let wg_idx_var = self.var_mesh_wg_index.unwrap();
+        let t_var = self.b.local_var(self.p_fn_u32, Some(c0));
+
+        // bool has_task = mp.has_task != 0u;
+        let p_ht = self.b.access_chain(ptr_pc_u32, pc_var, &[ci4]);
+        let ht_u = self.b.load(self.t_u32, p_ht);
+        let has_task = self.b.emit_res(OP_I_NOT_EQUAL, self.t_bool, &[ht_u, c0]);
+
+        // if (has_task) { uint mv = mmap.d[g]; t = mv >> 5; wg_index = mv & 31u; } else { t = 0u; wg_index = g; }
+        let ht_then = self.b.alloc_id();
+        let ht_else = self.b.alloc_id();
+        let ht_merge = self.b.alloc_id();
+        self.b.selection_merge(ht_merge);
+        self.b.branch_cond(has_task, ht_then, ht_else);
+        self.b.label(ht_then);
+        let p_map = self.b.access_chain(ptr_pc_psb, pc_var, &[ci3]);
+        let mmap = self.b.load(self.ty_psb_u32s, p_map);
+        let p_mg = self.b.access_chain(self.ty_psb_u32, mmap, &[ci0, g]);
+        let mg = self.b.load_aligned(self.t_u32, p_mg, 4);
+        let t_val = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[mg, c5]);
+        let wg_val = self.b.emit_res(OP_BITWISE_AND, self.t_u32, &[mg, c31]);
+        self.b.store(t_var, t_val);
+        self.b.store(wg_idx_var, wg_val);
+        self.b.branch(ht_merge);
+        self.b.label(ht_else);
+        self.b.store(t_var, c0);
+        self.b.store(wg_idx_var, g);
+        self.b.branch(ht_merge);
+        self.b.label(ht_merge);
+
+        // if (v == 0u) mprims = 0u;
+        let is_zero = self.b.emit_res(OP_I_EQUAL, self.t_bool, &[v_idx, c0]);
+        let zt = self.b.alloc_id();
+        let zm = self.b.alloc_id();
+        self.b.selection_merge(zm);
+        self.b.branch_cond(is_zero, zt, zm);
+        self.b.label(zt);
+        self.b.store(mprims_var, c0);
+        self.b.branch(zm);
+        self.b.label(zm);
+
+        // Zero mv[2176] and mib[192]
+        for (arr_var, limit) in [(mv_var, 2176u32), (mib_var, 192u32)] {
+            let c_lim = self.b.const_u32(limit);
+            self.b.store(k_var, v_idx);
+            let lh = self.b.alloc_id();
+            let lb = self.b.alloc_id();
+            let lc = self.b.alloc_id();
+            let lm = self.b.alloc_id();
+            self.b.branch(lh);
+            self.b.label(lh);
+            let kv = self.b.load(self.t_u32, k_var);
+            let cond = self.b.emit_res(OP_U_LESS_THAN, self.t_bool, &[kv, c_lim]);
+            self.b.loop_merge(lm, lc);
+            self.b.branch_cond(cond, lb, lm);
+            self.b.label(lb);
+            let p = self.b.access_chain(ptr_wg_u, arr_var, &[kv]);
+            self.b.store(p, c0);
+            self.b.branch(lc);
+            self.b.label(lc);
+            let kn = self.b.emit_res(OP_I_ADD, self.t_u32, &[kv, c32]);
+            self.b.store(k_var, kn);
+            self.b.branch(lh);
+            self.b.label(lm);
+        }
+
+        // if (has_task) for (uint k = v; k < 1024u; k += 32u) tp[k] = trec.d[t * 1025u + k];
+        let tp_then = self.b.alloc_id();
+        let tp_merge = self.b.alloc_id();
+        self.b.selection_merge(tp_merge);
+        self.b.branch_cond(has_task, tp_then, tp_merge);
+        self.b.label(tp_then);
+        let tv_id = self.b.load(self.t_u32, t_var);
+        let t_base = self.b.emit_res(OP_I_MUL, self.t_u32, &[tv_id, c1025]);
+        let p_trec = self.b.access_chain(ptr_pc_psb, pc_var, &[ci0]);
+        let trec = self.b.load(self.ty_psb_u32s, p_trec);
+        self.b.store(k_var, v_idx);
+        let lh = self.b.alloc_id();
+        let lb = self.b.alloc_id();
+        let lc = self.b.alloc_id();
+        let lm = self.b.alloc_id();
+        self.b.branch(lh);
+        self.b.label(lh);
+        let kv = self.b.load(self.t_u32, k_var);
+        let cond = self.b.emit_res(OP_U_LESS_THAN, self.t_bool, &[kv, c1024]);
+        self.b.loop_merge(lm, lc);
+        self.b.branch_cond(cond, lb, lm);
+        self.b.label(lb);
+        let src_idx = self.b.emit_res(OP_I_ADD, self.t_u32, &[t_base, kv]);
+        let p_src = self.b.access_chain(self.ty_psb_u32, trec, &[ci0, src_idx]);
+        let val = self.b.load_aligned(self.t_u32, p_src, 4);
+        let p_tp = self.b.access_chain(ptr_wg_u, tp_var, &[kv]);
+        self.b.store(p_tp, val);
+        self.b.branch(lc);
+        self.b.label(lc);
+        let kn = self.b.emit_res(OP_I_ADD, self.t_u32, &[kv, c32]);
+        self.b.store(k_var, kn);
+        self.b.branch(lh);
+        self.b.label(lm);
+        self.b.branch(tp_merge);
+        self.b.label(tp_merge);
+
+        self.b.emit(OP_CONTROL_BARRIER, &[scope_wg, scope_wg, sem_wg]);
+        let _ = self.b.emit_res(OP_FUNCTION_CALL, t_void, &[sm_main_id]);
+        self.b.emit(OP_CONTROL_BARRIER, &[scope_wg, scope_wg, sem_wg]);
+
+        // uint np = min(mprims, 64u);
+        let raw_np = self.b.load(self.t_u32, mprims_var);
+        let np = self.b.glsl(self.t_u32, GLSL_U_MIN, &[raw_np, c64]);
+
+        // uint vb = (g * 32u + v) * 68u;
+        // for (uint k = 0u; k < 68u; k++) mvo.d[vb + k] = mv[k * 32u + v];
+        let g32 = self.b.emit_res(OP_I_MUL, self.t_u32, &[g, c32]);
+        let gv = self.b.emit_res(OP_I_ADD, self.t_u32, &[g32, v_idx]);
+        let vb = self.b.emit_res(OP_I_MUL, self.t_u32, &[gv, c68]);
+        let p_mvo = self.b.access_chain(ptr_pc_psb, pc_var, &[ci1]);
+        let mvo = self.b.load(self.ty_psb_u32s, p_mvo);
+        self.b.store(k_var, c0);
+        let vlh = self.b.alloc_id();
+        let vlb = self.b.alloc_id();
+        let vlc = self.b.alloc_id();
+        let vlm = self.b.alloc_id();
+        self.b.branch(vlh);
+        self.b.label(vlh);
+        let vk = self.b.load(self.t_u32, k_var);
+        let vcond = self.b.emit_res(OP_U_LESS_THAN, self.t_bool, &[vk, c68]);
+        self.b.loop_merge(vlm, vlc);
+        self.b.branch_cond(vcond, vlb, vlm);
+        self.b.label(vlb);
+        let k32 = self.b.emit_res(OP_I_MUL, self.t_u32, &[vk, c32]);
+        let mv_idx = self.b.emit_res(OP_I_ADD, self.t_u32, &[k32, v_idx]);
+        let p_mv = self.b.access_chain(ptr_wg_u, mv_var, &[mv_idx]);
+        let word = self.b.load(self.t_u32, p_mv);
+        let vo_idx = self.b.emit_res(OP_I_ADD, self.t_u32, &[vb, vk]);
+        let p_vo = self.b.access_chain(self.ty_psb_u32, mvo, &[ci0, vo_idx]);
+        self.b.store_aligned(p_vo, word, 4);
+        self.b.branch(vlc);
+        self.b.label(vlc);
+        let vkn = self.b.emit_res(OP_I_ADD, self.t_u32, &[vk, c1]);
+        self.b.store(k_var, vkn);
+        self.b.branch(vlh);
+        self.b.label(vlm);
+
+        // for (uint p = v; p < 64u; p += 32u)
+        //   for (uint k = 0u; k < 3u; k++)
+        //     mto.d[(g * 64u + p) * 3u + k] = g * 32u + (p < np ? mib[3u * p + k] : 0u);
+        let g64 = self.b.emit_res(OP_I_MUL, self.t_u32, &[g, c64]);
+        let p_mto = self.b.access_chain(ptr_pc_psb, pc_var, &[ci2]);
+        let mto = self.b.load(self.ty_psb_u32s, p_mto);
+        self.b.store(k_var, v_idx);
+        let plh = self.b.alloc_id();
+        let plb = self.b.alloc_id();
+        let plc = self.b.alloc_id();
+        let plm = self.b.alloc_id();
+        self.b.branch(plh);
+        self.b.label(plh);
+        let pv = self.b.load(self.t_u32, k_var);
+        let pcond = self.b.emit_res(OP_U_LESS_THAN, self.t_bool, &[pv, c64]);
+        self.b.loop_merge(plm, plc);
+        self.b.branch_cond(pcond, plb, plm);
+        self.b.label(plb);
+        let p_live = self.b.emit_res(OP_U_LESS_THAN, self.t_bool, &[pv, np]);
+        let gp = self.b.emit_res(OP_I_ADD, self.t_u32, &[g64, pv]);
+        let dst_base = self.b.emit_res(OP_I_MUL, self.t_u32, &[gp, c3]);
+        let src_base = self.b.emit_res(OP_I_MUL, self.t_u32, &[pv, c3]);
+        for comp in [c0, c1, c2] {
+            let s_idx = self.b.emit_res(OP_I_ADD, self.t_u32, &[src_base, comp]);
+            let p_mib = self.b.access_chain(ptr_wg_u, mib_var, &[s_idx]);
+            let raw_v = self.b.load(self.t_u32, p_mib);
+            let sel_v = self.b.select(self.t_u32, p_live, raw_v, c0);
+            let abs_v = self.b.emit_res(OP_I_ADD, self.t_u32, &[g32, sel_v]);
+            let d_idx = self.b.emit_res(OP_I_ADD, self.t_u32, &[dst_base, comp]);
+            let p_to = self.b.access_chain(self.ty_psb_u32, mto, &[ci0, d_idx]);
+            self.b.store_aligned(p_to, abs_v, 4);
+        }
+        self.b.branch(plc);
+        self.b.label(plc);
+        let pn = self.b.emit_res(OP_I_ADD, self.t_u32, &[pv, c32]);
+        self.b.store(k_var, pn);
+        self.b.branch(plh);
+        self.b.label(plm);
+        self.b.emit(OP_RETURN, &[]);
+    }
+
     fn emit_ald(&mut self, inst: &DecodedInst) {
         if matches!(self.job.stage, Stage::Task | Stage::Mesh) {
             let subop = ((inst.raw >> 32) & 1) as u32;
             let imm = ((inst.raw >> 20) & 0x7ff) as u32;
             let val = if subop == 0 {
-                // WG_INDEX = gl_WorkGroupID.x
-                if let Some(v) = self.var_workgroup_id {
+                // WG_INDEX = gl_WorkGroupID.x (or unpacked task-mesh index in mesh-as-compute)
+                if self.job.stage == Stage::Mesh && self.job.mesh_as_compute {
+                    if let Some(v) = self.var_mesh_wg_index {
+                        self.b.load(self.t_u32, v)
+                    } else {
+                        self.b.const_u32(0)
+                    }
+                } else if let Some(v) = self.var_workgroup_id {
                     let wid = self.b.load(self.t_v3u, v);
                     self.b.emit_res(OP_COMPOSITE_EXTRACT, self.t_u32, &[wid, 0])
                 } else {
@@ -6624,7 +7000,8 @@ impl<'a> Emitter<'a> {
                 let sub = self.b.emit_res(OP_I_SUB, self.t_u32, &[addr, c10]);
                 let sh = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[sub, c2]);
                 let idx = self.b.glsl(self.t_u32, GLSL_U_MIN, &[sh, c1023]);
-                let ptr_tp = self.b.ty_ptr(SC_TASK_PAYLOAD_WORKGROUP_EXT, self.t_u32);
+                let tp_sc = if self.job.mesh_as_compute { SC_WORKGROUP } else { SC_TASK_PAYLOAD_WORKGROUP_EXT };
+                let ptr_tp = self.b.ty_ptr(tp_sc, self.t_u32);
                 let p = self.b.access_chain(ptr_tp, tp_var, &[idx]);
                 self.b.load(self.t_u32, p)
             } else {
@@ -6679,7 +7056,8 @@ impl<'a> Emitter<'a> {
                             let sub = em.b.emit_res(OP_I_SUB, em.t_u32, &[addr, c10]);
                             let sh = em.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, em.t_u32, &[sub, c2]);
                             let idx = em.b.glsl(em.t_u32, GLSL_U_MIN, &[sh, c1023]);
-                            let ptr_tp = em.b.ty_ptr(SC_TASK_PAYLOAD_WORKGROUP_EXT, em.t_u32);
+                            let tp_sc = if em.job.mesh_as_compute { SC_WORKGROUP } else { SC_TASK_PAYLOAD_WORKGROUP_EXT };
+                            let ptr_tp = em.b.ty_ptr(tp_sc, em.t_u32);
                             let p = em.b.access_chain(ptr_tp, tp_var, &[idx]);
                             em.b.store(p, val_u);
                         }
@@ -6994,12 +7372,14 @@ impl<'a> Emitter<'a> {
             return;
         }
 
+        let is_unnorm = tdesc.unnormalized || self.res.inst_unnorm_tex.contains(&inst.addr);
+
         // Handle TEXS / TLDS / TLD4S
         if matches!(
             inst.kind,
             OpKind::Texs | OpKind::TexsF16 | OpKind::Tlds | OpKind::TldsF16 | OpKind::Tld4s | OpKind::Tld4sF16
         ) {
-            self.emit_texs(inst, tvar, img_ty, var_ty, stype, sample_elem_ty, sample_v4_ty, can_implicit_lod);
+            self.emit_texs(inst, tvar, img_ty, var_ty, stype, sample_elem_ty, sample_v4_ty, can_implicit_lod, is_unnorm);
             return;
         }
 
@@ -7059,7 +7439,7 @@ impl<'a> Emitter<'a> {
         let const_aoffi = self.res.inst_aoffi.get(&inst.addr).copied();
 
         let result_v4_u = if is_tmml {
-            let coord_id = self.build_float_tex_coord(&raw_coords, None);
+            let coord_id = self.build_float_tex_coord_norm(&raw_coords, None, is_unnorm, loaded, var_ty, img_ty, stype);
             let v2 = self.b.emit_res(OP_IMAGE_QUERY_LOD, self.t_v2f, &[loaded, coord_id]);
             // NVIDIA TMML returns signed 8.8 fixed-point integers with components reversed
             // relative to GLSL/SPIR-V OpImageQueryLod (which returns (mipmap, lambda)):
@@ -7130,7 +7510,7 @@ impl<'a> Emitter<'a> {
                 None
             };
             let dref = if is_shadow { Some(self.next_reg_f32(&mut rb)) } else { None };
-            let coord_id = self.build_float_tex_coord(&raw_coords, array_idx_u);
+            let coord_id = self.build_float_tex_coord_norm(&raw_coords, array_idx_u, is_unnorm, loaded, var_ty, img_ty, stype);
             let (off_mask, off_val) = if toff == 1 && stype.base() != SamplerType::TEXTURE_CUBE {
                 if let Some(v) = const_aoffi {
                     (IMG_OP_CONST_OFFSET, Some(self.build_const_aoffi(v, offset_dims, was_1d, true)))
@@ -7170,7 +7550,11 @@ impl<'a> Emitter<'a> {
                     ddy.push(self.b.const_f32(0.0));
                 }
             }
-            let coord_id = self.build_float_tex_coord(&raw_coords, array_idx_u);
+            let coord_id = self.build_float_tex_coord_norm(&raw_coords, array_idx_u, is_unnorm, loaded, var_ty, img_ty, stype);
+            if is_unnorm {
+                self.normalize_unnorm_f32_slice(loaded, var_ty, img_ty, stype, &mut ddx);
+                self.normalize_unnorm_f32_slice(loaded, var_ty, img_ty, stype, &mut ddy);
+            }
             let dx_id = self.pack_fvec(&ddx);
             let dy_id = self.pack_fvec(&ddy);
             let v4 = self.b.emit_res(
@@ -7191,7 +7575,7 @@ impl<'a> Emitter<'a> {
             };
             if aoffi { let _ = self.next_reg_u32(&mut rb); }
             let dref = if is_shadow { Some(self.next_reg_f32(&mut rb)) } else { None };
-            let coord_id = self.build_float_tex_coord(&raw_coords, array_idx_u);
+            let coord_id = self.build_float_tex_coord_norm(&raw_coords, array_idx_u, is_unnorm, loaded, var_ty, img_ty, stype);
             let off_const = if aoffi && stype.base() != SamplerType::TEXTURE_CUBE {
                 const_aoffi.map(|v| self.build_const_aoffi(v, offset_dims, was_1d, false))
             } else {
@@ -7262,6 +7646,7 @@ impl<'a> Emitter<'a> {
         sample_elem_ty: u32,
         sample_v4_ty: u32,
         can_implicit_lod: bool,
+        is_unnorm: bool,
     ) {
         let mask_lut: [[u32; 8]; 2] = [
             [0b0001, 0b0010, 0b0100, 0b1000, 0b0011, 0b1001, 0b1010, 0b1100],
@@ -7332,7 +7717,7 @@ impl<'a> Emitter<'a> {
                 }
                 _ => { let x = self.next_reg_u32(&mut ra); let y = self.next_reg_u32(&mut rb); (vec![x, y], None, None, None) }
             };
-            let coord_id = self.build_float_tex_coord(&coords, arr);
+            let coord_id = self.build_float_tex_coord_norm(&coords, arr, is_unnorm, loaded, var_ty, img_ty, stype);
             let use_lod = explicit_lod.or_else(|| if !can_implicit_lod { Some(f0) } else { None });
             if let Some(dr) = dref {
                 let s = if let Some(l) = use_lod {
@@ -7425,7 +7810,7 @@ impl<'a> Emitter<'a> {
                 (self.next_reg_u32(&mut ra), self.next_reg_u32(&mut ra))
             };
             let off_reg = if aoffi { Some(self.next_reg_u32(&mut rb)) } else { None };
-            let coord_id = self.build_float_tex_coord(&[x, y], None);
+            let coord_id = self.build_float_tex_coord_norm(&[x, y], None, is_unnorm, loaded, var_ty, img_ty, stype);
             let const_aoffi = self.res.inst_aoffi.get(&inst.addr).copied();
             let (off_mask, off_val) = if aoffi {
                 if let Some(v) = const_aoffi {
@@ -7571,6 +7956,85 @@ impl<'a> Emitter<'a> {
         self.pack_ivec(&comps)
     }
 
+    fn normalize_unnorm_f32_slice(
+        &mut self,
+        loaded: u32,
+        var_ty: u32,
+        img_ty: u32,
+        stype: SamplerType,
+        vals: &mut [u32],
+    ) {
+        if stype.base() == SamplerType::TEXTURE_CUBE
+            || stype.base() == SamplerType::TEXTURE_BUFFER
+            || stype.is_multisample()
+        {
+            return;
+        }
+        let spatial = stype.dims();
+        if spatial == 0 || vals.is_empty() {
+            return;
+        }
+        let img = if var_ty == img_ty {
+            loaded
+        } else {
+            self.b.emit_res(OP_IMAGE, img_ty, &[loaded])
+        };
+        let dim_comps = spatial + if stype.is_array() { 1 } else { 0 };
+        let res_ty = match dim_comps {
+            1 => self.t_i32,
+            2 => self.t_v2i,
+            _ => self.t_v3i,
+        };
+        let lod0 = self.b.const_i32(0);
+        let sz = self.b.emit_res(OP_IMAGE_QUERY_SIZE_LOD, res_ty, &[img, lod0]);
+        let c1 = self.b.const_i32(1);
+        for i in 0..spatial.min(vals.len()) {
+            let si = if dim_comps == 1 {
+                sz
+            } else {
+                self.b.emit_res(OP_COMPOSITE_EXTRACT, self.t_i32, &[sz, i as u32])
+            };
+            let clamped = self.b.glsl(self.t_i32, GLSL_S_MAX, &[si, c1]);
+            let sf = self.b.emit_res(OP_CONVERT_S_TO_F, self.t_f32, &[clamped]);
+            let div = self.b.emit_res(OP_F_DIV, self.t_f32, &[vals[i], sf]);
+            self.b.decorate(div, DEC_NO_CONTRACTION, &[]);
+            vals[i] = div;
+        }
+    }
+
+    fn build_float_tex_coord_norm(
+        &mut self,
+        raw_coords: &[u32],
+        array_idx_u: Option<u32>,
+        is_unnorm: bool,
+        loaded: u32,
+        var_ty: u32,
+        img_ty: u32,
+        stype: SamplerType,
+    ) -> u32 {
+        let mut fcoords: Vec<u32> = raw_coords
+            .iter()
+            .map(|&u| self.b.bitcast(self.t_f32, u))
+            .collect();
+        if is_unnorm {
+            self.normalize_unnorm_f32_slice(loaded, var_ty, img_ty, stype, &mut fcoords);
+        }
+        if !self.job.mkw_mode {
+            let f0 = self.b.const_f32(0.0);
+            for f in &mut fcoords {
+                let is_nan = self.b.emit_res(OP_IS_NAN, self.t_bool, &[*f]);
+                *f = self.b.select(self.t_f32, is_nan, f0, *f);
+            }
+        }
+        if let Some(ai) = array_idx_u {
+            let ai_i = self.b.bitcast(self.t_i32, ai);
+            let ai_f = self.b.emit_res(OP_CONVERT_S_TO_F, self.t_f32, &[ai_i]);
+            fcoords.push(ai_f);
+        }
+        self.pack_fvec(&fcoords)
+    }
+
+    #[allow(dead_code)]
     fn build_float_tex_coord(&mut self, raw_coords: &[u32], array_idx_u: Option<u32>) -> u32 {
         let mut fcoords: Vec<u32> = if self.job.mkw_mode {
             raw_coords

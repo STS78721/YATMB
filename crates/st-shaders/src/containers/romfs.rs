@@ -72,12 +72,26 @@ impl<'a> FileRegion<'a> {
     }
 }
 
-/// Abstraction over a packed (`romfs.bin` + `index.json`) or loose RomFS directory.
+#[derive(Debug, Clone)]
+pub struct DirectNupEntry {
+    pub path: String,
+    pub offset: u64,
+    pub size: u64,
+    pub stored_size: u64,
+    pub codec: u8,
+}
+
+/// Abstraction over a packed (`romfs.bin` + `index.json`), direct-NUP (`TOTKRFS2`), or loose RomFS directory.
 pub enum RomfsSource {
     Packed {
         dir: PathBuf,
         image: File,
         manifest: RomfsManifest,
+    },
+    DirectNup {
+        nup_path: PathBuf,
+        image: File,
+        entries: Vec<DirectNupEntry>,
     },
     Loose {
         dir: PathBuf,
@@ -85,9 +99,66 @@ pub enum RomfsSource {
     },
 }
 
+fn try_open_totkrfs2(index_path: &Path) -> Result<Option<RomfsSource>> {
+    let bytes = match fs::read(index_path) {
+        Ok(b) => b,
+        Err(_) => return Ok(None),
+    };
+    if bytes.len() < 72 || &bytes[0..8] != b"TOTKRFS2" {
+        return Ok(None);
+    }
+    let file_count = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let strings_offset = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+    let nup_path_len = u32::from_le_bytes(bytes[64..68].try_into().unwrap()) as usize;
+    if strings_offset != 72 + file_count * 32 || strings_offset + nup_path_len > bytes.len() {
+        bail!("invalid TOTKRFS2 index layout in {}", index_path.display());
+    }
+    if nup_path_len <= 1 {
+        bail!("TOTKRFS2 index {} has no embedded .nup path", index_path.display());
+    }
+    let nup_str = std::str::from_utf8(&bytes[strings_offset..strings_offset + nup_path_len - 1])
+        .context("non-UTF8 NUP path in TOTKRFS2 index")?;
+    let nup_path = PathBuf::from(nup_str);
+    let image = File::open(&nup_path)
+        .with_context(|| format!("open direct-NUP target {}", nup_path.display()))?;
+    let mut entries = Vec::with_capacity(file_count);
+    for i in 0..file_count {
+        let row = 72 + i * 32;
+        let offset = u64::from_le_bytes(bytes[row..row + 8].try_into().unwrap());
+        let size = u64::from_le_bytes(bytes[row + 8..row + 16].try_into().unwrap());
+        let stored_size = u64::from_le_bytes(bytes[row + 16..row + 24].try_into().unwrap());
+        let name_off = u32::from_le_bytes(bytes[row + 24..row + 28].try_into().unwrap()) as usize;
+        let name_len = u16::from_le_bytes(bytes[row + 28..row + 30].try_into().unwrap()) as usize;
+        let codec = bytes[row + 30];
+        if name_len <= 1 || strings_offset + name_off + name_len > bytes.len() {
+            bail!("TOTKRFS2 entry {i} name out of bounds");
+        }
+        let path = std::str::from_utf8(
+            &bytes[strings_offset + name_off..strings_offset + name_off + name_len - 1],
+        )
+        .context("non-UTF8 path in TOTKRFS2")?
+        .to_owned();
+        entries.push(DirectNupEntry {
+            path,
+            offset,
+            size,
+            stored_size,
+            codec,
+        });
+    }
+    Ok(Some(RomfsSource::DirectNup {
+        nup_path,
+        image,
+        entries,
+    }))
+}
+
 impl RomfsSource {
     pub fn open(path: &Path) -> Result<Self> {
         if path.is_file() {
+            if let Some(src) = try_open_totkrfs2(path)? {
+                return Ok(src);
+            }
             // Single file input (e.g., direct data.zip, .pak, .bfsha, etc.)
             let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
             let name = path
@@ -116,6 +187,13 @@ impl RomfsSource {
             });
         }
 
+        let v2_idx = path.join("romfs-index.bin");
+        if v2_idx.is_file()
+            && let Some(src) = try_open_totkrfs2(&v2_idx)?
+        {
+            return Ok(src);
+        }
+
         if !path.is_dir() {
             bail!("RomFS path does not exist: {}", path.display());
         }
@@ -136,6 +214,9 @@ impl RomfsSource {
                 .iter()
                 .map(|f| (f.path.clone(), f.size))
                 .collect(),
+            Self::DirectNup { entries, .. } => {
+                entries.iter().map(|e| (e.path.clone(), e.size)).collect()
+            }
             Self::Loose { files, .. } => files.iter().map(|(p, _, sz)| (p.clone(), *sz)).collect(),
         }
     }
@@ -147,6 +228,10 @@ impl RomfsSource {
                 .iter()
                 .find(|f| f.path == rel_path)
                 .map(|f| (f.offset, f.size, None)),
+            Self::DirectNup { entries, .. } => entries
+                .iter()
+                .find(|e| e.path == rel_path)
+                .map(|e| (e.offset, e.size, None)),
             Self::Loose { files, .. } => files
                 .iter()
                 .find(|(p, _, _)| p == rel_path)
@@ -167,6 +252,20 @@ impl RomfsSource {
                 let mut buf = vec![0u8; ent.size as usize];
                 read_exact_at(image, ent.offset, &mut buf)?;
                 Ok(buf)
+            }
+            Self::DirectNup { image, entries, .. } => {
+                let ent = entries
+                    .iter()
+                    .find(|e| e.path == rel_path)
+                    .ok_or_else(|| anyhow::anyhow!("direct-NUP entry not found: {rel_path}"))?;
+                let mut raw = vec![0u8; ent.stored_size as usize];
+                read_exact_at(image, ent.offset, &mut raw)?;
+                if ent.codec == 1 {
+                    Ok(zstd::stream::decode_all(&raw[..])
+                        .with_context(|| format!("zstd decode direct-NUP entry {rel_path}"))?)
+                } else {
+                    Ok(raw)
+                }
             }
             Self::Loose { files, .. } => {
                 let (_, abs, _) = files
@@ -189,6 +288,20 @@ impl RomfsSource {
                     .iter()
                     .find(|e| e.path == rel_path)
                     .ok_or_else(|| anyhow::anyhow!("RomFS entry not found: {rel_path}"))?;
+                f(FileRegion {
+                    file: image,
+                    base_offset: ent.offset,
+                    len: ent.size,
+                })
+            }
+            Self::DirectNup { image, entries, .. } => {
+                let ent = entries
+                    .iter()
+                    .find(|e| e.path == rel_path)
+                    .ok_or_else(|| anyhow::anyhow!("direct-NUP entry not found: {rel_path}"))?;
+                if ent.codec != 0 {
+                    bail!("with_region requires uncompressed RAW entry (got zstd for {rel_path})");
+                }
                 f(FileRegion {
                     file: image,
                     base_offset: ent.offset,

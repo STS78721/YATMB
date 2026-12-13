@@ -8,7 +8,7 @@ use crate::protocol::{
     TextureFormat,
 };
 use crate::sph::{PixelImap, ShaderHeader};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub const SSBO_FLAG_WRITE: u32 = 1 << 0;
 pub const SSBO_FLAG_GUARDED: u32 = 1 << 7;
@@ -114,6 +114,7 @@ pub struct ResolvedTex {
     pub handle: i32,
     pub separate: bool,
     pub flags: u32,
+    pub unnormalized: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +150,7 @@ pub struct ResourceMap {
     pub inst_img: HashMap<u32, usize>,
     pub inst_sbufs: HashMap<u32, Vec<usize>>,
     pub inst_aoffi: HashMap<u32, u32>,
+    pub inst_unnorm_tex: HashSet<u32>,
     pub tex_queried: BTreeSet<i32>,
     pub img_queried: BTreeSet<i32>,
     pub notes: Vec<String>,
@@ -435,6 +437,7 @@ pub fn analyze_resources(cfg: &Cfg, job: &JobConfig, sph: Option<&ShaderHeader>)
         inst_img: HashMap::new(),
         inst_sbufs: HashMap::new(),
         inst_aoffi: HashMap::new(),
+        inst_unnorm_tex: HashSet::new(),
         tex_queried: BTreeSet::new(),
         img_queried: BTreeSet::new(),
         notes: Vec::new(),
@@ -587,11 +590,13 @@ pub fn analyze_resources(cfg: &Cfg, job: &JobConfig, sph: Option<&ShaderHeader>)
 
     let mut blk_in: Vec<Vec<RegVal>> = vec![vec![RegVal::Unknown; 256]; n_blks];
     let mut blk_in_sb: Vec<Vec<Vec<(u32, u32)>>> = vec![vec![Vec::new(); 256]; n_blks];
+    let mut blk_in_fc: Vec<[bool; 256]> = vec![[false; 256]; n_blks];
     let mut local_sb: HashMap<i32, Vec<(u32, u32)>> = HashMap::new();
     let mut shared_sb: HashMap<i32, Vec<(u32, u32)>> = HashMap::new();
     let mut inst_origins: HashMap<u32, (RegVal, RegVal, RegVal)> = HashMap::new();
     let mut inst_sb_origins: HashMap<u32, (Vec<(u32, u32)>, Vec<(u32, u32)>)> = HashMap::new();
     let mut inst_aoffi: HashMap<u32, u32> = HashMap::new();
+    let mut inst_frag_coord_tex: HashSet<u32> = HashSet::new();
 
     let sb_merge = |dst: &mut Vec<(u32, u32)>, src: &[(u32, u32)]| -> bool {
         let mut ch = false;
@@ -606,9 +611,11 @@ pub fn analyze_resources(cfg: &Cfg, job: &JobConfig, sph: Option<&ShaderHeader>)
 
     for _iter in 0..32 {
         let mut changed = false;
+        inst_frag_coord_tex.clear();
         for (bi, blk) in cfg.blocks.iter().enumerate() {
             let mut regs = blk_in[bi].clone();
             let mut sb_regs = blk_in_sb[bi].clone();
+            let mut fc_regs = blk_in_fc[bi];
             // Track predicate-scoped writes inside the block so `@P0 MOV R, c[3][a]; @P0 LOP.OR R, R, c[3][b]`
             // preserves exact CbufPair origins instead of collapsing to Derived on join.
             let mut pred_regs: Vec<Option<(u8, bool, RegVal)>> = vec![None; 256];
@@ -640,6 +647,42 @@ pub fn analyze_resources(cfg: &Cfg, job: &JobConfig, sph: Option<&ShaderHeader>)
                 let ra_sb = if inst.ra() < RZ { sb_regs[inst.ra() as usize].clone() } else { Vec::new() };
                 let rb_sb = if inst.rb() < RZ { sb_regs[inst.rb() as usize].clone() } else { Vec::new() };
                 let rc_sb = if inst.rc() < RZ { sb_regs[inst.rc() as usize].clone() } else { Vec::new() };
+
+                // Patch 0027: Detect unnormalized texture samples driven directly by gl_FragCoord.x/y
+                if job.stage == Stage::Fragment {
+                    let coord0_reg: Option<u8> = match inst.kind {
+                        OpKind::Texs | OpKind::TexsF16 => {
+                            let target = ((inst.raw >> 53) & 0xf) as u32;
+                            Some(if matches!(target, 7 | 8 | 9) {
+                                inst.ra().saturating_add(1)
+                            } else {
+                                inst.ra()
+                            })
+                        }
+                        OpKind::Tld4s | OpKind::Tld4sF16 | OpKind::Txd => Some(inst.ra()),
+                        OpKind::TxdB => Some(inst.ra().saturating_add(1)),
+                        OpKind::Tex
+                        | OpKind::TexB
+                        | OpKind::Tld4
+                        | OpKind::Tld4B
+                        | OpKind::Tmml
+                        | OpKind::TmmlB => {
+                            let dim = ((inst.raw >> 28) & 7) as u32;
+                            let is_arr = matches!(dim, 1 | 3 | 6);
+                            Some(if is_arr {
+                                inst.ra().saturating_add(1)
+                            } else {
+                                inst.ra()
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(c0) = coord0_reg {
+                        if c0 < RZ && fc_regs[c0 as usize] {
+                            inst_frag_coord_tex.insert(inst.addr);
+                        }
+                    }
+                }
 
                 // Snapshot constant aoffi offset values for texture ops
                 let aoffi_reg: Option<u8> = match inst.kind {
@@ -1268,6 +1311,129 @@ pub fn analyze_resources(cfg: &Cfg, job: &JobConfig, sph: Option<&ShaderHeader>)
                         write_sb(rd, v);
                     }
                 }
+
+                // Parallel FragmentCoord origin tracking (Patch 0027)
+                if job.stage == Stage::Fragment {
+                    let rb_fc = if inst.rb() < RZ { fc_regs[inst.rb() as usize] } else { false };
+                    let mut write_fc = |r: u8, val: bool| {
+                        if r < RZ {
+                            if uncond {
+                                fc_regs[r as usize] = val;
+                            } else if val {
+                                fc_regs[r as usize] = true;
+                            }
+                        }
+                    };
+                    match inst.kind {
+                        OpKind::Ipa => {
+                            let idx_flag = ((inst.raw >> 38) & 1) != 0;
+                            let imm = ((inst.raw >> 28) & 0x3ff) as u32;
+                            let ipa_op = ((inst.raw >> 52) & 3) as u32;
+                            let is_fc = !idx_flag && ipa_op != 1 && (imm == 0x70 || imm == 0x74);
+                            write_fc(rd, is_fc);
+                        }
+                        OpKind::Ald => {
+                            let is_patch = ((inst.raw >> 31) & 1) != 0;
+                            let is_phys = ((inst.raw >> 32) & 1) != 0;
+                            let cnt = (((inst.raw >> 47) & 3) + 1) as u8;
+                            let imm = ((inst.raw >> 20) & 0x7ff) as u32;
+                            for i in 0..cnt {
+                                let off = imm + (i as u32) * 4;
+                                write_fc(
+                                    rd.saturating_add(i),
+                                    !is_patch && !is_phys && (off == 0x70 || off == 0x74),
+                                );
+                            }
+                        }
+                        OpKind::MovR => {
+                            write_fc(rd, rb_fc);
+                        }
+                        OpKind::Ldg | OpKind::Lds | OpKind::Ldl | OpKind::Ld => {
+                            let count = match (inst.raw >> 48) & 7 {
+                                5 => 2u8,
+                                6 | 7 => 4u8,
+                                _ => 1u8,
+                            };
+                            for i in 0..count {
+                                write_fc(rd.saturating_add(i), false);
+                            }
+                        }
+                        OpKind::Tex
+                        | OpKind::TexB
+                        | OpKind::Tld
+                        | OpKind::TldB
+                        | OpKind::Tld4
+                        | OpKind::Tld4B
+                        | OpKind::Txd
+                        | OpKind::TxdB
+                        | OpKind::Txq
+                        | OpKind::TxqB
+                        | OpKind::Suld
+                        | OpKind::SuldB
+                        | OpKind::SuldD
+                        | OpKind::SuldDB => {
+                            for i in 0..4u8 {
+                                write_fc(rd.saturating_add(i), false);
+                            }
+                        }
+                        OpKind::Texs
+                        | OpKind::Tlds
+                        | OpKind::Tld4s
+                        | OpKind::TexsF16
+                        | OpKind::TldsF16
+                        | OpKind::Tld4sF16 => {
+                            let rd2 = ((inst.raw >> 28) & 0xff) as u8;
+                            for r in [rd, rd.saturating_add(1), rd2, rd2.saturating_add(1)] {
+                                write_fc(r, false);
+                            }
+                        }
+                        OpKind::Bra
+                        | OpKind::Brx
+                        | OpKind::Cal
+                        | OpKind::Ret
+                        | OpKind::Exit
+                        | OpKind::Kil
+                        | OpKind::Nop
+                        | OpKind::Bar
+                        | OpKind::Membar
+                        | OpKind::Depbar
+                        | OpKind::Stg
+                        | OpKind::Sts
+                        | OpKind::Stl
+                        | OpKind::St
+                        | OpKind::Ast
+                        | OpKind::OutR
+                        | OpKind::OutI
+                        | OpKind::OutC
+                        | OpKind::Sust
+                        | OpKind::SustB
+                        | OpKind::SustD
+                        | OpKind::SustDB
+                        | OpKind::Sured
+                        | OpKind::SuredB
+                        | OpKind::Red
+                        | OpKind::R2pR
+                        | OpKind::R2pI
+                        | OpKind::R2pC
+                        | OpKind::FsetpR
+                        | OpKind::FsetpI
+                        | OpKind::FsetpC
+                        | OpKind::IsetpR
+                        | OpKind::IsetpI
+                        | OpKind::IsetpC
+                        | OpKind::Hsetp2R
+                        | OpKind::Hsetp2I
+                        | OpKind::Hsetp2C
+                        | OpKind::DsetpR
+                        | OpKind::DsetpI
+                        | OpKind::DsetpC
+                        | OpKind::Psetp
+                        | OpKind::Csetp => {}
+                        _ => {
+                            write_fc(rd, false);
+                        }
+                    }
+                }
             }
             for &succ in &succs[bi] {
                 for r in 0..255usize {
@@ -1275,6 +1441,10 @@ pub fn analyze_resources(cfg: &Cfg, job: &JobConfig, sph: Option<&ShaderHeader>)
                         changed = true;
                     }
                     if sb_merge(&mut blk_in_sb[succ][r], &sb_regs[r]) {
+                        changed = true;
+                    }
+                    if fc_regs[r] && !blk_in_fc[succ][r] {
+                        blk_in_fc[succ][r] = true;
                         changed = true;
                     }
                 }
@@ -2132,18 +2302,21 @@ pub fn analyze_resources(cfg: &Cfg, job: &JobConfig, sph: Option<&ShaderHeader>)
                     if stype.base() == SamplerType::TEXTURE_BUFFER {
                         map.uses_sampled_buffer = true;
                     }
-                    // Also check unnormalized coord query (uses ImageQuery if unnormalized)
-                    if !job.query_texture_coord_normalized(handle, cbuf_slot) {
-                        map.uses_image_query = true;
-                    }
-                    let _ = &mut stype;
-
-                    let mut tex_flags = 0u32;
                     let int_coords = matches!(
                         inst.kind,
                         OpKind::Tld | OpKind::TldB | OpKind::Tlds | OpKind::TldsF16 | OpKind::Txq | OpKind::TxqB
                     );
-                    if int_coords {
+                    // Also check unnormalized coord query + Patch 0027 (gl_FragCoord-driven texture sample)
+                    let tex_unnorm = !job.query_texture_coord_normalized(handle, cbuf_slot);
+                    let inst_unnorm = !int_coords && (tex_unnorm || inst_frag_coord_tex.contains(&inst.addr));
+                    if inst_unnorm {
+                        map.uses_image_query = true;
+                        map.inst_unnorm_tex.insert(inst.addr);
+                    }
+                    let _ = &mut stype;
+
+                    let mut tex_flags = 0u32;
+                    if int_coords || inst_unnorm {
                         tex_flags |= TEX_FLAG_NEEDS_SCALE_VALUE;
                         let can_scale = matches!(job.stage, Stage::Vertex | Stage::Fragment | Stage::Compute)
                             && stype.base() == SamplerType::TEXTURE_2D;
@@ -2156,6 +2329,7 @@ pub fn analyze_resources(cfg: &Cfg, job: &JobConfig, sph: Option<&ShaderHeader>)
                     let dedup_key = (dedup_cbuf, handle, stype.0, fmt as u32);
                     let tidx = if let Some(&existing) = tex_dedup.get(&dedup_key) {
                         map.textures[existing].flags |= tex_flags;
+                        map.textures[existing].unnormalized |= tex_unnorm;
                         existing
                     } else {
                         let idx = map.textures.len();
@@ -2169,6 +2343,7 @@ pub fn analyze_resources(cfg: &Cfg, job: &JobConfig, sph: Option<&ShaderHeader>)
                             handle,
                             separate: false,
                             flags: tex_flags,
+                            unnormalized: tex_unnorm,
                         });
                         tex_dedup.insert(dedup_key, idx);
                         idx

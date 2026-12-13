@@ -80,31 +80,43 @@ static const char *const text_en[UI_TEXT_COUNT] = {
                                 "more video memory and GPU time. A wider size (21:9) widens the camera's view and moves "
                                 "the HUD to the screen's corners; a taller one (16:10, Steam Deck) moves it to the top "
                                 "and bottom edges.",
-    [UI_MENU_RENDER_SCALE] = "3D render scale",
-    [UI_MENU_RENDER_SCALE_DESC] = "Size of the 3D scene relative to the game resolution; the game's FSR scales it to "
-                                  "that size. Above 100 % smooths jagged edges (supersampling) at a high GPU cost.",
-    [UI_MENU_RENDER_SCALE_GAME] = "Game (83 %)",
-    [UI_MENU_UPSCALER] = "Scaling to the window",
-    [UI_MENU_UPSCALER_DESC] = "How the picture is scaled when the window is larger than the game resolution. FSR keeps "
-                              "edges and detail sharper than bilinear.",
+    [UI_MENU_RENDER_SCALE] = "Render scale (UE5 TSR)",
+    [UI_MENU_RENDER_SCALE_DESC] = "Internal UE5 3D render resolution percentage (r.ScreenPercentage). Below 100% uses UE5 "
+                                  "Temporal Super Resolution for higher FPS; above 100% supersamples. Restart to apply.",
+    [UI_MENU_RENDER_SCALE_GAME] = "Game Default",
+    [UI_MENU_UPSCALER] = "Upscaler",
+    [UI_MENU_UPSCALER_DESC] = "Super resolution and scaling: AMD FSR 1.0 (default), AMD FSR 4 (4.1.2 ML — Windows, "
+                              "Linux & Steam Deck), AMD FSR 3.1 (temporal), NVIDIA Streamline DLSS 4/4.5 (RTX), "
+                              "Intel XeSS 2 (Windows), NVIDIA NIS, MAKO Scaler, Bilinear, or Off. Restart for temporal modes.",
     [UI_MENU_UPSCALER_FSR] = "AMD FSR 1", [UI_MENU_UPSCALER_FSR3] = "AMD FSR 3.1",
     [UI_MENU_UPSCALER_FSR3_DESC] = "AMD FidelityFX Super Resolution 3.1 with decoupled temporal upscaling and frame pacing.",
     [UI_MENU_UPSCALER_BILINEAR] = "Bilinear",
     [UI_MENU_UPSCALE_PRESET] = "Upscaler quality preset",
-    [UI_MENU_UPSCALE_PRESET_DESC] = "Picks the 3D render scale for the upscaler: Quality 67 %, Balanced 58 %, "
-                                    "Performance 50 %, Ultra Performance 33 %, Native 100 %.",
+    [UI_MENU_UPSCALE_PRESET_DESC] = "Internal 3D render scale for DLSS, FSR 4, FSR 3.1, and XeSS: Native AA / DLAA (100%), "
+                                    "Ultra Quality (77%), Quality (67%), Balanced (58%), Performance (50%), Ultra Performance (33%). Restart.",
+    [UI_MENU_DLSS_MODEL] = "DLSS AI model",
+    [UI_MENU_DLSS_MODEL_DESC] = "NVIDIA Streamline DLSS neural model: Transformer 2 (DLSS 4.5 Preset M/L), Transformer "
+                                "(DLSS 4 Preset K), CNN (Preset F), or Auto.",
+    [UI_MENU_FSR4_MODEL] = "FSR 4 neural model",
+    [UI_MENU_FSR4_MODEL_DESC] = "AMD FSR 4.1.2 model selection: Auto (FP8 on RDNA 4, INT8 on RDNA 3/2, INT8 Lite on "
+                                "Steam Deck / non-AMD GPUs) or force INT8 Lite for faster handheld/iGPU inference. Restart.",
     [UI_MENU_FG_MODE] = "Frame Generation",
-    [UI_MENU_FG_MODE_DESC] = "Generates interpolated frames between rendered frames to multiply smoothness. "
-                             "Intel XeSS MFG, AMD FSR 3.1 FG, and Nodix MSM-FG provide GPU compute motion interpolation across hardware.",
+    [UI_MENU_FG_MODE_DESC] = "NVIDIA Streamline DLSS-G Multi-Frame Generation (RTX 40/50) or Universal GPU Compute "
+                             "Optical-Flow Frame Generation (all Vulkan GPUs, Windows & Linux). Restart for DLSS FG.",
     [UI_MENU_FG_MULT] = "Frame Gen multiplier",
-    [UI_MENU_FG_MULT_DESC] = "Number of presented frames per rendered frame. 2x and 3x are universally supported across "
-                             "all Super Motion modes, and 4x/6x are supported via compute on modern GPUs.",
+    [UI_MENU_FG_MULT_DESC] = "Presented frames per rendered frame (2x = 120 FPS, 3x = 180 FPS, 4x = 240 FPS, 6x on RTX 50).",
     [UI_MENU_REFLEX] = "NVIDIA Reflex Low Latency",
-    [UI_MENU_REFLEX_DESC] = "Synchronises CPU simulation and GPU submission via VK_NV_low_latency2 to eliminate the "
-                            "render queue and minimize input lag.",
+    [UI_MENU_REFLEX_DESC] = "Synchronises CPU simulation and GPU submission via VK_NV_low_latency2 / Streamline Reflex "
+                            "to minimize input lag.",
     [UI_MENU_ANTILAG2] = "AMD Anti-Lag 2",
     [UI_MENU_ANTILAG2_DESC] = "Synchronises CPU frame pacing with GPU execution via VK_AMD_anti_lag to minimize click-to-photon "
-                              "latency on AMD Radeon GPUs.",
+                              "latency on AMD Radeon GPUs & Steam Deck.",
+    [UI_MENU_FRAMEWARP] = "Frame Warp (Reflex 2 — Experimental)",
+    [UI_MENU_FRAMEWARP_DESC] = "Experimental pure-Vulkan late camera reprojection (~0.09 ms at 4K) that works on NVIDIA, "
+                               "AMD, Intel, and Steam Deck. Off by default; enable only for testing.",
+    [UI_MENU_FRAMEWARP_MODE] = "Frame Warp mode (Experimental)",
+    [UI_MENU_FRAMEWARP_MODE_DESC] = "Which late-latched input drives experimental Frame Warp: Auto (mouse/camera), "
+                                    "Camera stick, Left stick, or Demo sweep.",
     [UI_MENU_XELL] = "Intel Xe Low Latency (XeLL)",
     [UI_MENU_XELL_DESC] = "Intel Xe Low Latency frame pacing for Intel Arc and Iris Xe graphics. Dynamically synchronizes "
                           "render dispatch and presentation to reduce click-to-photon latency.",
@@ -127,19 +139,18 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_LOW_LATENCY_DESC] = "Reduces render queue latency with NVIDIA Reflex, AMD Anti-Lag 2, or Intel XeLL.",
     [UI_MENU_FRAME_GEN] = "Frame generation",
     [UI_MENU_FRAME_GEN_DESC] = "Enables frame interpolation with Nodix Super Motion, FSR 3.1 FG, or XeSS Frame Generation.",
-    [UI_MENU_ASPECT] = "Fit picture to window",
-    [UI_MENU_ASPECT_DESC] = "When the window's shape differs from the game resolution's (a 16:9 picture on a 21:9 "
-                            "screen): keep the picture's shape with black bars, or stretch it over the window. "
-                            "This does not expand the camera's view.",
+    [UI_MENU_ASPECT] = "Aspect ratio",
+    [UI_MENU_ASPECT_DESC] = "Display aspect ratio: 16:9 (Fit), Auto (matches display), native 21:9 Ultrawide (e.g. "
+                            "3440x1440 / 2560x1080), 16:10 (Steam Deck / 1280x800), or Stretch. Restart for 21:9 / 16:10.",
     [UI_MENU_ASPECT_FIT] = "Black bars", [UI_MENU_ASPECT_STRETCH] = "Stretch",
     [UI_MENU_FOV] = "Field of view",
-    [UI_MENU_FOV_DESC] = "How much of the world the camera shows, in percent of the game's own. Game version 1.4.3 only.",
-    [UI_MENU_SHARPNESS] = "FSR sharpness",
-    [UI_MENU_SHARPNESS_DESC] = "Sharpening after FSR scaling; 0 turns it off.",
+    [UI_MENU_FOV_DESC] = "How much of the world the camera shows, in percent of the game's own.",
+    [UI_MENU_SHARPNESS] = "Upscaler sharpness",
+    [UI_MENU_SHARPNESS_DESC] = "Adaptive RCAS sharpening strength for FSR 4, FSR 3.1, FSR 1.0, NVIDIA NIS, and MAKO Scaler; 0 turns it off.",
     [UI_MENU_SMRS_SHARPNESS] = "Super Motion sharpness",
-    [UI_MENU_SMRS_SHARPNESS_DESC] = "Nodix SMRS spatial reconstruction and edge enhancement filter; 0 turns it off.",
+    [UI_MENU_SMRS_SHARPNESS_DESC] = "Spatial reconstruction and edge enhancement filter; 0 turns it off.",
     [UI_MENU_FG_FLOW] = "Optical flow sensitivity",
-    [UI_MENU_FG_FLOW_DESC] = "Motion vector interpolation smoothness for Super Motion & MFG.",
+    [UI_MENU_FG_FLOW_DESC] = "Motion-vector interpolation blend sensitivity for GPU Optical-Flow Frame Generation.",
     [UI_MENU_COLOR] = "Colour",
     [UI_MENU_COLOR_PRESET] = "Colour profile",
     [UI_MENU_COLOR_PRESET_DESC] = "Sets the four values below. Vivid: more contrast and saturation, shadows opened a "
@@ -444,6 +455,12 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_UPSCALER_FSR] = "AMD FSR 1", [UI_MENU_UPSCALER_FSR3] = "AMD FSR 3.1",
     [UI_MENU_UPSCALER_FSR3_DESC] = "AMD FidelityFX Super Resolution 3.1 с раздельным масштабированием и генерацией кадров.",
     [UI_MENU_UPSCALER_BILINEAR] = "Билинейное",
+    [UI_MENU_DLSS_MODEL] = "Модель ИИ DLSS",
+    [UI_MENU_DLSS_MODEL_DESC] = "Нейросеть NVIDIA Streamline DLSS: Transformer 2 (DLSS 4.5), Transformer (DLSS 4), CNN или Авто.",
+    [UI_MENU_FRAMEWARP] = "Frame Warp (Reflex 2 — Эксп.)",
+    [UI_MENU_FRAMEWARP_DESC] = "Экспериментальная поздняя репроекция камеры на чистом Vulkan (NVIDIA, AMD, Intel, Steam Deck). По умолчанию выкл.",
+    [UI_MENU_FRAMEWARP_MODE] = "Режим Frame Warp (Эксп.)",
+    [UI_MENU_FRAMEWARP_MODE_DESC] = "Источник ввода для экспериментального Frame Warp: Авто, правый стик, левый стик или демо.",
     [UI_MENU_ASPECT] = "Подгонка картинки под окно",
     [UI_MENU_ASPECT_DESC] = "Когда форма окна отличается от разрешения игры (картинка 16:9 на экране 21:9): сохранить "
                             "форму картинки с чёрными полосами или растянуть её на всё окно. Обзор камеры не расширяется.",

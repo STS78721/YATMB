@@ -92,6 +92,25 @@ PINS: dict[str, tuple[str, str]] = {
         "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64",
         "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d",
     ),
+    "ffx-vk-linux": (
+        "https://github.com/DuIslingr/ffx-vk-linux/archive/e1d5a415ed78dd5db7c6d00258d06acccb424307.tar.gz",
+        "99d52fc6e29edcdc7774e71c653de2155c0c2955454b52f83612ad4903eb7b06",
+    ),
+    "ffx-loader-vk-dll": (
+        "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/"
+        "7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin/amd_fidelityfx_loader_vk.dll",
+        "38a56a01fb3565c0757d9f5c1e4e69de4b65e5f2e5769b323b200dc1f142bab9",
+    ),
+    "ffx-upscaler-vk-dll": (
+        "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/"
+        "7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_vk.dll",
+        "4a7e895af6e0b615d40a84d59eb8c2b1054ad91cdd0c739567940270d51bdab7",
+    ),
+    "ffx-license": (
+        "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/"
+        "7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/docs/license.md",
+        "32357259b965d6a8001e9e508ba60eda6034027c5923a7d226ffbaff813c2bfb",
+    ),
 }
 
 LLVM_MEMBERS = [
@@ -837,6 +856,61 @@ def stage_sources_and_assets(appdir: Path, sysroot: Path, dl_dir: Path, work_dir
     dir_icon.symlink_to("steeltemple-yatmb.png")
 
 
+def stage_fsr4_linux(appdir: Path, dl_dir: Path, work_dir: Path) -> None:
+    """Build MIT ffx-vk-linux bridge + bundle signed AMD FidelityFX SDK 2.4.0 (FSR 4.1.2 / 3.1.6) for Linux & Steam Deck."""
+    src_tar = fetch("ffx-vk-linux", dl_dir)
+    vk_tar = fetch("vulkan-headers-src", dl_dir)
+    loader_dll = fetch("ffx-loader-vk-dll", dl_dir)
+    upscaler_dll = fetch("ffx-upscaler-vk-dll", dl_dir)
+    ffx_lic = fetch("ffx-license", dl_dir)
+
+    ffx_work = work_dir / "ffx-vk-linux"
+    shutil.rmtree(ffx_work, ignore_errors=True)
+    ffx_work.mkdir(parents=True)
+    run(["tar", "-xzf", src_tar, "-C", ffx_work, "--strip-components=1"])
+
+    vk_reg = work_dir / "vk-headers-reg"
+    if not (vk_reg / "registry" / "vk.xml").is_file():
+        shutil.rmtree(vk_reg, ignore_errors=True)
+        vk_reg.mkdir(parents=True)
+        run(["tar", "-xzf", vk_tar, "-C", vk_reg, "--strip-components=1"])
+
+    build_dir = ffx_work / "build"
+    cmake_args = [
+        "cmake",
+        "-S", str(ffx_work),
+        "-B", str(build_dir),
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DBUILD_TESTING=OFF",
+        f"-DVulkan_INCLUDE_DIR={vk_reg / 'include'}",
+        f"-DVK_XML={vk_reg / 'registry' / 'vk.xml'}",
+    ]
+    static_spv = Path("/usr/lib/x86_64-linux-gnu/libSPIRV-Tools.a")
+    if static_spv.is_file():
+        cmake_args.append(f"-DSPIRV_TOOLS_LIBRARY={static_spv}")
+    run(cmake_args)
+    run(["cmake", "--build", str(build_dir), "--target", "ffx_vk_linux", "--parallel"])
+
+    built_so = build_dir / "libffx_vk_linux.so"
+    if not built_so.is_file():
+        sys.exit(f"Expected built {built_so}")
+
+    fsr4_dst = appdir / "bin" / "fsr4"
+    fsr4_dst.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(built_so, fsr4_dst / "libffx_vk_linux.so")
+    (fsr4_dst / "libffx_vk_linux.so").chmod(0o755)
+    shutil.copy2(loader_dll, fsr4_dst / "amd_fidelityfx_loader_vk.dll")
+    shutil.copy2(upscaler_dll, fsr4_dst / "amd_fidelityfx_upscaler_vk.dll")
+    shutil.copy2(ffx_lic, fsr4_dst / "LICENSE-AMD-FSR-SDK.md")
+
+    lic_dst = appdir / "licenses"
+    lic_dst.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ffx_lic, lic_dst / "LICENSE-AMD-FSR-SDK.md")
+    if (ffx_work / "LICENSE").is_file():
+        shutil.copy2(ffx_work / "LICENSE", lic_dst / "ffx-vk-linux-LICENSE.txt")
+    print(f"  staged native Linux/Steam Deck FSR 4.1.2 bridge in bin/fsr4/ ({mib(dir_size(fsr4_dst))})")
+
+
 def synthetic_link_gate(appdir: Path, ver: str, work_dir: Path) -> None:
     """Prove the AppImage's own clang + pruned Sniper sysroot + deps + libyatmbrt.a links a real Linux binary."""
     probe = work_dir / "synthetic-link-gate"
@@ -892,7 +966,7 @@ def synthetic_link_gate(appdir: Path, ver: str, work_dir: Path) -> None:
         f"--sysroot={sysroot}",
         "-O2",
         "-fno-strict-aliasing",
-        "-march=x86-64-v3",
+        "-march=x86-64-v2",
         "-I", str(appdir / "runtime"),
         "-I", str(probe),
         "-I", str(deps_inc),
@@ -954,11 +1028,15 @@ def verify_appdir(appdir: Path, ver: str, work_dir: Path) -> None:
         if hit_dirs:
             bad.append(f"{rel_posix}: forbidden directory segment ({sorted(hit_dirs)})")
         name_low = p.name.lower()
-        if name_low.endswith((".py", ".pyc", ".dll", ".exe", ".save", ".nsp", ".xci", ".nca", ".nup")) or "libcoreclr" in name_low:
+        allowed_fsr4_dll = rel_posix in {
+            "bin/fsr4/amd_fidelityfx_loader_vk.dll",
+            "bin/fsr4/amd_fidelityfx_upscaler_vk.dll",
+        }
+        if (name_low.endswith((".py", ".pyc", ".dll", ".exe", ".save", ".nsp", ".xci", ".nca", ".nup")) and not allowed_fsr4_dll) or "libcoreclr" in name_low:
             bad.append(f"{rel_posix}: forbidden file type/runtime ({p.name})")
         if name_low in forbidden_names:
             bad.append(f"{rel_posix}: forbidden file name {p.name}")
-        if rel_posix != "bin/st-recomp":
+        if rel_posix not in {"bin/st-recomp", "bin/fsr4/libffx_vk_linux.so", "bin/fsr4/amd_fidelityfx_loader_vk.dll", "bin/fsr4/amd_fidelityfx_upscaler_vk.dll"}:
             for prob in check_content.problems_for(p, allow_large=True):
                 bad.append(f"{rel_posix}: {prob}")
     if bad:
@@ -979,6 +1057,10 @@ def verify_appdir(appdir: Path, ver: str, work_dir: Path) -> None:
         "bin/libSDL3.so.0",
         "bin/libavcodec.so.61",
         "bin/libavutil.so.59",
+        "bin/fsr4/libffx_vk_linux.so",
+        "bin/fsr4/amd_fidelityfx_loader_vk.dll",
+        "bin/fsr4/amd_fidelityfx_upscaler_vk.dll",
+        "bin/fsr4/LICENSE-AMD-FSR-SDK.md",
         "bin/Roboto-Medium.ttf",
         "runtime/libyatmbrt.a",
         "llvm/bin/clang",
@@ -1015,8 +1097,9 @@ def verify_appdir(appdir: Path, ver: str, work_dir: Path) -> None:
         txt = subprocess.run(["readelf", "-V", str(p)], capture_output=True, text=True).stdout
         need = max((tuple(map(int, v.split("."))) for v in re.findall(r"GLIBC_(\d+\.\d+(?:\.\d+)?)", txt)), default=(0, 0))
         rel = p.relative_to(appdir).as_posix()
-        is_rt_shipped = rel == "YATMBLauncher" or (rel.startswith("bin/") and p.name != "ninja") or rel.startswith("runtime/deps/lib/")
-        floor = GLIBC_FLOOR_RUNTIME if is_rt_shipped else GLIBC_FLOOR_TOOLS
+        is_optional_fsr4_bridge = rel == "bin/fsr4/libffx_vk_linux.so"
+        is_rt_shipped = (rel == "YATMBLauncher" or (rel.startswith("bin/") and p.name != "ninja" and not is_optional_fsr4_bridge) or rel.startswith("runtime/deps/lib/"))
+        floor = (2, 35) if is_optional_fsr4_bridge else (GLIBC_FLOOR_RUNTIME if is_rt_shipped else GLIBC_FLOOR_TOOLS)
         if is_rt_shipped and need > newest_rt:
             newest_rt = need
         if not is_rt_shipped and need > newest_tools:
@@ -1107,6 +1190,7 @@ def main() -> None:
     rtbuild = build_runtime_lib(appdir, llvm, sysroot, ninja, work_dir)
     stage_pruned_sysroot(appdir, sysroot, used_sysroot_files(appdir, llvm, sysroot, rtbuild, work_dir))
     stage_sources_and_assets(appdir, sysroot, dl_dir, work_dir, ver)
+    stage_fsr4_linux(appdir, dl_dir, work_dir)
     verify_appdir(appdir, ver, work_dir)
 
     print(f"AppDir total: {mib(dir_size(appdir))}")

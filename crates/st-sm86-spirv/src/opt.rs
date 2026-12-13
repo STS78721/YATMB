@@ -495,6 +495,8 @@ struct ModuleCtx {
     ro_global_vars: HashSet<u32>,
     /// Known SSA id -> type id (for globals and constants)
     global_id_types: HashMap<u32, u32>,
+    /// GLSL.std.450 OpExtInstImport result id (if imported)
+    glsl_ext_id: Option<u32>,
 }
 
 impl ModuleCtx {
@@ -876,11 +878,17 @@ fn build_module_ctx(bound: u32, prefix: Vec<Inst>) -> ModuleCtx {
         global_var_sc: HashMap::new(),
         ro_global_vars: HashSet::new(),
         global_id_types: HashMap::new(),
+        glsl_ext_id: None,
     };
 
     for inst in &ctx.prefix_insts {
         if inst.op == OP_DECORATE && inst.words.len() >= 3 && inst.words[2] == DEC_BUFFER_BLOCK {
             ctx.buffer_block_structs.insert(inst.words[1]);
+        } else if inst.op == OP_EXT_INST_IMPORT && inst.words.len() >= 3 {
+            // "GLSL.std.450" starts with little-endian u32 "GLSL" (0x4c534c47)
+            if inst.words[2] == u32::from_le_bytes(*b"GLSL") {
+                ctx.glsl_ext_id = Some(inst.words[1]);
+            }
         }
     }
 
@@ -989,6 +997,12 @@ fn optimize_function(ctx: &mut ModuleCtx, func: &mut Function) {
     // Pass 3: Local read-only UBO/Input load & AccessChain CSE within basic blocks
     if local_uniform_cse(ctx, func) {
         let _ = simplify_ssa_pass(ctx, func);
+        let _ = eliminate_dead_code(func);
+    }
+
+    // Pass 4: Rewrite SAbs(x) and SMax(x, -x) into sign-multiply x * ((x >> 31) | 1)
+    // to prevent NVIDIA 610-621 (Turing-Blackwell) "instruction pointer invalid" GPU faults.
+    if rewrite_nv_iabs_patterns(ctx, func) {
         let _ = eliminate_dead_code(func);
     }
 }
@@ -2195,6 +2209,134 @@ fn local_uniform_cse(ctx: &ModuleCtx, func: &mut Function) -> bool {
                 *op = resolve(&remap, *op);
             });
         }
+    }
+
+    changed
+}
+
+/// Pass 4: NVIDIA 610–621 (Turing through Blackwell) compiler bug workaround.
+///
+/// `nvgpucomp64` recognizes `GLSL.std.450 SAbs(x)` AND `SMax(x, -x)` (which `st-sm86` emits for
+/// Ampere `IABS` via `IADD R250, RZ, -x; IMNMX.MAX Rd, x, R250, !PT`) as integer ABS, and
+/// miscompiles small-select IABS + IADD/XOR chains (MKW particle shaders #22 & Special Cup
+/// `0df786eb`, `1c7a765b`, `943e3d42`, `c74a0d4e`, `bf0e0378`, `c5d3832d`) into an invalid GPU
+/// instruction pointer (`VK_ERROR_DEVICE_LOST`).
+///
+/// Rewriting both `SAbs(x)` and `SMax(x, -x)` to `x * ((x >> 31) | 1)` in 32-bit signed int
+/// is bit-exact for all 2^32 integers (including `i32::MIN`) and is never folded into the buggy
+/// NVIDIA IABS codegen.
+fn rewrite_nv_iabs_patterns(ctx: &mut ModuleCtx, func: &mut Function) -> bool {
+    let (Some(glsl_ext), Some(ty_i32)) = (ctx.glsl_ext_id, ctx.ty_i32) else {
+        return false;
+    };
+
+    let mut bitcast_src: HashMap<u32, u32> = HashMap::new();
+    let mut sneg_src: HashMap<u32, u32> = HashMap::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if inst.op == OP_BITCAST && inst.words.len() == 4 {
+                bitcast_src.insert(inst.words[2], inst.words[3]);
+            } else if inst.op == OP_S_NEGATE && inst.words.len() == 4 {
+                sneg_src.insert(inst.words[2], inst.words[3]);
+            } else if inst.op == OP_I_SUB && inst.words.len() == 5 {
+                if ctx.const_32.get(&inst.words[3]).map(|&(_, v)| v) == Some(0) {
+                    sneg_src.insert(inst.words[2], inst.words[4]);
+                }
+            }
+        }
+    }
+
+    let strip_bitcast = |mut id: u32| -> u32 {
+        for _ in 0..8 {
+            if let Some(&src) = bitcast_src.get(&id) {
+                if src == id {
+                    break;
+                }
+                id = src;
+            } else {
+                break;
+            }
+        }
+        id
+    };
+
+    let is_neg_of = |neg_cand: u32, pos_cand: u32| -> bool {
+        let neg_raw = strip_bitcast(neg_cand);
+        let pos_raw = strip_bitcast(pos_cand);
+        if let Some(&orig) = sneg_src.get(&neg_raw) {
+            strip_bitcast(orig) == pos_raw
+        } else {
+            false
+        }
+    };
+
+    let mut changed = false;
+    let mut c31_id: Option<u32> = None;
+    let mut c1_id: Option<u32> = None;
+
+    for b in &mut func.blocks {
+        let mut any_in_block = false;
+        for inst in &b.insts {
+            if inst.op == OP_EXT_INST
+                && inst.words.len() >= 6
+                && inst.words[1] == ty_i32
+                && inst.words[3] == glsl_ext
+                && ((inst.words[4] == GLSL_S_ABS && inst.words.len() == 6)
+                    || (inst.words[4] == GLSL_S_MAX
+                        && inst.words.len() == 7
+                        && (is_neg_of(inst.words[6], inst.words[5])
+                            || is_neg_of(inst.words[5], inst.words[6]))))
+            {
+                any_in_block = true;
+                break;
+            }
+        }
+        if !any_in_block {
+            continue;
+        }
+
+        let c31 = *c31_id.get_or_insert_with(|| ctx.get_const_32(ty_i32, 31));
+        let c1 = *c1_id.get_or_insert_with(|| ctx.get_const_32(ty_i32, 1));
+
+        let old_insts = std::mem::take(&mut b.insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len() + 8);
+        for inst in old_insts {
+            let abs_arg = if inst.op == OP_EXT_INST
+                && inst.words.len() >= 6
+                && inst.words[1] == ty_i32
+                && inst.words[3] == glsl_ext
+            {
+                if inst.words[4] == GLSL_S_ABS && inst.words.len() == 6 {
+                    Some(inst.words[5])
+                } else if inst.words[4] == GLSL_S_MAX && inst.words.len() == 7 {
+                    let (a, b_arg) = (inst.words[5], inst.words[6]);
+                    if is_neg_of(b_arg, a) {
+                        Some(a)
+                    } else if is_neg_of(a, b_arg) {
+                        Some(b_arg)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(x_i32) = abs_arg {
+                let res_id = inst.words[2];
+                let sgn_id = ctx.alloc_id();
+                let mul_sgn_id = ctx.alloc_id();
+                new_insts.push(Inst::new(OP_SHIFT_RIGHT_ARITHMETIC, &[ty_i32, sgn_id, x_i32, c31]));
+                new_insts.push(Inst::new(OP_BITWISE_OR, &[ty_i32, mul_sgn_id, sgn_id, c1]));
+                new_insts.push(Inst::new(OP_I_MUL, &[ty_i32, res_id, x_i32, mul_sgn_id]));
+                changed = true;
+            } else {
+                new_insts.push(inst);
+            }
+        }
+        b.insts = new_insts;
     }
 
     changed

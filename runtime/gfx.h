@@ -168,6 +168,8 @@ typedef struct {
 } GfxBackend;
 extern const GfxBackend gfx_null_backend, gfx_vulkan_backend;
 const GfxBackend *gfx_backend(void);                       // TOTK_GPU=null|vulkan (default vulkan)
+void gfx_frame_start(void);                                // Reflex / Anti-Lag 2 frame-start pacing + SIM_START
+void gfx_frame_end_sim(void);                              // Reflex SIM_END + SUBMIT_START before present
 
 // ---- NVN front end (nvn_procs.c)
 void nvn_procs_register(void);                             // hostfn_register every proc; before hostfn_seal (ov_gfx.c)

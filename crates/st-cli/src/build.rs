@@ -1,14 +1,16 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use st_romfs::{
-    ExpectedManifest, write_romfs_config_from_existing_index, write_romfs_index,
+    ExpectedManifest, write_romfs_config_from_existing_index,
+    write_romfs_config_from_existing_v2_index, write_romfs_index, write_romfs_index_from_nup,
     write_romfs_placeholder,
 };
 
@@ -93,6 +95,72 @@ fn parse_hex_u64(s: &str) -> Result<u64> {
 /// Older SSE4.2 CPUs (Nehalem/Sandy Bridge/Ivy Bridge/older Xeon) automatically fall back to `-march=x86-64-v2`
 /// so player-built executables never crash with STATUS_ILLEGAL_INSTRUCTION (0xC000001D).
 /// Override with `ST_CPU_ARCH=v2` or `ST_CPU_ARCH=v3`.
+fn system_ram_gib() -> Option<f64> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut ms = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 && ms.ull_total_phys > 0 {
+            return Some(ms.ull_total_phys as f64 / (1024.0 * 1024.0 * 1024.0));
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = fs::read_to_string("/proc/meminfo").ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb as f64 / (1024.0 * 1024.0));
+            }
+        }
+        None
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
+}
+
+pub fn resolve_safe_jobs(requested: usize) -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let ram_cap = system_ram_gib()
+        .map(|gb| ((gb * 0.65) / 0.55).floor().max(1.0) as usize)
+        .unwrap_or(cores);
+    let auto_jobs = cores.min(ram_cap).clamp(1, 32);
+    if requested == 0 {
+        auto_jobs
+    } else {
+        requested.min(ram_cap.max(2)).max(1)
+    }
+}
+
 pub fn host_x86_march() -> &'static str {
     if let Ok(v) = std::env::var("ST_CPU_ARCH") {
         match v.trim().to_ascii_lowercase().as_str() {
@@ -281,8 +349,33 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
             .collect(),
     };
 
-    // 2. Write romfs-index.bin + romfs_config.h using st-romfs
-    if cfg.romfs_dir.join("index.json").is_file() {
+    // 2. Write romfs-index.bin + romfs_config.h using st-romfs (supports packed TOTKRFS1 & direct-NUP TOTKRFS2)
+    let is_nup_file = cfg.romfs_dir.is_file()
+        && cfg
+            .romfs_dir
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("nup"));
+    if is_nup_file {
+        let tid = manifest
+            .title_id
+            .as_deref()
+            .and_then(|s| parse_hex_u64(s).ok());
+        let idx = write_romfs_index_from_nup(&cfg.romfs_dir, &cfg.out_dir, tid)?;
+        eprintln!(
+            "[st-build] romfs-index (direct-NUP TOTKRFS2): {} files ({} bytes) in {} ms",
+            idx.file_count, idx.index_bytes_len, idx.elapsed_ms
+        );
+    } else if cfg.romfs_dir.is_file() {
+        let idx = write_romfs_config_from_existing_v2_index(&cfg.romfs_dir, &cfg.out_dir)?;
+        eprintln!(
+            "[st-build] romfs-index (existing TOTKRFS2 {}): {} files ({} bytes) in {} ms",
+            cfg.romfs_dir.display(),
+            idx.file_count,
+            idx.index_bytes_len,
+            idx.elapsed_ms
+        );
+    } else if cfg.romfs_dir.join("index.json").is_file() {
         let idx = write_romfs_index(&cfg.romfs_dir, &cfg.out_dir)?;
         eprintln!(
             "[st-build] romfs-index: {} files ({} bytes) in {} ms",
@@ -315,6 +408,15 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
         } else {
             write_romfs_placeholder(&cfg.out_dir)?;
         }
+    } else if cfg.romfs_dir.join("romfs-index.bin").is_file() {
+        let idx = write_romfs_config_from_existing_v2_index(
+            cfg.romfs_dir.join("romfs-index.bin"),
+            &cfg.out_dir,
+        )?;
+        eprintln!(
+            "[st-build] romfs-index (existing TOTKRFS2): {} files ({} bytes) in {} ms",
+            idx.file_count, idx.index_bytes_len, idx.elapsed_ms
+        );
     } else {
         write_romfs_placeholder(&cfg.out_dir)?;
     }
@@ -403,8 +505,11 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
         )
     };
 
+    let eff_jobs = resolve_safe_jobs(cfg.jobs);
     let march = host_x86_march();
-    eprintln!("st-recomp build: CPU ISA target = -march={march} (set ST_CPU_ARCH=v2|v3 to override)");
+    eprintln!(
+        "st-recomp build: CPU ISA target = -march={march}, jobs = {eff_jobs} (set ST_CPU_ARCH=v2|v3 to override)"
+    );
     let mut nj = String::with_capacity(gen_files.len() * 140 + 4096);
     writeln!(nj, "# Written by st-recomp (Rust); do not edit.")?;
     writeln!(nj, "ninja_required_version = 1.10")?;
@@ -439,7 +544,7 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
     writeln!(nj, "libs = {libs}")?;
     writeln!(nj)?;
     writeln!(nj, "pool gen")?;
-    writeln!(nj, "  depth = {}", cfg.jobs.max(1))?;
+    writeln!(nj, "  depth = {eff_jobs}")?;
     writeln!(nj)?;
     writeln!(nj, "rule cc_gen")?;
     writeln!(nj, "  command = $cc $genflags -MD -MF $out.d -c $in -o $out")?;
@@ -562,14 +667,37 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
         exe_out.display()
     );
 
-    // 6. Execute ninja
-    let status = Command::new(&cfg.ninja)
+    // 6. Execute ninja with live flushed [done/total] streaming so launchers always see smooth progress
+    let mut child = Command::new(&cfg.ninja)
         .arg("-f")
         .arg(&ninja_file)
         .arg("-j")
-        .arg(cfg.jobs.max(1).to_string())
-        .status()
+        .arg(eff_jobs.to_string())
+        .env("NINJA_STATUS", "[%f/%t] ")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .with_context(|| format!("spawn ninja at {}", cfg.ninja.display()))?;
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let t_err = std::thread::spawn(move || {
+        if let Some(s) = err_pipe {
+            for line in BufReader::new(s).lines().map_while(Result::ok) {
+                eprintln!("{line}");
+                let _ = std::io::stderr().flush();
+            }
+        }
+    });
+    if let Some(s) = out_pipe {
+        for line in BufReader::new(s).lines().map_while(Result::ok) {
+            eprintln!("{line}");
+            let _ = std::io::stderr().flush();
+        }
+    }
+    let _ = t_err.join();
+    let status = child
+        .wait()
+        .with_context(|| format!("wait for ninja at {}", cfg.ninja.display()))?;
     if !status.success() {
         bail!("ninja failed with status {status}");
     }

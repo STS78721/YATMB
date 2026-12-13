@@ -577,6 +577,16 @@ static int pad_read(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
     return 1;
 }
 
+static volatile int32_t g_latest_sticks[4];   // atomic snapshot {lx, ly, rx, ry} for late-latched Frame Warp
+
+void input_latest_sticks(float *lx, float *ly, float *rx, float *ry) {
+    float inv = 1.0f / (float)STICK_MAX;
+    if (lx) *lx = (float)__atomic_load_n(&g_latest_sticks[0], __ATOMIC_RELAXED) * inv;
+    if (ly) *ly = (float)__atomic_load_n(&g_latest_sticks[1], __ATOMIC_RELAXED) * inv;
+    if (rx) *rx = (float)__atomic_load_n(&g_latest_sticks[2], __ATOMIC_RELAXED) * inv;
+    if (ry) *ry = (float)__atomic_load_n(&g_latest_sticks[3], __ATOMIC_RELAXED) * inv;
+}
+
 static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
     uint64_t b = 0;
     int32_t sl[2] = {0, 0}, sr[2] = {0, 0};
@@ -628,6 +638,10 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     if (overlay) menu_perf_cycle();
     stick_bits(&b, sl[0], sl[1], B_SL_LEFT);
     stick_bits(&b, sr[0], sr[1], B_SR_LEFT);
+    __atomic_store_n(&g_latest_sticks[0], sl[0], __ATOMIC_RELAXED);
+    __atomic_store_n(&g_latest_sticks[1], sl[1], __ATOMIC_RELAXED);
+    __atomic_store_n(&g_latest_sticks[2], sr[0], __ATOMIC_RELAXED);
+    __atomic_store_n(&g_latest_sticks[3], sr[1], __ATOMIC_RELAXED);
     *buttons = b; *lx = sl[0]; *ly = sl[1]; *rx = sr[0]; *ry = sr[1];
 }
 

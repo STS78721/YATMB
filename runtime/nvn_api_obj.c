@@ -854,6 +854,7 @@ NVN_API(nvnWindowAcquireTexture) {
         sleep_until(at);
         perf_end(PERF_PACE, p0);
     }
+    gfx_frame_start();
     // The sync means "the display no longer reads this image". Presents are copies queued in submit order, so it is
     // already satisfied: fenced = 3 with fence 0.
     if (s) {
@@ -883,6 +884,7 @@ NVN_API(nvnQueuePresentTexture) {
         res_record_game_surface(t->d.width, t->d.height, crop[0], crop[1], crop[2], crop[3]);
     uint64_t period = present_period(o), now = kern_now_ns();
     uint64_t slot = now + pace(&o->pace, now, period);
+    gfx_frame_end_sim();
     gfx_backend()->present(t, crop, slot);
     o->ticket[idx] = o->presents;
     // Anchor image availability to the phase-locked pacer grid (o->pace + period) rather than (slot + period):

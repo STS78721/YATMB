@@ -16,9 +16,10 @@ pub use formats::{
     write_programs_file,
 };
 pub use prewarm::{
-    DEFAULT_BATCH_TIMEOUT_SECS, DEFAULT_IDLE_TIMEOUT_SECS, MonitoredRunOutcome, PrewarmConfig,
-    PrewarmOptions, PrewarmReport, WatchdogReason, WatchdogTrip, detect_game_exe,
-    kill_process_tree, run_monitored_command, run_prewarm, write_seed_files,
+    DEFAULT_BATCH_TIMEOUT_SECS, DEFAULT_IDLE_TIMEOUT_SECS, MonitoredRunOutcome,
+    PackShaderCacheReport, PrewarmConfig, PrewarmOptions, PrewarmReport, SHADER_PACK_MAGIC,
+    WatchdogReason, WatchdogTrip, detect_game_exe, kill_process_tree, pack_shader_cache,
+    run_monitored_command, run_prewarm, write_seed_files,
 };
 
 #[cfg(test)]
@@ -315,5 +316,55 @@ mod tests {
             "hard batch watchdog must kill child in <2s (took {:?})",
             wall
         );
+    }
+
+    #[test]
+    fn test_pack_shader_cache_tkspack1_roundtrip_and_merge() {
+        let tmp = TempDir::new("pack-shader-cache");
+        let cache = tmp.path().join("shader-cache");
+        fs::create_dir_all(cache.join("in")).unwrap();
+
+        let h1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let h2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        fs::write(cache.join(format!("{h1}.spv")), b"\x03\x02\x23\x07SPIRV1").unwrap();
+        fs::write(cache.join(format!("{h1}.res.json")), br#"{"ok":1}"#).unwrap();
+        fs::write(cache.join(format!("{h1}.use")), [0xAAu8; 20]).unwrap();
+        fs::write(cache.join("in").join(format!("{h1}.in")), b"INPUT1").unwrap();
+        // Invalid .use (wrong length) must be skipped
+        fs::write(cache.join(format!("{h2}.use")), [0xBBu8; 5]).unwrap();
+
+        let r1 = pack_shader_cache(&cache, false).expect("first pack");
+        assert_eq!(r1.total_entries, 4);
+        assert_eq!(r1.folded_loose_files, 4);
+        assert_eq!(r1.skipped_invalid, 1);
+        assert!(r1.pack_path.is_file());
+        assert!(!cache.join(format!("{h1}.spv")).exists());
+        assert!(!cache.join("in").exists());
+
+        // Verify exact TKSPACK1 layout (runtime/gfx_shader.c)
+        let bytes = fs::read(&r1.pack_path).unwrap();
+        assert_eq!(&bytes[0..8], SHADER_PACK_MAGIC);
+        let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        assert_eq!(count, 4);
+        // Entries must be sorted by (kind, name): 1=.spv, 2=.res.json, 3=.use, 4=.in
+        for i in 0..4usize {
+            let ent = &bytes[16 + i * 48..16 + (i + 1) * 48];
+            let kind = u32::from_le_bytes(ent[32..36].try_into().unwrap());
+            let size = u32::from_le_bytes(ent[36..40].try_into().unwrap()) as usize;
+            let off = u64::from_le_bytes(ent[40..48].try_into().unwrap()) as usize;
+            assert_eq!(kind, (i + 1) as u32);
+            assert!(off + size <= bytes.len());
+        }
+
+        // Incremental merge: add h2.spv and override h1.res.json
+        fs::write(cache.join(format!("{h2}.spv")), b"\x03\x02\x23\x07SPIRV2").unwrap();
+        fs::write(cache.join(format!("{h1}.res.json")), br#"{"ok":2}"#).unwrap();
+        let r2 = pack_shader_cache(&cache, false).expect("merge pack");
+        assert_eq!(r2.total_entries, 5);
+        assert_eq!(r2.folded_loose_files, 2);
+        let bytes2 = fs::read(&r2.pack_path).unwrap();
+        assert!(bytes2.windows(8).any(|w| w == br#"{"ok":2}"#));
+        assert!(bytes2.windows(6).any(|w| w == b"SPIRV1"));
+        assert!(bytes2.windows(6).any(|w| w == b"SPIRV2"));
     }
 }

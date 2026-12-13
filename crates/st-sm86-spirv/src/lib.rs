@@ -641,4 +641,117 @@ mod tests {
             assert!(found_clustered, "Wave64 REDUX.IADD must emit GroupOperation::ClusteredReduce (3) with clusterSize");
         }
     }
+
+    #[test]
+    fn test_mesh_as_compute_task_and_mesh_bda() {
+        // Minimal SM86 code (EXIT) behind an 0x50-byte SPH for both Task and Mesh compute-fallback forms.
+        let mut code = vec![0u8; 0x50];
+        let w0: u32 = 1 | (3 << 5) | (1 << 10);
+        code[0..4].copy_from_slice(&w0.to_le_bytes());
+        let exit: u64 = (0b11100011000000u64 << 50) | (7u64 << 16) | 15;
+        code.extend_from_slice(&pack_cs_insts(&[exit]));
+
+        for (stage_str, key) in [("task", "test_task_cs"), ("mesh", "test_mesh_cs")] {
+            let jv: Map<String, Value> = serde_json::from_str(&format!(
+                r#"{{"key":"{key}","stage":"{stage_str}","local":[32,1,1],"mkw_mode":true}}"#
+            ))
+            .unwrap();
+            let mut cfg = JobConfig::parse(&jv, &code).unwrap();
+            cfg.mesh_as_compute = true;
+            let out = compile_shader(&code, &cfg).unwrap();
+            let words = spv_words(&out.spirv);
+
+            assert_eq!(words[1], spirv_writer::SPIRV_VERSION_1_5, "{stage_str} .cs.spv must be SPIR-V 1.5");
+            let mut has_bda_cap = false;
+            let mut has_bda_mem = false;
+            let mut has_gl_compute = false;
+            let mut has_push_const = false;
+            let mut has_wg_var = false;
+            let mut i = 5;
+            while i < words.len() {
+                let wc = (words[i] >> 16) as usize;
+                let op = (words[i] & 0xffff) as u16;
+                if wc == 0 || i + wc > words.len() {
+                    break;
+                }
+                match op {
+                    spirv_writer::OP_CAPABILITY if wc == 2 && words[i + 1] == spirv_writer::CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES => {
+                        has_bda_cap = true;
+                    }
+                    spirv_writer::OP_MEMORY_MODEL if wc == 3 && words[i + 1] == spirv_writer::ADDR_MODEL_PHYSICAL_STORAGE_BUFFER_64 => {
+                        has_bda_mem = true;
+                    }
+                    spirv_writer::OP_ENTRY_POINT if wc >= 4 && words[i + 1] == spirv_writer::EXEC_MODEL_GL_COMPUTE => {
+                        has_gl_compute = true;
+                    }
+                    spirv_writer::OP_VARIABLE if wc >= 4 && words[i + 3] == spirv_writer::SC_PUSH_CONSTANT => {
+                        has_push_const = true;
+                    }
+                    spirv_writer::OP_VARIABLE if wc >= 4 && words[i + 3] == spirv_writer::SC_WORKGROUP => {
+                        has_wg_var = true;
+                    }
+                    _ => {}
+                }
+                i += wc;
+            }
+            assert!(has_bda_cap, "{stage_str} .cs.spv must declare PhysicalStorageBufferAddresses");
+            assert!(has_bda_mem, "{stage_str} .cs.spv must use PhysicalStorageBuffer64 addressing model");
+            assert!(has_gl_compute, "{stage_str} .cs.spv must use GLCompute execution model");
+            assert!(has_push_const, "{stage_str} .cs.spv must declare PushConstant block");
+            assert!(has_wg_var, "{stage_str} .cs.spv must declare Workgroup shared memory");
+        }
+    }
+
+    #[test]
+    fn test_frag_coord_texture_sample_emits_size_normalization() {
+        // Patch 0027 regression test (Fast Fusion skybox/depth-copy):
+        // Fragment shader reads gl_FragCoord.x/y via IPA 0x70 / 0x74 into R2/R3 and samples via TEXS.
+        // Must emit OpImageQuerySizeLod + OpFDiv normalization and flag TEX_FLAG_NEEDS_SCALE_VALUE (2).
+        // Graphics shader starts with 0x50-byte SPH header (stage=5 -> fragment at bits [13:10]).
+        let mut code = vec![0u8; 0x50];
+        let sph_w0: u32 = 3 | (5 << 10); // version=3, stage=5 (Fragment)
+        code[0..4].copy_from_slice(&sph_w0.to_le_bytes());
+        // omap_targets at word 18 (byte 0x48): RT0 RGBA = 0xf
+        code[0x48..0x4c].copy_from_slice(&0xfu32.to_le_bytes());
+
+        // IPA R2, a[0x70] (top14 = 11100000000000, imm=0x70 at [37:28], pred=7, rd=2)
+        let ipa_x: u64 = (0b11100000000000u64 << 50) | (0x70u64 << 28) | (7u64 << 16) | 2;
+        // IPA R3, a[0x74]
+        let ipa_y: u64 = (0b11100000000000u64 << 50) | (0x74u64 << 28) | (7u64 << 16) | 3;
+        // TEXS.2D R0, RZ, R2, R3, 10 (top14 = 1101100_0001_000 -> target=1 (2D float), widx=0 (R), handle=10 at [48:36], rd2=255 at [35:28], rb=3 at [27:20], pred=7, ra=2 at [15:8], rd=0)
+        let texs: u64 = (0b1101100u64 << 57)
+            | (1u64 << 53)
+            | (10u64 << 36)
+            | (255u64 << 28)
+            | (3u64 << 20)
+            | (7u64 << 16)
+            | (2u64 << 8)
+            | 0;
+        let exit: u64 = (0b11100011000000u64 << 50) | (7u64 << 16) | 15;
+        let insts = pack_cs_insts(&[ipa_x, ipa_y, texs, exit]);
+        code.extend_from_slice(&insts);
+
+        let job_val: Map<String, Value> = serde_json::from_str(
+            r#"{"key":"test_fc_unnorm","stage":"ps","tex":{"2":"2d"}}"#,
+        )
+        .unwrap();
+        let cfg = JobConfig::parse(&job_val, &code).unwrap();
+        let out = compile_shader(&code, &cfg).unwrap();
+        let words = spv_words(&out.spirv);
+
+        assert_eq!(out.res_json.textures.len(), 1);
+        assert_eq!(
+            out.res_json.textures[0].flags & resources::TEX_FLAG_NEEDS_SCALE_VALUE,
+            resources::TEX_FLAG_NEEDS_SCALE_VALUE,
+            "FragCoord-sampled texture must declare TEX_FLAG_NEEDS_SCALE_VALUE"
+        );
+        assert!(
+            spv_has_op(&words, spirv_writer::OP_IMAGE_QUERY_SIZE_LOD),
+            "FragCoord-sampled texture must normalize pixel coords via OpImageQuerySizeLod"
+        );
+        assert!(
+            spv_has_op(&words, spirv_writer::OP_IMAGE_SAMPLE_IMPLICIT_LOD),
+            "expected OpImageSampleImplicitLod"
+        );
+    }
 }

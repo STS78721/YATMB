@@ -1,5 +1,49 @@
 # Changelog
 
+## SteelTemple YATMB 0.4.0 — Multi-Vendor Upscaling, Frame Generation, Low-Latency Parity, Ultrawide & Direct `.nup` RomFS
+
+Major feature, graphics, and performance milestone delivering full multi-vendor upscaling, frame generation, low-latency, ultrawide, and direct in-place `.nup` storage alongside proven runtime stability and discrete-GPU fixes.
+
+### Highlights
+
+- **Multi-Vendor Temporal & Spatial Upscaling Suite (#21):**
+  - **NVIDIA DLSS 4 / 4.5 Super Resolution (Streamline 2.14.16):** Hooks directly into *Yoshi and the Mysterious Book*'s native UE5 `nvnCommandBufferEvaluateDlss` pass with real HDR color, reverse-Z depth, motion vectors, and jitter (`Native AA / DLAA`, `Ultra Quality`, `Quality`, `Balanced`, `Performance`, `Ultra Performance`) plus selectable AI model presets (**Auto**, **Transformer 2 M/L**, **Transformer K**, **CNN F**). Works on RTX 20/30/40/50 GPUs on Windows.
+  - **AMD FSR 4 (4.1.2 ML) & AMD FSR 3.1 (3.1.6) — Windows, Linux & Steam Deck:** Powered by AMD FidelityFX SDK 2.4.0 (`amd_fidelityfx_loader_vk.dll` + `amd_fidelityfx_upscaler_vk.dll` on Windows; native Linux `.so` and bundled MIT `libffx_vk_linux.so` PE bridge on Linux / Steam Deck with zero Wine/Proton required). Automatically selects FP8 (RDNA 4), Full INT8 (RDNA 3), Navi 2 INT8 (RX 6000), or INT8 Lite (Steam Deck Van Gogh / handhelds / non-AMD Vulkan GPUs), with automatic fallback to FSR 3.1.6 and adjustable RCAS sharpness.
+  - **Intel XeSS 2 (2.0.2):** Native Vulkan temporal upscaling (`libxess.dll` 2.0.2.68) hooked directly into the UE5 temporal pass on Windows across Intel Arc (XMX), NVIDIA, and AMD (DP4a) GPUs.
+  - **AMD FSR 1.0 (EASU + RCAS), NVIDIA NIS & MAKO Spatial Scaler:** Universal pure-Vulkan compute spatial scalers working across all GPUs (Windows & Linux / Steam Deck), with **AMD FSR 1.0** as the clean zero-config default.
+  - **UE5 Native Render Scale (`r.ScreenPercentage`):** Fine-grained native UE5 TSR resolution scaling alongside `original`–`2160p` (4K) presets.
+- **Multi-Vendor Frame Generation (#22):**
+  - **NVIDIA DLSS Frame Generation & Multi-Frame Generation (`2×` / `3×` / `4×` / `6×` MFG):** Powered by Streamline 2.14.16 (`sl.dlss_g.dll` + `nvngx_dlssg.dll`) on RTX 40/50 GPUs with automatic pause while menus are open.
+  - **Universal GPU Compute Optical-Flow Frame Generation (`2×` / `3×` / `4×`):** Pure-Vulkan compute optical-flow frame interpolation (`vk_fg.c`) working on **all Vulkan GPUs** (NVIDIA RTX 20/30/40/50, AMD Radeon, Intel Arc, Steam Deck & Linux) with zero external DLLs.
+- **Low-Latency & Experimental Reflex 2 Frame Warp:**
+  - **NVIDIA Reflex (`Off` / `On` / `On + Boost`):** Native `VK_NV_low_latency2` and Streamline Reflex/PCL markers with 3×+ MFG pacing protection.
+  - **AMD Anti-Lag 2 (`Off` / `On`):** Native `VK_AMD_anti_lag` hardware pacing for AMD Radeon GPUs and Steam Deck.
+  - **Frame Warp (Reflex 2 — Experimental, Off by Default):** Pure-Vulkan late camera reprojection (~0.09 ms at 4K) working across NVIDIA, AMD, Intel, and Steam Deck. Explicitly marked **Experimental** in both the F1 menu and YATMBLauncher and strictly **Off by default** on clean installs.
+- **Native Ultrawide & 16:10 Display Support (#17):**
+  - Added native **21:9 Ultrawide** (`2560x1080`, `3440x1440`, `5120x2160`), **16:10** (`1280x800` Steam Deck, `1920x1200`, `2560x1600`), and **Auto (Display)** aspect/resolution options in both the F1 menu and YATMBLauncher.
+- **Direct In-Place `.nup` RomFS & Setup Safety (#18, #23):**
+  - Added `TOTKRFS2` direct container indexing so players using a `.nup` dump can read RomFS in place without duplicating ~20 GB of extracted files on disk (100% backward compatible with existing `romfs_packed/` installations).
+  - Added a setup guard in `st-recomp pack-romfs` that immediately catches standalone `romfs.bin` folders missing their companion `index.json` with a clear error message.
+- **Single-File `shader-cache.pack` (`TKSPACK1`) & Faster Shader Prewarm (#25):**
+  - Added Pure-Rust `pack_shader_cache` directly inside `st-recomp prewarm-shaders` (and standalone `st-recomp pack-shader-cache --dir <shader-cache>`), automatically folding hundreds of thousands of loose `.spv`/`.res.json`/`.use`/`in/*.in` files into a **single binary `shader-cache/shader-cache.pack` file** — eliminating NTFS cluster bloat and speeding up startup shader loading.
+  - Raised shader prewarm batch size from `2000` to `8000` (`4×` fewer Vulkan/translator restarts during prewarm).
+- **Critical Stability & Discrete GPU Performance Fixes (#20, #24, #26):**
+  - **Fixed Screen Tearing with V-Sync & DLSS Frame Generation on VRR / Fixed-Refresh Displays:** Switched the default presentation mode to tear-free **`fifo` (V-Sync)**, stopped overriding `FIFO` to `MAILBOX` when Streamline DLSS-G is active, and added NVIDIA's official G-SYNC / VRR ceiling cap (`Hz − Hz²/3600`, e.g., `116 fps` at `120 Hz`, `138 fps` at `144 Hz`, `224 fps` at `240 Hz`) via Streamline Reflex `frameLimitUs` while DLSS-G is generating so presented frames stay cleanly inside the display's VRR window without tearing.
+  - **Fixed Long-Session Render Target View Crash (`format 44`) (#26):** Strictly restricts attachment `VkImageViewUsageCreateInfo` to attachment-only usage bits, automatically evicts released textures and collects deferred views on `VK_ERROR_OUT_OF_DEVICE_MEMORY` / `HOST_MEMORY` before retrying `vkCreateImageView`, and degrades gracefully instead of aborting multi-hour sessions (e.g., Chapter 3 Bowser Jr fight).
+  - **Fixed RTX 3080 / NVIDIA `610.88+` `VK_ERROR_DEVICE_LOST` (#24):** Rewrites NVIDIA `IABS` SPIR-V patterns cleanly in `st-sm86-spirv` and invalidates stale shader caches automatically via `ns2_xlate.id`.
+  - **Fixed Non-ReBAR Discrete GPU Low FPS (`8–16 FPS`) (#20):** Guards Vulkan 1.4 `host_image_copy` (`VK_IMAGE_USAGE_HOST_TRANSFER_BIT`) on discrete GPUs unless `identicalMemoryTypeRequirements == VK_TRUE` and full ReBAR (`>= 512 MiB`) are present and Streamline is not interposing, and auto-repairs accidental `memory = import` configs back to `auto` (`mirror` on discrete GPUs, `import` on UMA/iGPUs).
+  - **Runtime Smoothness & Stutter Reduction:** Piggybacked async fence readbacks (`wb_at_fence`), fence-tracked pool teardown (`pool_fini` + `vk_present_drain_range`), async save commits, VRAM-aware ASTC BC1 auto-compression, 256 MiB reusable staging pool, and verified `x86-64-v2` (SSE4.2) runtime archive (`0` unguarded AVX/AVX2/BMI instructions).
+- **Clean Hardware-Agnostic Defaults:**
+  - Fresh installs default cleanly to `1920x1080` windowed, `resolution = original`, `aspect = fit`, `vk_present = fifo` (V-Sync), `upscaler = fsr`, `fg_mode = off`, `reflex = off`, `antilag2 = off`, `framewarp = 0` (Off), `memory = auto`, `fps_limit = 60`, and Storybook Meadow F1 menu theme.
+
+### Install & Update
+
+- **From `0.3.0+` (Windows & Linux):** Click **Check Updates** in **YATMBLauncher**, then **Update & Relink v0.4.0**. Saves, `yatmb.ini`, dumps, and mods are kept.
+- **New install (Windows):** Run `SteelTemple-YATMB-0.4.0-Full-Setup-Wizard.exe` or extract `SteelTemple-YATMB-0.4.0-Portable-StandAlone.zip`.
+- **Linux & Steam Deck:** Download `SteelTemple-YATMB-0.4.0-x86_64.AppImage`, `chmod +x` it, and run it.
+
+---
+
 ## SteelTemple YATMB 0.3.6 — Discrete GPU Performance Hotfix
 
 Quick hotfix for the Vulkan 1.4 fast path introduced in `0.3.5`.

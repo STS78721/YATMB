@@ -23,6 +23,7 @@
 #include "nvn_api.h"
 #include "ui/menu.h"
 #include "vk.h"
+#include "vk_dlss.h"
 #include "platform/platform.h"
 #include <vulkan/vulkan_win32.h>
 
@@ -374,8 +375,10 @@ VkSurfaceKHR wsys_surface(VkInstance inst) {
     VkWin32SurfaceCreateInfoKHR si = {.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
                                       .hinstance = GetModuleHandleW(NULL), .hwnd = g_hwnd};
     VkSurfaceKHR surface = VK_NULL_HANDLE;
-    VkResult r = vkCreateWin32SurfaceKHR(inst, &si, NULL, &surface);
+    PFN_vkCreateWin32SurfaceKHR sl_create = (PFN_vkCreateWin32SurfaceKHR)vk_dlss_instance_proc(inst, "vkCreateWin32SurfaceKHR");
+    VkResult r = (sl_create ? sl_create : vkCreateWin32SurfaceKHR)(inst, &si, NULL, &surface);
     if (r != VK_SUCCESS) rt_log("gfx: vkCreateWin32SurfaceKHR failed (%d)", (int)r);
+    else if (sl_create) rt_log("gfx: Win32 surface created through NVIDIA Streamline (DLSS-G)");
     return r == VK_SUCCESS ? surface : VK_NULL_HANDLE;
 }
 

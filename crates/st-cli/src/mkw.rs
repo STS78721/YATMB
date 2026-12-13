@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -375,17 +376,19 @@ pub fn run_mkw_build(cfg: &MkwBuildConfig) -> Result<()> {
     let rsp_file = obj_dir.join("link.rsp");
     let ninja_file = cfg.work_dir.join("build.ninja");
 
+    let march = crate::build::host_x86_march();
+    eprintln!("st-recomp mkw-build: CPU ISA target = -march={march} (set ST_CPU_ARCH=v2|v3 to override)");
     let mut ninja = String::with_capacity(64 * 1024);
     writeln!(ninja, "ninja_required_version = 1.5")?;
     writeln!(ninja, "cc = {}", quote_arg(&clang))?;
     writeln!(
         ninja,
-        "gen_flags = -std=gnu11 -O1 -fno-strict-aliasing -Wno-return-type -Wno-unused-label -fvisibility=hidden -march=x86-64-v3 -I{}",
+        "gen_flags = -std=gnu11 -O1 -fno-strict-aliasing -Wno-return-type -Wno-unused-label -fvisibility=hidden -march={march} -I{}",
         quote_arg(&cpu_inc)
     )?;
     writeln!(
         ninja,
-        "mod_flags = -std=gnu11 -O1 -fno-strict-aliasing -Wno-return-type -Wno-unused-label -fvisibility=hidden -march=x86-64-v3 -DRT_GAME_ID=\\\"{}\\\"{}",
+        "mod_flags = -std=gnu11 -O1 -fno-strict-aliasing -Wno-return-type -Wno-unused-label -fvisibility=hidden -march={march} -DRT_GAME_ID=\\\"{}\\\"{}",
         cfg.game_id.trim(),
         mod_inc_flags
     )?;
@@ -1002,6 +1005,17 @@ fn compile_one_mkw_stage(st: &ExtractedStage, out_dir: &Path) -> std::result::Re
         .map_err(|e| format!("json: {e}"))?;
     fs::write(out_dir.join(format!("{}.res.json", st.key_hex)), json_text)
         .map_err(|e| format!("write res.json: {e}"))?;
+
+    // Emit compute-shader variant (<key>.cs.spv) for every Task and Mesh stage so AMD GPUs
+    // (MKW_MESH_COMPUTE=1 default) and GPUs without VK_EXT_mesh_shader have matching Pure-Rust bindings.
+    if matches!(lowered.stage, GfxStage::Task | GfxStage::Mesh) {
+        let mut cs_cfg = cfg;
+        cs_cfg.mesh_as_compute = true;
+        let cs_compiled = compile_shader(code_slice, &cs_cfg)
+            .map_err(|e| format!("compile cs variant: {e}"))?;
+        fs::write(out_dir.join(format!("{}.cs.spv", st.key_hex)), &cs_compiled.spirv)
+            .map_err(|e| format!("write cs.spv: {e}"))?;
+    }
     Ok(stage_str)
 }
 
@@ -1084,6 +1098,7 @@ pub fn run_mkw_shaders(cfg: &MkwShadersConfig) -> Result<()> {
                 let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                 if cfg.progress && (n % 250 == 0 || n == total) {
                     println!("progress {n} {total}");
+                    let _ = std::io::stdout().flush();
                 }
                 (st.key_hex.clone(), st.source.clone(), res)
             })
@@ -1131,6 +1146,9 @@ pub fn run_mkw_shaders(cfg: &MkwShadersConfig) -> Result<()> {
     );
     for (why, keys) in sorted_fails.iter().take(20) {
         println!("  {:>5}  {why}", keys.len());
+    }
+    if ok_total == 0 || fail_total > 0 {
+        bail!("MKW shader compilation failed ({fail_total}/{total} stages failed)");
     }
     Ok(())
 }

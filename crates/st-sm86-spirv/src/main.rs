@@ -39,6 +39,14 @@ fn main() {
         return;
     }
 
+    if args.len() == 3 && args[1] == "--reopt-dir" {
+        if let Err(e) = reopt_dir(Path::new(&args[2])) {
+            eprintln!("reopt-dir error: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if args.len() == 3 {
         match batch_mode(Path::new(&args[1]), Path::new(&args[2])) {
             Ok(bad) => std::process::exit(if bad == 0 { 0 } else { 1 }),
@@ -316,5 +324,40 @@ fn translate_in_file(path: &Path, key: &str, out_dir: &Path) -> Result<()> {
     let compiled = compile_shader(code, &cfg)?;
     fs::write(out_dir.join(format!("{key}.spv")), &compiled.spirv)?;
     fs::write(out_dir.join(format!("{key}.res.json")), serde_json::to_string_pretty(&compiled.res_json)?)?;
+    Ok(())
+}
+
+fn reopt_dir(dir: &Path) -> Result<()> {
+    let t0 = Instant::now();
+    let mut files: Vec<PathBuf> = Vec::new();
+    for ent in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
+        let p = ent?.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("spv") {
+            files.push(p);
+        }
+    }
+    let changed = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+    files.par_iter().for_each(|p| {
+        let Ok(bytes) = fs::read(p) else {
+            failed.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let out = st_sm86_spirv::opt::optimize_spirv_bytes(&bytes);
+        if out != bytes {
+            if fs::write(p, &out).is_ok() {
+                changed.fetch_add(1, Ordering::Relaxed);
+            } else {
+                failed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+    println!(
+        "reopt-dir: scanned {} .spv files, updated {} in {:.2} s (failed: {})",
+        files.len(),
+        changed.load(Ordering::Relaxed),
+        t0.elapsed().as_secs_f64(),
+        failed.load(Ordering::Relaxed)
+    );
     Ok(())
 }

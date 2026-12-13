@@ -45,7 +45,10 @@
 #include "nvn_tex.h"
 #include "tex.h"
 #include "vk.h"
+#include "vk_dlss.h"
 #include "vk_exec.h"
+#include "vk_fsr4.h"
+#include "vk_xess.h"
 
 enum { W_FORMAT, W_REGION, W_BUFFER, W_OVERLAP, W_COPY, W_CLEAR, W_QUERY, W_COUNT };
 
@@ -846,12 +849,47 @@ static void clear_tex(VkExec *ex, const p_clear_tex *p) {
     vk_texture_gpu_written_level(t, s.level);
 }
 
+static void eval_dlss(VkExec *ex, const p_eval_dlss *p) {
+    if (!p || !p->in_color || !p->out_color) return;
+    vk_exec_pass_end(ex);
+    int ran = 0;
+    if (vk_fsr4_wanted()) {
+        ran = vk_fsr4_eval_nvn2(ex->cb, p, ex->fence);
+        if (ran && vk_dlssg_frames() > 0) vk_dlss_tag_fg_nvn2(ex->cb, p, ex->fence);
+    } else if (vk_xess_wanted()) {
+        ran = vk_xess_eval_nvn2(ex->cb, p, ex->fence);
+        if (ran && vk_dlssg_frames() > 0) vk_dlss_tag_fg_nvn2(ex->cb, p, ex->fence);
+    } else {
+        ran = vk_dlss_eval_nvn2(ex->cb, p, ex->fence);
+    }
+    if (ran) {
+        ex->dirty = VK_EXEC_DIRTY_ALL;
+        ex->recorded++;
+        return;
+    }
+    // Fallback when temporal upscaler is unavailable: filtered color copy/blit.
+    p_copy_t2t cp = {0};
+    cp.src = p->in_color;
+    cp.dst = p->out_color;
+    cp.sv = p->in_v; cp.has_sv = p->has_in_v;
+    cp.dv = p->out_v; cp.has_dv = p->has_out_v;
+    int sw = p->in_w ? (int)p->in_w : (int)p->in_color->d.width;
+    int sh = p->in_h ? (int)p->in_h : (int)p->in_color->d.height;
+    int dw = p->out_w ? (int)p->out_w : (int)p->out_color->d.width;
+    int dh = p->out_h ? (int)p->out_h : (int)p->out_color->d.height;
+    cp.sr = (NVNcopyRegion){(int)p->in_x, (int)p->in_y, 0, sw, sh, 1};
+    cp.dr = (NVNcopyRegion){(int)p->out_x, (int)p->out_y, 0, dw, dh, 1};
+    cp.flags = NVN_COPY_FLAGS_LINEAR_FILTER_BIT;
+    copy_t2t(ex, &cp);
+}
+
 void vk_exec_op_xfer(VkExec *ex, uint32_t op, const void *payload) {
     switch (op) {
     case OP_COPY_B2B: copy_b2b(ex, payload); break;
     case OP_COPY_B2T: copy_buffer_image(ex, payload, 1); break;
     case OP_COPY_T2B: copy_buffer_image(ex, payload, 0); break;   // p_copy_b2t: src holds the destination address
     case OP_COPY_T2T: copy_t2t(ex, payload); break;
+    case OP_EVAL_DLSS: eval_dlss(ex, payload); break;
     case OP_CLEAR_TEX: clear_tex(ex, payload); break;
     case OP_SIGNAL_EVENT: signal_event(ex, payload); break;
     case OP_REPORT_COUNTER: report_counter(ex, payload); break;

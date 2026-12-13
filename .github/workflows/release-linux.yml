@@ -39,7 +39,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake meson nasm pkg-config \
-            binutils file python3
+            binutils file python3 \
+            libssl-dev libdrm-dev spirv-tools libspirv-tools-dev spirv-headers libvulkan-dev vulkan-headers
 
       - name: Content guard
         run: python3 tools/check_content.py
@@ -80,6 +81,10 @@ jobs:
           test -f squashfs-root/bin/libSDL3.so.0
           test -f squashfs-root/bin/libavcodec.so.61
           test -f squashfs-root/bin/libavutil.so.59
+          test -f squashfs-root/bin/fsr4/libffx_vk_linux.so
+          test -f squashfs-root/bin/fsr4/amd_fidelityfx_loader_vk.dll
+          test -f squashfs-root/bin/fsr4/amd_fidelityfx_upscaler_vk.dll
+          test -f squashfs-root/bin/fsr4/LICENSE-AMD-FSR-SDK.md
           test -f squashfs-root/runtime/libyatmbrt.a
           test -f squashfs-root/title.json
           test -d squashfs-root/llvm/sysroot

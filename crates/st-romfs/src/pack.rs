@@ -94,6 +94,39 @@ pub fn pack_romfs(
     walk_loose_romfs(src_dir, "", &mut files)?;
     files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
 
+    // Guard against accidentally wrapping an already-packed romfs.bin (missing index.json) or an unextracted archive (#18).
+    if files.is_empty() {
+        bail!(
+            "RomFS source directory is empty: {}. Select your original .nup dump or an extracted loose romfs/ folder.",
+            src_dir.display()
+        );
+    }
+    if files.len() == 1 {
+        let only = files[0].0.to_ascii_lowercase();
+        if only == "romfs.bin"
+            || only.ends_with(".nup")
+            || only.ends_with(".nsp")
+            || only.ends_with(".xci")
+            || only.ends_with(".zip")
+        {
+            bail!(
+                "RomFS folder {} contains only `{}` instead of extracted game files. \
+                 If you have a .nup package, pick the .nup file directly; if you have a pre-packed romfs.bin, \
+                 ensure index.json (or romfs-index.bin) is beside it or re-extract loose romfs/ files.",
+                src_dir.display(),
+                files[0].0
+            );
+        }
+    }
+    if src_dir.join("romfs.bin").is_file() && !src_dir.join("index.json").is_file() && files.len() <= 3 {
+        bail!(
+            "RomFS folder {} contains a pre-packed romfs.bin without index.json ({} files found). \
+             Provide the original .nup file or loose extracted romfs/ files instead.",
+            src_dir.display(),
+            files.len()
+        );
+    }
+
     let total_files = files.len();
     let total_src_bytes: u64 = files
         .iter()

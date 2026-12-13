@@ -9,12 +9,13 @@ use clap::{Parser, Subcommand, ValueEnum};
 use st_lifter::{LiftConfig, run_lift};
 use st_romfs::{
     ExpectedManifest, ExtractOnly, ExtractOptions, PackageSelect, extract_nup, inspect_nup,
-    pack_romfs, verify_exefs, write_romfs_index, write_romfs_placeholder,
+    pack_romfs, verify_exefs, write_romfs_index, write_romfs_index_from_nup,
+    write_romfs_placeholder,
 };
 use st_shaders::{
     DEFAULT_BATCH_TIMEOUT_SECS, DEFAULT_IDLE_TIMEOUT_SECS, Nvn2LowerOptions, PrewarmOptions,
-    ScanOptions, StageCounts, compute_overlap, read_answers_file, read_prepared_file,
-    read_programs_file, run_prewarm, scan_shaders, write_seed_files,
+    ScanOptions, StageCounts, compute_overlap, pack_shader_cache, read_answers_file,
+    read_prepared_file, read_programs_file, run_prewarm, scan_shaders, write_seed_files,
 };
 
 #[derive(Parser)]
@@ -80,14 +81,17 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Build binary TOTKRFS1 romfs-index.bin and romfs_config.h from packed RomFS
+    /// Build binary TOTKRFS1 (packed) or TOTKRFS2 (direct in-place .nup) romfs-index.bin and romfs_config.h
     RomfsIndex {
-        /// Packed RomFS directory containing index.json and romfs.bin
+        /// Packed RomFS directory (containing index.json + romfs.bin) OR a direct .nup container file
         #[arg(long)]
         romfs: PathBuf,
         /// Output build directory for romfs-index.bin and romfs_config.h
         #[arg(long)]
         out: PathBuf,
+        /// Target title ID in hex (for multi-package direct .nup indexing)
+        #[arg(long)]
+        title_id: Option<String>,
         /// Emit ROMFS_MISSING placeholder instead of reading index.json
         #[arg(long)]
         placeholder: bool,
@@ -187,8 +191,8 @@ enum Cmd {
         /// Comma-separated module list (default: all static modules in expected-*.json)
         #[arg(long)]
         modules: Option<String>,
-        /// Parallel compile jobs
-        #[arg(long, default_value_t = 16)]
+        /// Parallel compile jobs (0 = auto-capped by CPU cores and system RAM)
+        #[arg(long, default_value_t = 0)]
         jobs: usize,
         /// Override port version string
         #[arg(long)]
@@ -276,6 +280,15 @@ enum Cmd {
     InspectShaders {
         /// Path to shader-programs.bin, shader-answers.bin, or shader-prepared.bin
         path: PathBuf,
+    },
+    /// Fold loose shader-cache files (.spv, .res.json, .use, in/*.in) into a single shader-cache.pack
+    PackShaderCache {
+        /// Path to the shader-cache directory next to the game executable
+        #[arg(long)]
+        dir: PathBuf,
+        /// Keep the loose files instead of deleting them after packing
+        #[arg(long)]
+        keep: bool,
     },
     /// Pure-Rust Mario Kart World (1.0.0 / 1.8.0) ARM64 lift + compile + link into mkwgame.dll
     MkwBuild {
@@ -436,11 +449,30 @@ fn run() -> Result<ExitCode> {
         Cmd::RomfsIndex {
             romfs,
             out,
+            title_id,
             placeholder,
         } => {
             if placeholder {
                 write_romfs_placeholder(&out)?;
                 println!("Wrote ROMFS_MISSING placeholder to {}", out.display());
+            } else if romfs.is_file()
+                && romfs
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("nup"))
+            {
+                let parsed_tid = match title_id {
+                    Some(ref s) if !s.trim().is_empty() => {
+                        let h = s.trim().trim_start_matches("0x").trim_start_matches("0X");
+                        Some(u64::from_str_radix(h, 16)?)
+                    }
+                    _ => None,
+                };
+                let res = write_romfs_index_from_nup(&romfs, &out, parsed_tid)?;
+                println!(
+                    "Wrote TOTKRFS2 direct-NUP romfs-index.bin ({} files, {} bytes, index_sha256={}) in {} ms",
+                    res.file_count, res.index_bytes_len, res.index_sha256, res.elapsed_ms
+                );
             } else {
                 let res = write_romfs_index(&romfs, &out)?;
                 println!(
@@ -765,6 +797,23 @@ fn run() -> Result<ExitCode> {
                     anyhow::bail!("unrecognized magic {:?} in {}", other, path.display());
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::PackShaderCache { dir, keep } => {
+            let rep = pack_shader_cache(&dir, keep)?;
+            println!(
+                "{}: {} entries, {:.1} MiB ({} loose files folded in{}) in {} ms",
+                rep.pack_path.display(),
+                rep.total_entries,
+                rep.pack_bytes as f64 / (1024.0 * 1024.0),
+                rep.folded_loose_files,
+                if rep.skipped_invalid > 0 {
+                    format!(", {} unreadable/empty skipped", rep.skipped_invalid)
+                } else {
+                    String::new()
+                },
+                rep.elapsed_ms,
+            );
             Ok(ExitCode::SUCCESS)
         }
         Cmd::MkwBuild {

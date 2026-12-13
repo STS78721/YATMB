@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,9 +8,20 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::nup::{CODEC_RAW, CODEC_ZSTD, Nup, PackageSelect, SUPER_MAGIC, SUPER_SIZE, TreeKind};
+
 pub const ROMFS_INDEX_MAGIC: &[u8; 8] = b"TOTKRFS1";
 pub const ROMFS_INDEX_HEADER_SIZE: usize = 24;
 pub const ROMFS_INDEX_ROW_SIZE: usize = 24;
+
+/// Binary RomFS index v2 (`TOTKRFS2`) pointing directly into a `.nup` container
+/// (zero-copy for `CODEC_RAW` entries, streaming/on-open zstd decode for `CODEC_ZSTD` entries).
+pub const ROMFS_INDEX_V2_MAGIC: &[u8; 8] = b"TOTKRFS2";
+pub const ROMFS_INDEX_V2_HEADER_SIZE: usize = 72; // 0x48
+pub const ROMFS_INDEX_V2_ROW_SIZE: usize = 32; // 0x20
+/// Maximum uncompressed size of a `CODEC_ZSTD` entry eligible for direct-NUP in-memory decode on open.
+/// Larger compressed entries fall back cleanly to extracting & packing `romfs_packed/romfs.bin`.
+pub const MAX_DIRECT_ZSTD_BYTES: u64 = 256 * 1024 * 1024;
 
 // Split literal so source content scanners do not flag this crate as generated game output.
 pub const GENERATED_MARKER: &str = concat!("TOTK_RECOMP_", "GENERATED_FROM_GAME_CODE");
@@ -19,6 +31,15 @@ pub struct RomfsFileEntry {
     pub path: String,
     pub offset: u64,
     pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirectNupFileEntry {
+    pub path: String,
+    pub offset: u64,
+    pub size: u64,
+    pub stored_size: u64,
+    pub codec: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,8 +258,13 @@ pub fn write_romfs_config_from_existing_index(
 
     let index_bytes = fs::read(existing_index)
         .with_context(|| format!("failed to read {}", existing_index.display()))?;
+    if index_bytes.len() >= ROMFS_INDEX_V2_HEADER_SIZE
+        && &index_bytes[0..8] == ROMFS_INDEX_V2_MAGIC
+    {
+        return write_romfs_config_from_existing_v2_index(existing_index, out_dir);
+    }
     if index_bytes.len() < ROMFS_INDEX_HEADER_SIZE || &index_bytes[0..8] != ROMFS_INDEX_MAGIC {
-        bail!("romfs_index: {} is not a valid TOTKRFS1 index", existing_index.display());
+        bail!("romfs_index: {} is not a valid TOTKRFS1/TOTKRFS2 index", existing_index.display());
     }
     let file_count = u64::from_le_bytes(index_bytes[8..16].try_into().unwrap()) as usize;
     let strings_offset = u64::from_le_bytes(index_bytes[16..24].try_into().unwrap()) as usize;
@@ -288,6 +314,322 @@ pub fn write_romfs_config_from_existing_index(
 
     let config = format!(
         "// RomFS image and index identity, written by st-romfs; do not edit. {GENERATED_MARKER}\n\
+         #pragma once\n\
+         #define ROMFS_IMAGE_SIZE {}ull\n\
+         #define ROMFS_IMAGE_SHA256 \"{}\"\n\
+         #define ROMFS_INDEX_SHA256 \"{}\"\n\
+         #define ROMFS_FILE_COUNT {}ull\n",
+        image_size, image_sha256, index_sha256, file_count
+    );
+    let config_path = out_dir.join("romfs_config.h");
+    write_if_changed(&config_path, config.as_bytes())?;
+
+    Ok(RomfsIndexResult {
+        file_count,
+        index_bytes_len: index_bytes.len(),
+        index_sha256,
+        image_size,
+        image_sha256,
+        index_path,
+        config_path,
+        elapsed_ms: t0.elapsed().as_millis(),
+    })
+}
+
+fn clean_display_path(p: &Path) -> String {
+    let abs = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = abs.to_string_lossy();
+    #[cfg(windows)]
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    s.replace('\\', "/")
+}
+
+/// Serializes a validated `TOTKRFS2` binary index pointing directly into a `.nup` container.
+pub fn build_romfs_index_v2_bytes(
+    nup_path: &str,
+    nup_size: u64,
+    toc_sha256: &[u8; 32],
+    entries: &[DirectNupFileEntry],
+) -> Result<Vec<u8>> {
+    let mut files: Vec<&DirectNupFileEntry> = entries.iter().collect();
+    files.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+
+    let file_count = files.len();
+    let rows_len = file_count
+        .checked_mul(ROMFS_INDEX_V2_ROW_SIZE)
+        .ok_or_else(|| anyhow::anyhow!("romfs_index_v2: file count overflow"))?;
+    let strings_offset = (ROMFS_INDEX_V2_HEADER_SIZE as u64)
+        .checked_add(rows_len as u64)
+        .ok_or_else(|| anyhow::anyhow!("romfs_index_v2: strings offset overflow"))?;
+
+    let mut rows: Vec<u8> = Vec::with_capacity(rows_len);
+    let mut strings: Vec<u8> = Vec::new();
+    let nup_path_bytes = nup_path.as_bytes();
+    if nup_path_bytes.contains(&0) {
+        bail!("romfs_index_v2: NUP path contains embedded NUL");
+    }
+    let nup_path_len: u32 = if nup_path_bytes.is_empty() {
+        0
+    } else {
+        strings.extend_from_slice(nup_path_bytes);
+        strings.push(0);
+        u32::try_from(strings.len())
+            .map_err(|_| anyhow::anyhow!("romfs_index_v2: NUP path too long"))?
+    };
+
+    let mut previous: Option<&[u8]> = None;
+    for (idx, item) in files.iter().enumerate() {
+        let name = item.path.as_bytes();
+        if name.is_empty()
+            || name.starts_with(b"/")
+            || name.contains(&b'\\')
+            || name.contains(&0)
+        {
+            bail!("romfs_index_v2: malformed path (entry {idx})");
+        }
+        if previous == Some(name) {
+            bail!("romfs_index_v2: duplicate path {}", item.path);
+        }
+        previous = Some(name);
+
+        if item.codec != CODEC_RAW && item.codec != CODEC_ZSTD {
+            bail!(
+                "romfs_index_v2: unsupported codec {} for {}",
+                item.codec,
+                item.path
+            );
+        }
+        if item.codec == CODEC_RAW && item.stored_size != item.size {
+            bail!(
+                "romfs_index_v2: RAW entry {} stored_size ({}) != size ({})",
+                item.path,
+                item.stored_size,
+                item.size
+            );
+        }
+        let end = item
+            .offset
+            .checked_add(item.stored_size)
+            .ok_or_else(|| anyhow::anyhow!("romfs_index_v2: entry {idx} offset overflow"))?;
+        if end > nup_size {
+            bail!("romfs_index_v2: entry {idx} lies outside the NUP container");
+        }
+
+        let name_off = u32::try_from(strings.len())
+            .map_err(|_| anyhow::anyhow!("romfs_index_v2: string pool exceeds 4 GiB"))?;
+        let name_len = u16::try_from(name.len() + 1)
+            .map_err(|_| anyhow::anyhow!("romfs_index_v2: entry {idx} name too long"))?;
+
+        rows.extend_from_slice(&item.offset.to_le_bytes());
+        rows.extend_from_slice(&item.size.to_le_bytes());
+        rows.extend_from_slice(&item.stored_size.to_le_bytes());
+        rows.extend_from_slice(&name_off.to_le_bytes());
+        rows.extend_from_slice(&name_len.to_le_bytes());
+        rows.push(item.codec);
+        rows.push(0u8);
+
+        strings.extend_from_slice(name);
+        strings.push(0);
+    }
+
+    let mut out = Vec::with_capacity(ROMFS_INDEX_V2_HEADER_SIZE + rows.len() + strings.len());
+    out.extend_from_slice(ROMFS_INDEX_V2_MAGIC);
+    out.extend_from_slice(&(file_count as u64).to_le_bytes());
+    out.extend_from_slice(&strings_offset.to_le_bytes());
+    out.extend_from_slice(&nup_size.to_le_bytes());
+    out.extend_from_slice(toc_sha256);
+    out.extend_from_slice(&nup_path_len.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // flags
+    out.extend_from_slice(&rows);
+    out.extend_from_slice(&strings);
+    Ok(out)
+}
+
+/// Builds a `TOTKRFS2` direct-NUP `romfs-index.bin` and `romfs_config.h` pointing straight at
+/// `nup_path` with zero RomFS duplication on disk.
+///
+/// Fails with a descriptive error if any `CODEC_ZSTD` RomFS file exceeds `MAX_DIRECT_ZSTD_BYTES`
+/// (256 MiB) so callers can fall back cleanly to extracting and packing `romfs_packed/romfs.bin`.
+pub fn write_romfs_index_from_nup(
+    nup_path: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+    target_title_id: Option<u64>,
+) -> Result<RomfsIndexResult> {
+    let t0 = Instant::now();
+    let nup_path = nup_path.as_ref();
+    let out_dir = out_dir.as_ref();
+
+    let nup = Nup::open(nup_path)?;
+    let (pkgs, _mode) =
+        nup.packages_for_extract_with_title(PackageSelect::Update, true, target_title_id)?;
+
+    let mut merged: BTreeMap<String, DirectNupFileEntry> = BTreeMap::new();
+    for pkg in pkgs {
+        for (parts, file_idx) in nup.package_files(pkg, TreeKind::RomFs)? {
+            let rec = &nup.files[file_idx];
+            let rel = parts.join("/");
+            merged.insert(
+                rel.clone(),
+                DirectNupFileEntry {
+                    path: rel,
+                    offset: rec.extent_offset,
+                    size: rec.size,
+                    stored_size: rec.extent_size,
+                    codec: rec.codec,
+                },
+            );
+        }
+    }
+    if merged.is_empty() {
+        bail!("romfs_index_v2: no RomFS files found in {}", nup_path.display());
+    }
+    for ent in merged.values() {
+        if ent.codec == CODEC_ZSTD && ent.size > MAX_DIRECT_ZSTD_BYTES {
+            bail!(
+                "direct-nup skipped: compressed entry {} ({:.1} MiB) exceeds {} MiB in-memory decode cap",
+                ent.path,
+                ent.size as f64 / (1024.0 * 1024.0),
+                MAX_DIRECT_ZSTD_BYTES / (1024 * 1024)
+            );
+        }
+    }
+
+    let entries: Vec<DirectNupFileEntry> = merged.into_values().collect();
+    let count = entries.len();
+    let embedded_path = clean_display_path(nup_path);
+    let index_bytes =
+        build_romfs_index_v2_bytes(&embedded_path, nup.file_size, &nup.toc_sha256, &entries)?;
+    let index_sha256 = hex::encode(Sha256::digest(&index_bytes));
+    let image_sha256 = hex::encode(nup.toc_sha256);
+
+    let index_path = out_dir.join("romfs-index.bin");
+    write_if_changed(&index_path, &index_bytes)?;
+
+    let config = format!(
+        "// RomFS direct-NUP image and index identity, written by st-romfs; do not edit. {GENERATED_MARKER}\n\
+         #pragma once\n\
+         #define ROMFS_IMAGE_SIZE {}ull\n\
+         #define ROMFS_IMAGE_SHA256 \"{}\"\n\
+         #define ROMFS_INDEX_SHA256 \"{}\"\n\
+         #define ROMFS_FILE_COUNT {}ull\n",
+        nup.file_size, image_sha256, index_sha256, count
+    );
+    let config_path = out_dir.join("romfs_config.h");
+    write_if_changed(&config_path, config.as_bytes())?;
+
+    Ok(RomfsIndexResult {
+        file_count: count,
+        index_bytes_len: index_bytes.len(),
+        index_sha256,
+        image_size: nup.file_size,
+        image_sha256,
+        index_path,
+        config_path,
+        elapsed_ms: t0.elapsed().as_millis(),
+    })
+}
+
+/// If `index_path` is a valid `TOTKRFS2` direct-NUP index with an embedded `.nup` path,
+/// returns that path.
+pub fn inspect_v2_index_nup_path(index_path: impl AsRef<Path>) -> Option<PathBuf> {
+    let bytes = fs::read(index_path).ok()?;
+    if bytes.len() < ROMFS_INDEX_V2_HEADER_SIZE || &bytes[0..8] != ROMFS_INDEX_V2_MAGIC {
+        return None;
+    }
+    let strings_offset = u64::from_le_bytes(bytes[16..24].try_into().ok()?) as usize;
+    let nup_path_len = u32::from_le_bytes(bytes[64..68].try_into().ok()?) as usize;
+    if nup_path_len <= 1 || strings_offset.checked_add(nup_path_len)? > bytes.len() {
+        return None;
+    }
+    let raw = &bytes[strings_offset..strings_offset + nup_path_len - 1];
+    let s = std::str::from_utf8(raw).ok()?;
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
+/// Validates an existing `TOTKRFS2` direct-NUP `romfs-index.bin` (instant superblock check,
+/// no 20 GB hashing) and writes `out_dir/romfs-index.bin` + `out_dir/romfs_config.h`.
+pub fn write_romfs_config_from_existing_v2_index(
+    existing_index: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+) -> Result<RomfsIndexResult> {
+    use std::io::Read as _;
+
+    let t0 = Instant::now();
+    let existing_index = existing_index.as_ref();
+    let out_dir = out_dir.as_ref();
+
+    let index_bytes = fs::read(existing_index)
+        .with_context(|| format!("failed to read {}", existing_index.display()))?;
+    if index_bytes.len() < ROMFS_INDEX_V2_HEADER_SIZE
+        || &index_bytes[0..8] != ROMFS_INDEX_V2_MAGIC
+    {
+        bail!(
+            "romfs_index_v2: {} is not a valid TOTKRFS2 index",
+            existing_index.display()
+        );
+    }
+    let file_count = u64::from_le_bytes(index_bytes[8..16].try_into().unwrap()) as usize;
+    let strings_offset = u64::from_le_bytes(index_bytes[16..24].try_into().unwrap()) as usize;
+    let image_size = u64::from_le_bytes(index_bytes[24..32].try_into().unwrap());
+    let mut toc_sha = [0u8; 32];
+    toc_sha.copy_from_slice(&index_bytes[32..64]);
+    let nup_path_len = u32::from_le_bytes(index_bytes[64..68].try_into().unwrap()) as usize;
+    let expected_strings_off = ROMFS_INDEX_V2_HEADER_SIZE
+        .checked_add(
+            file_count
+                .checked_mul(ROMFS_INDEX_V2_ROW_SIZE)
+                .ok_or_else(|| anyhow::anyhow!("romfs_index_v2: file_count overflow"))?,
+        )
+        .ok_or_else(|| anyhow::anyhow!("romfs_index_v2: header overflow"))?;
+    if strings_offset != expected_strings_off
+        || strings_offset.saturating_add(nup_path_len) > index_bytes.len()
+    {
+        bail!(
+            "romfs_index_v2: {} has invalid layout (files={file_count}, strings_offset={strings_offset})",
+            existing_index.display()
+        );
+    }
+
+    // If an embedded NUP path is present, verify its size & 128-byte superblock TOC SHA-256.
+    if nup_path_len > 1 {
+        let raw = &index_bytes[strings_offset..strings_offset + nup_path_len - 1];
+        if let Ok(path_str) = std::str::from_utf8(raw) {
+            let nup_p = Path::new(path_str);
+            let meta = fs::metadata(nup_p).with_context(|| {
+                format!("direct-NUP target {} missing", nup_p.display())
+            })?;
+            if meta.len() != image_size {
+                bail!(
+                    "direct-NUP target {} has {} bytes, expected {}",
+                    nup_p.display(),
+                    meta.len(),
+                    image_size
+                );
+            }
+            let mut f = fs::File::open(nup_p)?;
+            let mut sb = [0u8; SUPER_SIZE];
+            f.read_exact(&mut sb)?;
+            if &sb[0..4] != SUPER_MAGIC || sb[24..56] != toc_sha {
+                bail!(
+                    "direct-NUP target {} superblock/TOC SHA-256 does not match index",
+                    nup_p.display()
+                );
+            }
+        }
+    }
+
+    let index_sha256 = hex::encode(Sha256::digest(&index_bytes));
+    let image_sha256 = hex::encode(toc_sha);
+
+    let index_path = out_dir.join("romfs-index.bin");
+    write_if_changed(&index_path, &index_bytes)?;
+
+    let config = format!(
+        "// RomFS direct-NUP image and index identity, written by st-romfs; do not edit. {GENERATED_MARKER}\n\
          #pragma once\n\
          #define ROMFS_IMAGE_SIZE {}ull\n\
          #define ROMFS_IMAGE_SHA256 \"{}\"\n\

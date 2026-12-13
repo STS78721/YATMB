@@ -11,6 +11,10 @@
 #include "game_profile.h"
 #include "host.h"
 #include "vk.h"
+#include "vk_dlss.h"
+#include "vk_framewarp.h"
+#include "vk_fsr4.h"
+#include "vk_xess.h"
 #include "platform/platform.h"
 
 static VkCtx g_vk;
@@ -58,29 +62,12 @@ static void mesa_cache_beside_exe(void) {
 
 static int create_instance(void) {
     mesa_cache_beside_exe();
-    const char *ext[24];
+    const char *ext[48];
     uint32_t n_ext = (uint32_t)gfx_window_vk_extensions(ext, 16);
-    const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
-    int validate = cfg_bool("TOTK_VK_VALIDATION");
-    if (validate && !layer_present(layers[0])) {
-        rt_log("vk: TOTK_VK_VALIDATION set but %s is not installed; continuing without", layers[0]);
-        validate = 0;
-    }
-    // The checkpoints also want debug utils, for the device address binding messenger (vk_crumbs.c).
-    int utils = validate;
-    const char *ck = cfg_get("TOTK_GPU_CHECKPOINTS");
-    if (!utils && ck && !strcmp(ck, "1")) {
-        uint32_t ni = 0;
-        vkEnumerateInstanceExtensionProperties(NULL, &ni, NULL);
-        VkExtensionProperties *ip = calloc(ni ? ni : 1, sizeof *ip);
-        if (ip) {
-            vkEnumerateInstanceExtensionProperties(NULL, &ni, ip);
-            utils = has_ext(ip, ni, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
-            free(ip);
-        } else utils = 0;
-    }
-    if (utils) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
-    g_vk.debug_utils = utils;
+    uint32_t ni = 0;
+    vkEnumerateInstanceExtensionProperties(NULL, &ni, NULL);
+    VkExtensionProperties *ip = calloc(ni ? ni : 1, sizeof *ip);
+    if (ip) vkEnumerateInstanceExtensionProperties(NULL, &ni, ip);
     uint32_t inst_ver = VK_API_VERSION_1_3;
     const char *vk14_env = cfg_get("TOTK_VK14");
     int allow_vk14 = !vk14_env || !*vk14_env || atoi(vk14_env) != 0;
@@ -91,6 +78,22 @@ static int create_instance(void) {
         if (enum_ver && enum_ver(&loader_ver) == VK_SUCCESS && loader_ver >= VK_API_VERSION_1_4)
             inst_ver = VK_API_VERSION_1_4;
     }
+    vk_dlss_pre_instance(ip, ni, ext, &n_ext, 46);
+    vk_xess_pre_instance(ip, ni, ext, &n_ext, 46, inst_ver);
+    const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
+    int validate = cfg_bool("TOTK_VK_VALIDATION");
+    if (validate && !layer_present(layers[0])) {
+        rt_log("vk: TOTK_VK_VALIDATION set but %s is not installed; continuing without", layers[0]);
+        validate = 0;
+    }
+    // The checkpoints also want debug utils, for the device address binding messenger (vk_crumbs.c).
+    int utils = validate;
+    const char *ck = cfg_get("TOTK_GPU_CHECKPOINTS");
+    if (!utils && ck && !strcmp(ck, "1") && ip)
+        utils = has_ext(ip, ni, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    free(ip);
+    if (utils) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+    g_vk.debug_utils = utils;
     g_vk.api_version = inst_ver;
     const char *app_name = game_profile()->display_name;
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -101,7 +104,11 @@ static int create_instance(void) {
                                .enabledLayerCount = validate ? 1 : 0, .ppEnabledLayerNames = layers};
     rdoc_init();
     VkResult r = vkCreateInstance(&ci, NULL, &g_vk.instance);
-    if (r != VK_SUCCESS) { rt_log("vk: vkCreateInstance failed (%d); is a Vulkan 1.3 driver installed?", (int)r); return 0; }
+    if (r != VK_SUCCESS) {
+        rt_log("vk: vkCreateInstance failed (%d); is a Vulkan 1.3 driver installed?", (int)r);
+        vk_dlss_abort_pre_device();
+        return 0;
+    }
     g_vk.validation = validate;
     if (validate) {
         PFN_vkCreateDebugUtilsMessengerEXT f =
@@ -261,6 +268,15 @@ typedef struct {
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pei;
     VkPhysicalDeviceImageCompressionControlFeaturesEXT icc;
     VkPhysicalDeviceDepthBiasControlFeaturesEXT dbc;
+#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR csd;
+#endif
+#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop;
+#endif
+#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD
+    VkPhysicalDeviceCoherentMemoryFeaturesAMD amd_coh;
+#endif
 } FeatureChain;
 
 static int create_device(void) {
@@ -268,7 +284,7 @@ static int create_device(void) {
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
-    const char *ext[48];
+    const char *ext[96];
     uint32_t n_ext = 0;
     for (size_t i = 0; i < sizeof k_required_ext / sizeof *k_required_ext; i++) ext[n_ext++] = k_required_ext[i];
 
@@ -332,6 +348,29 @@ static int create_device(void) {
         g_vk.has_amd_antilag = 1;
         ext[n_ext++] = "VK_AMD_anti_lag";
     }
+    if (vk_fsr4_wanted()) {
+#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR
+        if (has_ext(ep, ne, "VK_KHR_compute_shader_derivatives")) {
+            ext[n_ext++] = "VK_KHR_compute_shader_derivatives";
+            CHAIN(csd, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR);
+        } else if (has_ext(ep, ne, "VK_NV_compute_shader_derivatives")) {
+            ext[n_ext++] = "VK_NV_compute_shader_derivatives";
+            CHAIN(csd, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR);
+        }
+#endif
+#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR
+        if (has_ext(ep, ne, "VK_KHR_cooperative_matrix")) {
+            ext[n_ext++] = "VK_KHR_cooperative_matrix";
+            CHAIN(coop, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR);
+        }
+#endif
+#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD
+        if (has_ext(ep, ne, "VK_AMD_device_coherent_memory")) {
+            ext[n_ext++] = "VK_AMD_device_coherent_memory";
+            CHAIN(amd_coh, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD);
+        }
+#endif
+    }
     // NVIDIA's counterpart, opt-in because every pipeline bind then carries a checkpoint command.
     {
         const char *e = cfg_get("TOTK_GPU_CHECKPOINTS");
@@ -357,7 +396,6 @@ static int create_device(void) {
         gpl_link = tail;
         CHAIN(gpl, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT);
     }
-    free(ep);
 
     // The driver fills the chain with what it supports; the same chain then enables all of it (robustBufferAccess
     // stays on: guest shaders index constant buffers freely and out-of-range reads must stay harmless).
@@ -388,7 +426,7 @@ static int create_device(void) {
     else if (!h->independentBlend) miss = "independentBlend";
     else if (!h->geometryShader) miss = "geometryShader";
     else if (!h->textureCompressionBC) miss = "textureCompressionBC";
-    if (miss) { rt_log("vk: required feature missing on %s: %s", g_vk.props.deviceName, miss); free(c); return 0; }
+    if (miss) { rt_log("vk: required feature missing on %s: %s", g_vk.props.deviceName, miss); free(ep); free(c); return 0; }
     if (!c->fault.deviceFault) g_vk.has_device_fault = 0;   // vkGetDeviceFaultInfoEXT needs the feature, not just the extension
     if (g_vk.has_image_compression_control && !c->icc.imageCompressionControl) g_vk.has_image_compression_control = 0;
     rt_log("vk: image compression control %s", g_vk.has_image_compression_control ? "on" : "off");
@@ -422,19 +460,43 @@ static int create_device(void) {
                has_fbl && c->fbl.attachmentFeedbackLoopLayout, lr_ok);
     }
 
-    float prio = 1.0f;
+    static const float prio = 1.0f, prios[16] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
     VkDeviceQueueCreateInfo qi[2] = {
         {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.gfx_family, .queueCount = 1,
-         .pQueuePriorities = &prio}};
+         .pQueuePriorities = prios}};
     uint32_t nqi = 1;
     if (g_vk.xfer_family != g_vk.gfx_family) {
         qi[1] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
                                           .queueFamilyIndex = g_vk.xfer_family, .queueCount = 1, .pQueuePriorities = &prio};
         nqi = 2;
     }
+    uint32_t base_n_ext = n_ext;
+    uint32_t sl_queues = 0;
+    vk_fsr4_pre_device(ep, ne, ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext));
+    vk_xess_pre_device(g_vk.instance, g_vk.phys, ep, ne, ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext));
+    vk_xess_device_features(g_vk.instance, g_vk.phys, &c->f2.pNext);
+    vk_dlss_pre_device(g_vk.props.vendorID, ep, ne, ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext), &sl_queues);
+    free(ep);
+    if (sl_queues) {
+        uint32_t nfam = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nfam, NULL);
+        VkQueueFamilyProperties fp[16];
+        if (nfam > 16) nfam = 16;
+        vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nfam, fp);
+        uint32_t have = g_vk.gfx_family < nfam ? fp[g_vk.gfx_family].queueCount : 1;
+        if (1 + sl_queues <= have) qi[0].queueCount = 1 + sl_queues;
+        else rt_log("vk: Streamline asks for %u queues, graphics family has %u", sl_queues, have);
+    }
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &c->f2, .queueCreateInfoCount = nqi,
                              .pQueueCreateInfos = qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
     VkResult r = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.device);
+    if (r != VK_SUCCESS && (n_ext > base_n_ext || qi[0].queueCount > 1)) {
+        rt_log("vk: vkCreateDevice with Streamline failed (%d): retrying without DLSS", (int)r);
+        vk_dlss_abort_pre_device();
+        di.enabledExtensionCount = base_n_ext;
+        qi[0].queueCount = 1;
+        r = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.device);
+    }
     free(c);
     if (r != VK_SUCCESS) { rt_log("vk: vkCreateDevice failed (%d)", (int)r); return 0; }
     if (g_vk.has_depth_bias_control) {
@@ -445,6 +507,14 @@ static int create_device(void) {
     vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 0, &g_vk.gfx_queue);
     if (g_vk.xfer_family != g_vk.gfx_family) vkGetDeviceQueue(g_vk.device, g_vk.xfer_family, 0, &g_vk.xfer_queue);
     else { g_vk.xfer_queue = g_vk.gfx_queue; g_vk.xfer_shared = 1; }
+    vk_dlss_post_device(g_vk.instance, g_vk.phys, g_vk.device, g_vk.gfx_family, qi[0].queueCount);
+    vk_fsr4_post_device(g_vk.phys, g_vk.device);
+    vk_xess_post_device(g_vk.instance, g_vk.phys, g_vk.device);
+    // Golden Rule §3.1: sl.interposer.dll wraps VkDevice without hooking vkCopyMemoryToImage.
+    if (vk_dlss_interposing() && g_vk.has_host_image_copy) {
+        g_vk.has_host_image_copy = 0;
+        rt_log("vk: Vulkan 1.4 host_image_copy off while NVIDIA Streamline interposes Vulkan");
+    }
 
     VkPhysicalDeviceExternalMemoryHostPropertiesEXT emh = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
     VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &emh};
@@ -492,7 +562,7 @@ static int create_device(void) {
             int is_discrete = (p2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
             int ident_mem = (hicp.identicalMemoryTypeRequirements != VK_FALSE);
             int hc_want = !is_discrete || (ident_mem && rebar_mib >= 512);
-            const char *hc_env = getenv("TOTK_VK14_HOST_COPY");
+            const char *hc_env = cfg_get("TOTK_VK14_HOST_COPY");
             if (hc_env && *hc_env) hc_want = (*hc_env != '0');
             if (!hc_want) {
                 g_vk.has_host_image_copy = 0;
@@ -503,7 +573,7 @@ static int create_device(void) {
         // vkCopyImageToMemory performs direct CPU reads from VRAM: fast on UMA/integrated GPUs,
         // but uncached PCIe reads on discrete GPUs stall on multi-MiB readbacks.
         int rb_want = (p2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
-        const char *rb_env = getenv("TOTK_VK14_HOST_READBACK");
+        const char *rb_env = cfg_get("TOTK_VK14_HOST_READBACK");
         if (rb_env && *rb_env) rb_want = (*rb_env != '0');
         if (g_vk.has_host_image_copy && gen_src && g_vk.copy_image_to_memory && rb_want)
             g_vk.has_host_image_copy_src = 1;
@@ -537,6 +607,10 @@ static long g_errors_total;     // outlives the device so the probe can print it
 static void destroy_all(void) {
     gfx_window_release_vk();
     if (g_vk.device) vkDeviceWaitIdle(g_vk.device);
+    if (g_vk.device) vk_framewarp_release();
+    if (g_vk.device) vk_fsr4_shutdown(&g_vk);
+    if (g_vk.device) vk_xess_shutdown(&g_vk);
+    if (g_vk.device) vk_dlss_shutdown(&g_vk);
     if (g_vk.device) vk_clear_shutdown(g_vk.device);
     if (g_vk.device) vk_astc_release();
     if (g_vk.device) vk_crumbs_release();

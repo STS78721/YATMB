@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 pub const SPIRV_MAGIC: u32 = 0x0723_0203;
 pub const SPIRV_VERSION_1_3: u32 = 0x0001_0300;
 pub const SPIRV_VERSION_1_4: u32 = 0x0001_0400;
+pub const SPIRV_VERSION_1_5: u32 = 0x0001_0500;
 pub const GENERATOR_MAGIC: u32 = 0;
 
 // SPIR-V Opcodes
@@ -205,7 +206,15 @@ pub const CAP_SHADER_LAYER: u32 = 69;
 pub const CAP_SHADER_VIEWPORT_INDEX: u32 = 70;
 pub const CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT: u32 = 5254;
 pub const CAP_MESH_SHADING_EXT: u32 = 5283;
+pub const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 pub const CAP_DEMOTE_TO_HELPER_INVOCATION: u32 = 5379;
+
+// Addressing Models
+pub const ADDR_MODEL_LOGICAL: u32 = 0;
+pub const ADDR_MODEL_PHYSICAL_STORAGE_BUFFER_64: u32 = 5348;
+
+// Memory Access Operands
+pub const MEM_ACCESS_ALIGNED: u32 = 0x2;
 pub const CAP_GEOMETRY_POINT_SIZE: u32 = 24;
 
 // Execution Models
@@ -242,8 +251,10 @@ pub const SC_OUTPUT: u32 = 3;
 pub const SC_WORKGROUP: u32 = 4;
 pub const SC_PRIVATE: u32 = 6;
 pub const SC_FUNCTION: u32 = 7;
+pub const SC_PUSH_CONSTANT: u32 = 9;
 pub const SC_IMAGE: u32 = 11;
 pub const SC_STORAGE_BUFFER: u32 = 12;
+pub const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 pub const SC_TASK_PAYLOAD_WORKGROUP_EXT: u32 = 5402;
 
 // Decorations
@@ -379,6 +390,7 @@ enum ConstKey {
 
 pub struct SpirvBuilder {
     version: u32,
+    addressing_model: u32,
     next_id: u32,
     caps: BTreeSet<u32>,
     exts: BTreeSet<String>,
@@ -401,6 +413,7 @@ impl SpirvBuilder {
     pub fn new() -> Self {
         let mut b = Self {
             version: SPIRV_VERSION_1_3,
+            addressing_model: ADDR_MODEL_LOGICAL,
             next_id: 1,
             caps: BTreeSet::new(),
             exts: BTreeSet::new(),
@@ -425,6 +438,10 @@ impl SpirvBuilder {
 
     pub fn set_version(&mut self, version: u32) {
         self.version = version;
+    }
+
+    pub fn set_addressing_model(&mut self, addressing_model: u32) {
+        self.addressing_model = addressing_model;
     }
 
     #[inline]
@@ -951,8 +968,18 @@ impl SpirvBuilder {
     }
 
     #[inline]
+    pub fn load_aligned(&mut self, ty: u32, ptr: u32, align: u32) -> u32 {
+        self.emit_res(OP_LOAD, ty, &[ptr, MEM_ACCESS_ALIGNED, align])
+    }
+
+    #[inline]
     pub fn store(&mut self, ptr: u32, val: u32) {
         self.emit(OP_STORE, &[ptr, val]);
+    }
+
+    #[inline]
+    pub fn store_aligned(&mut self, ptr: u32, val: u32, align: u32) {
+        self.emit(OP_STORE, &[ptr, val, MEM_ACCESS_ALIGNED, align]);
     }
 
     #[inline]
@@ -1008,8 +1035,8 @@ impl SpirvBuilder {
             w.extend(Self::encode_str("GLSL.std.450"));
             Self::push_inst(&mut words, OP_EXT_INST_IMPORT, &w);
         }
-        // 4. MemoryModel Logical(0) GLSL450(1)
-        Self::push_inst(&mut words, OP_MEMORY_MODEL, &[0, 1]);
+        // 4. MemoryModel (Logical or PhysicalStorageBuffer64) GLSL450(1)
+        Self::push_inst(&mut words, OP_MEMORY_MODEL, &[self.addressing_model, 1]);
         // 5. EntryPoint
         words.extend_from_slice(&self.entry_points);
         // 6. ExecutionMode

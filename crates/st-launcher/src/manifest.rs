@@ -22,6 +22,8 @@ pub struct TitleManifest {
     pub title_id: String,
     pub repo_url: String,
     pub expected_json: String,
+    #[serde(default)]
+    pub alt_expected_jsons: Vec<String>,
     pub patches_file: String,
     pub runtime_lib: String,
     pub modules: Vec<String>,
@@ -65,17 +67,27 @@ pub struct FeatureFlags {
     #[serde(default)]
     pub dlss: bool,
     #[serde(default)]
+    pub fsr4: bool,
+    #[serde(default)]
+    pub nis_mako: bool,
+    #[serde(default)]
     pub xess: bool,
     #[serde(default)]
     pub upscaler_preset: bool,
     #[serde(default)]
     pub dlss_preset: bool,
     #[serde(default)]
+    pub dlss_model: bool,
+    #[serde(default)]
     pub shadow_scale: bool,
     #[serde(default)]
     pub fg_mult: bool,
     #[serde(default)]
     pub reflex: bool,
+    #[serde(default)]
+    pub antilag2: bool,
+    #[serde(default)]
+    pub framewarp: bool,
     #[serde(default)]
     pub fov: bool,
     #[serde(default)]
@@ -92,12 +104,17 @@ impl Default for FeatureFlags {
             smaa: false,
             frame_gen: false,
             dlss: false,
+            fsr4: false,
+            nis_mako: false,
             xess: false,
             upscaler_preset: false,
             dlss_preset: false,
+            dlss_model: false,
             shadow_scale: false,
             fg_mult: false,
             reflex: false,
+            antilag2: false,
+            framewarp: false,
             fov: false,
             render_scale: false,
             fps_options: default_fps_options(),
@@ -122,6 +139,10 @@ pub struct ShaderPrewarmConfig {
     pub batch_timeout_secs: u64,
     #[serde(default = "default_true")]
     pub skip_stalled_batches: bool,
+    #[serde(default)]
+    pub warm_route: Option<String>,
+    #[serde(default = "default_warm_route_secs")]
+    pub warm_route_secs: u64,
 }
 
 impl Default for ShaderPrewarmConfig {
@@ -134,8 +155,14 @@ impl Default for ShaderPrewarmConfig {
             idle_timeout_secs: default_shader_idle_timeout(),
             batch_timeout_secs: default_shader_batch_timeout(),
             skip_stalled_batches: true,
+            warm_route: None,
+            warm_route_secs: default_warm_route_secs(),
         }
     }
+}
+
+fn default_warm_route_secs() -> u64 {
+    24
 }
 
 fn default_shader_batch_size() -> usize {
@@ -289,12 +316,16 @@ impl TitleManifest {
         map.insert("lang".to_owned(), "auto".to_owned());
         map.insert("gpu_name".to_owned(), String::new());
         map.insert("resolution".to_owned(), "original".to_owned());
+        map.insert("render_scale".to_owned(), "game".to_owned());
         map.insert("output_res".to_owned(), "1920x1080".to_owned());
         map.insert("window_size".to_owned(), "1920x1080".to_owned());
+        map.insert("aspect".to_owned(), "fit".to_owned());
         map.insert("fullscreen".to_owned(), "0".to_owned());
         map.insert("upscaler".to_owned(), "fsr".to_owned());
         map.insert("sharpness".to_owned(), "80".to_owned());
-        map.insert("vk_present".to_owned(), "mailbox".to_owned());
+        map.insert("fg_mode".to_owned(), "off".to_owned());
+        map.insert("fg_mult".to_owned(), "2x".to_owned());
+        map.insert("vk_present".to_owned(), "fifo".to_owned());
         map.insert("fps_limit".to_owned(), "60".to_owned());
         map.insert("aniso".to_owned(), "16".to_owned());
         map.insert("perf_overlay".to_owned(), "off".to_owned());

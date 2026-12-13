@@ -20,8 +20,9 @@ use crate::formats::totksprg::{
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -683,6 +684,31 @@ pub fn run_prewarm(scanned: &[LoweredShader], opts: &PrewarmOptions) -> Result<P
         None
     };
 
+    // Fold thousands of loose shader-cache files (<key>.spv, .res.json, .use, in/*.in)
+    // into a single binary `shader-cache/shader-cache.pack` (TKSPACK1) read directly by runtime/gfx_shader.c.
+    if cache_dir.is_dir() {
+        match pack_shader_cache(&cache_dir, false) {
+            Ok(pack_rep) if pack_rep.folded_loose_files > 0 || pack_rep.total_entries > 0 => {
+                if opts.verbose_progress {
+                    eprintln!(
+                        "Packed {}: {} entries ({:.1} MiB, folded {} loose files into 1 pack file in {} ms)",
+                        pack_rep.pack_path.display(),
+                        pack_rep.total_entries,
+                        pack_rep.pack_bytes as f64 / (1024.0 * 1024.0),
+                        pack_rep.folded_loose_files,
+                        pack_rep.elapsed_ms,
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                if opts.verbose_progress {
+                    eprintln!("Note: shader-cache.pack skipped ({err:#}); loose cache files preserved");
+                }
+            }
+        }
+    }
+
     let shader_cache_files = if cache_dir.is_dir() {
         Some(count_files_recursive(&cache_dir))
     } else {
@@ -726,4 +752,253 @@ fn count_files_recursive(dir: &Path) -> usize {
         }
     }
     total
+}
+
+/// Magic header for `shader-cache/shader-cache.pack` (must match `runtime/gfx_shader.c` `pack_open`).
+pub const SHADER_PACK_MAGIC: &[u8; 8] = b"TKSPACK1";
+const SHADER_PACK_FILE: &str = "shader-cache.pack";
+const SHADER_USE_SIZE: usize = 20;
+
+/// Summary returned by [`pack_shader_cache`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackShaderCacheReport {
+    pub pack_path: PathBuf,
+    pub total_entries: usize,
+    pub folded_loose_files: usize,
+    pub skipped_invalid: usize,
+    pub pack_bytes: u64,
+    pub elapsed_ms: u64,
+}
+
+fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = match bytes[i * 2] {
+            b'0'..=b'9' => bytes[i * 2] - b'0',
+            b'a'..=b'f' => bytes[i * 2] - b'a' + 10,
+            _ => return None,
+        };
+        let lo = match bytes[i * 2 + 1] {
+            b'0'..=b'9' => bytes[i * 2 + 1] - b'0',
+            b'a'..=b'f' => bytes[i * 2 + 1] - b'a' + 10,
+            _ => return None,
+        };
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn parse_loose_shader_entry(file_name: &str, in_subdir: bool) -> Option<(u32, [u8; 32])> {
+    if in_subdir {
+        let stem = file_name.strip_suffix(".in")?;
+        return Some((4, parse_hex32(stem)?));
+    }
+    if let Some(stem) = file_name.strip_suffix(".spv") {
+        return Some((1, parse_hex32(stem)?));
+    }
+    if let Some(stem) = file_name.strip_suffix(".res.json") {
+        return Some((2, parse_hex32(stem)?));
+    }
+    if let Some(stem) = file_name.strip_suffix(".use") {
+        return Some((3, parse_hex32(stem)?));
+    }
+    None
+}
+
+fn read_existing_shader_pack(path: &Path) -> BTreeMap<(u32, [u8; 32]), (u64, u32)> {
+    let mut out = BTreeMap::new();
+    let Ok(mut f) = File::open(path) else {
+        return out;
+    };
+    let Ok(meta) = f.metadata() else {
+        return out;
+    };
+    let file_size = meta.len();
+    let mut head = [0u8; 16];
+    if f.read_exact(&mut head).is_err() || &head[0..8] != SHADER_PACK_MAGIC {
+        return out;
+    }
+    let count = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
+    let index_bytes = match count.checked_mul(48) {
+        Some(n) if (n as u64) + 16 <= file_size => n,
+        _ => return out,
+    };
+    let mut raw = vec![0u8; index_bytes];
+    if f.read_exact(&mut raw).is_err() {
+        return out;
+    }
+    for i in 0..count {
+        let ent = &raw[i * 48..(i + 1) * 48];
+        let mut name = [0u8; 32];
+        name.copy_from_slice(&ent[0..32]);
+        let kind = u32::from_le_bytes(ent[32..36].try_into().unwrap());
+        let len = u32::from_le_bytes(ent[36..40].try_into().unwrap());
+        let off = u64::from_le_bytes(ent[40..48].try_into().unwrap());
+        if off.checked_add(len as u64).is_some_and(|end| end <= file_size) {
+            out.insert((kind, name), (off, len));
+        }
+    }
+    out
+}
+
+fn valid_pack_payload(kind: u32, data: &[u8]) -> bool {
+    if kind == 3 {
+        data.len() == SHADER_USE_SIZE
+    } else {
+        !data.is_empty()
+    }
+}
+
+/// Folds loose shader-cache files (`<key>.spv`, `<key>.res.json`, `<key>.use`, `in/<key>.in`)
+/// into a single `TKSPACK1` binary archive (`<cache_dir>/shader-cache.pack`) matching
+/// `runtime/gfx_shader.c` byte-for-byte, merging any existing pack entries, and optionally
+/// deleting the folded loose files.
+pub fn pack_shader_cache(cache_dir: &Path, keep_loose: bool) -> Result<PackShaderCacheReport> {
+    let t0 = Instant::now();
+    if !cache_dir.is_dir() {
+        bail!("shader-cache directory does not exist: {}", cache_dir.display());
+    }
+    let pack_path = cache_dir.join(SHADER_PACK_FILE);
+    let existing = read_existing_shader_pack(&pack_path);
+
+    let mut loose: BTreeMap<(u32, [u8; 32]), PathBuf> = BTreeMap::new();
+    for (dir, in_sub) in [(cache_dir.to_path_buf(), false), (cache_dir.join("in"), true)] {
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                if !ent.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                if let Some(name) = ent.file_name().to_str()
+                    && let Some(key) = parse_loose_shader_entry(name, in_sub)
+                {
+                    loose.insert(key, ent.path());
+                }
+            }
+        }
+    }
+
+    if loose.is_empty() {
+        let pack_bytes = fs::metadata(&pack_path).map(|m| m.len()).unwrap_or(0);
+        return Ok(PackShaderCacheReport {
+            pack_path,
+            total_entries: existing.len(),
+            folded_loose_files: 0,
+            skipped_invalid: 0,
+            pack_bytes,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        });
+    }
+
+    let mut all_keys: Vec<(u32, [u8; 32])> = Vec::with_capacity(existing.len() + loose.len());
+    all_keys.extend(existing.keys().copied());
+    all_keys.extend(loose.keys().copied());
+    all_keys.sort_unstable();
+    all_keys.dedup();
+
+    let tmp_path = cache_dir.join(format!("{SHADER_PACK_FILE}.tmp"));
+    let header_and_index_len = 16u64 + 48u64 * (all_keys.len() as u64);
+    let mut written_loose: Vec<PathBuf> = Vec::with_capacity(loose.len());
+    let mut index_entries: Vec<[u8; 48]> = Vec::with_capacity(all_keys.len());
+    let mut skipped_invalid = 0usize;
+    let mut cur_offset = header_and_index_len;
+
+    {
+        let mut old_file = if !existing.is_empty() {
+            File::open(&pack_path).ok()
+        } else {
+            None
+        };
+        let out_file = File::create(&tmp_path)
+            .with_context(|| format!("create {}", tmp_path.display()))?;
+        let mut writer = BufWriter::with_capacity(4 << 20, out_file);
+        // Reserve header + index table space
+        writer.write_all(&vec![0u8; header_and_index_len as usize])?;
+
+        for key in &all_keys {
+            let mut payload: Option<Vec<u8>> = None;
+            if let Some(p) = loose.get(key)
+                && let Ok(bytes) = fs::read(p)
+                && valid_pack_payload(key.0, &bytes)
+            {
+                written_loose.push(p.clone());
+                payload = Some(bytes);
+            }
+            if payload.is_none()
+                && let Some(&(off, len)) = existing.get(key)
+                && let Some(ref mut old) = old_file
+                && old.seek(SeekFrom::Start(off)).is_ok()
+            {
+                let mut buf = vec![0u8; len as usize];
+                if old.read_exact(&mut buf).is_ok() && valid_pack_payload(key.0, &buf) {
+                    payload = Some(buf);
+                }
+            }
+            let Some(data) = payload else {
+                skipped_invalid += 1;
+                continue;
+            };
+            let Ok(len_u32) = u32::try_from(data.len()) else {
+                skipped_invalid += 1;
+                continue;
+            };
+            writer.write_all(&data)?;
+            let mut ent = [0u8; 48];
+            ent[0..32].copy_from_slice(&key.1);
+            ent[32..36].copy_from_slice(&key.0.to_le_bytes());
+            ent[36..40].copy_from_slice(&len_u32.to_le_bytes());
+            ent[40..48].copy_from_slice(&cur_offset.to_le_bytes());
+            index_entries.push(ent);
+            cur_offset += data.len() as u64;
+        }
+
+        writer.flush()?;
+        let mut raw_file = writer.into_inner()?;
+        raw_file.seek(SeekFrom::Start(0))?;
+        let mut head = [0u8; 16];
+        head[0..8].copy_from_slice(SHADER_PACK_MAGIC);
+        head[8..12].copy_from_slice(&(index_entries.len() as u32).to_le_bytes());
+        raw_file.write_all(&head)?;
+        for ent in &index_entries {
+            raw_file.write_all(ent)?;
+        }
+        raw_file.sync_all()?;
+    }
+
+    // Old pack handle is now closed — atomic replace on Windows & Unix.
+    if let Err(first_err) = fs::rename(&tmp_path, &pack_path) {
+        if pack_path.exists() {
+            let _ = fs::remove_file(&pack_path);
+            fs::rename(&tmp_path, &pack_path).with_context(|| {
+                format!(
+                    "replace {} with {} (initial error: {first_err})",
+                    pack_path.display(),
+                    tmp_path.display()
+                )
+            })?;
+        } else {
+            return Err(first_err).with_context(|| {
+                format!("rename {} to {}", tmp_path.display(), pack_path.display())
+            });
+        }
+    }
+
+    if !keep_loose {
+        for p in &written_loose {
+            let _ = fs::remove_file(p);
+        }
+        let _ = fs::remove_dir(cache_dir.join("in"));
+    }
+
+    Ok(PackShaderCacheReport {
+        pack_path,
+        total_entries: index_entries.len(),
+        folded_loose_files: written_loose.len(),
+        skipped_invalid,
+        pack_bytes: cur_offset,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+    })
 }

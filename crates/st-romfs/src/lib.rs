@@ -4,9 +4,12 @@ pub mod nup;
 pub mod pack;
 
 pub use index::{
-    GENERATED_MARKER, ROMFS_INDEX_HEADER_SIZE, ROMFS_INDEX_MAGIC, ROMFS_INDEX_ROW_SIZE,
-    RomfsFileEntry, RomfsIndexResult, RomfsManifest, build_romfs_index_bytes,
-    write_romfs_config_from_existing_index, write_romfs_index, write_romfs_placeholder,
+    DirectNupFileEntry, GENERATED_MARKER, MAX_DIRECT_ZSTD_BYTES, ROMFS_INDEX_HEADER_SIZE,
+    ROMFS_INDEX_MAGIC, ROMFS_INDEX_ROW_SIZE, ROMFS_INDEX_V2_HEADER_SIZE, ROMFS_INDEX_V2_MAGIC,
+    ROMFS_INDEX_V2_ROW_SIZE, RomfsFileEntry, RomfsIndexResult, RomfsManifest,
+    build_romfs_index_bytes, build_romfs_index_v2_bytes, inspect_v2_index_nup_path,
+    write_romfs_config_from_existing_index, write_romfs_config_from_existing_v2_index,
+    write_romfs_index, write_romfs_index_from_nup, write_romfs_placeholder,
 };
 pub use manifest::{
     ExefsVerifyReport, ExpectedManifest, FileVerifyEntry, FileVerifyStatus, verify_exefs,
@@ -650,5 +653,75 @@ mod tests {
             exefs.total_bytes as f64 / (1024.0 * 1024.0),
             report.elapsed_ms
         );
+    }
+
+    #[test]
+    fn test_totkrfs2_direct_nup_index_roundtrip() {
+        let tmp = TempDir::new("totkrfs2-direct-nup");
+        let nup_path = tmp.path().join("synthetic.nup");
+        let out_dir = tmp.path().join("out");
+        let relink_dir = tmp.path().join("relink");
+
+        // Synthetic NUP has romfs/empty.bin (RAW, 0B) plus let's test explicit v2 serialization for RAW + ZSTD
+        let raw_payload = b"hello direct nup world!";
+        let zstd_payload = b"compressed romfs payload repeated repeated repeated repeated!";
+        let nup_bytes = build_synthetic_nup(raw_payload, zstd_payload, false);
+        fs::write(&nup_path, &nup_bytes).unwrap();
+
+        let res = write_romfs_index_from_nup(&nup_path, &out_dir, None)
+            .expect("write_romfs_index_from_nup");
+        assert_eq!(res.file_count, 1);
+        assert_eq!(res.image_size, nup_bytes.len() as u64);
+
+        let idx_bytes = fs::read(&res.index_path).unwrap();
+        assert_eq!(&idx_bytes[0..8], ROMFS_INDEX_V2_MAGIC);
+        let embedded = inspect_v2_index_nup_path(&res.index_path).expect("embedded nup path");
+        assert!(embedded.is_file());
+
+        let cfg_text = fs::read_to_string(&res.config_path).unwrap();
+        assert!(cfg_text.contains(&format!("ROMFS_IMAGE_SIZE {}ull", nup_bytes.len())));
+        assert!(cfg_text.contains(&format!("ROMFS_INDEX_SHA256 \"{}\"", res.index_sha256)));
+        assert!(cfg_text.contains(&format!("ROMFS_IMAGE_SHA256 \"{}\"", res.image_sha256)));
+
+        // Instant relink validation from existing TOTKRFS2 index
+        let relink = write_romfs_config_from_existing_v2_index(&res.index_path, &relink_dir)
+            .expect("relink from existing TOTKRFS2 index");
+        assert_eq!(relink.file_count, res.file_count);
+        assert_eq!(relink.index_sha256, res.index_sha256);
+        assert_eq!(relink.image_sha256, res.image_sha256);
+
+        // Verify explicit RAW + ZSTD row layout
+        let entries = vec![
+            DirectNupFileEntry {
+                path: "b/raw.bin".into(),
+                offset: 128,
+                size: 16,
+                stored_size: 16,
+                codec: CODEC_RAW,
+            },
+            DirectNupFileEntry {
+                path: "a/zstd.bin".into(),
+                offset: 160,
+                size: 1024,
+                stored_size: 64,
+                codec: CODEC_ZSTD,
+            },
+        ];
+        let toc_sha = [0xABu8; 32];
+        let v2 = build_romfs_index_v2_bytes("D:/Dumps/game.nup", 4096, &toc_sha, &entries).unwrap();
+        assert_eq!(&v2[0..8], b"TOTKRFS2");
+        assert_eq!(u64::from_le_bytes(v2[8..16].try_into().unwrap()), 2);
+        let str_off = u64::from_le_bytes(v2[16..24].try_into().unwrap()) as usize;
+        assert_eq!(str_off, ROMFS_INDEX_V2_HEADER_SIZE + 2 * ROMFS_INDEX_V2_ROW_SIZE);
+        // Row 0 must be "a/zstd.bin" (sorted) with codec == 1
+        let r0 = ROMFS_INDEX_V2_HEADER_SIZE;
+        assert_eq!(u64::from_le_bytes(v2[r0..r0 + 8].try_into().unwrap()), 160);
+        assert_eq!(u64::from_le_bytes(v2[r0 + 8..r0 + 16].try_into().unwrap()), 1024);
+        assert_eq!(u64::from_le_bytes(v2[r0 + 16..r0 + 24].try_into().unwrap()), 64);
+        assert_eq!(v2[r0 + 30], CODEC_ZSTD);
+        // Row 1 must be "b/raw.bin" with codec == 0
+        let r1 = ROMFS_INDEX_V2_HEADER_SIZE + ROMFS_INDEX_V2_ROW_SIZE;
+        assert_eq!(u64::from_le_bytes(v2[r1..r1 + 8].try_into().unwrap()), 128);
+        assert_eq!(v2[r1 + 30], CODEC_RAW);
     }
 }

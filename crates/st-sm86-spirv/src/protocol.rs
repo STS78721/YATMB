@@ -350,6 +350,7 @@ pub struct JobConfig {
     pub c0: Option<Nvn2C0>,
     pub gs: Option<GsConfig>,
     pub mkw_mode: bool,
+    pub mesh_as_compute: bool,
     pub brx_remap: Vec<(u32, u32)>,
 }
 
@@ -638,6 +639,7 @@ impl JobConfig {
         let subgroup = job.get("subgroup").and_then(|v| v.as_u64()).unwrap_or(32) as u32;
         let gather_bias = job.get("gather_bias").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         let mkw_mode = job.get("mkw_mode").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mesh_as_compute = job.get("mesh_as_compute").and_then(|v| v.as_bool()).unwrap_or(false);
 
         Ok(Self {
             key,
@@ -660,6 +662,7 @@ impl JobConfig {
             c0,
             gs,
             mkw_mode,
+            mesh_as_compute,
             brx_remap: Vec::new(),
         })
     }

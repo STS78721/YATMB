@@ -36,8 +36,12 @@
 
 #include "cfg.h"
 #include "game_profile.h"
+#include "gfx_wsys.h"
 #include "host.h"
 #include "platform/platform.h"
+#include "vk_dlss.h"
+#include "vk_fsr4.h"
+#include "vk_xess.h"
 
 #define BASE_W 1920
 #define BASE_H 1080
@@ -786,6 +790,43 @@ static void ue5_cvar_set_ascii(Cpu *c, uint64_t mgr, const char *name, const cha
     rt_dispatch(c);
 }
 
+static uint32_t ue5_width_for_aspect(uint32_t th, const char *asp) {
+    if (asp && !strcmp(asp, "21:9")) {
+        if (th == 1440) return 3440u;
+        if (th == 1080) return 2560u;
+        if (th == 2160) return 5120u;
+        return ((th * 64u / 27u) & ~1u);
+    }
+    if (asp && !strcmp(asp, "16:10")) {
+        return ((th * 16u / 10u) & ~1u);
+    }
+    if (asp && !strcmp(asp, "auto")) {
+        int ww = 0, wh = 0;
+        gfx_cfg_window_size(&ww, &wh);
+        if (ww > 0 && wh > 0) {
+            double r = (double)ww / (double)wh;
+            if (r >= 2.15) return ue5_width_for_aspect(th, "21:9");
+            if (r >= 1.55 && r <= 1.65) return ue5_width_for_aspect(th, "16:10");
+        }
+    }
+    return ((th * 16u / 9u) & ~1u);
+}
+
+static int ue5_non16x9_active(void) {
+    const char *asp = cfg_value("NS2_ASPECT");
+    if (!asp) return 0;
+    if (!strcmp(asp, "21:9") || !strcmp(asp, "16:10")) return 1;
+    if (!strcmp(asp, "auto")) {
+        int ww = 0, wh = 0;
+        gfx_cfg_window_size(&ww, &wh);
+        if (ww > 0 && wh > 0) {
+            double r = (double)ww / (double)wh;
+            if (r >= 2.15 || (r >= 1.55 && r <= 1.65)) return 1;
+        }
+    }
+    return 0;
+}
+
 void __wrap_f_700049829c(Cpu *c) {
     if (__real_f_700049829c) __real_f_700049829c(c);
     else {
@@ -816,18 +857,32 @@ void __wrap_f_700049829c(Cpu *c) {
     }
     if (!game_profile_has(GAME_QUIRK_UE5_CVAR_RES)) return;
     int lines = res_mtf_lines();
-    if (lines <= 0) return;
+    int non16x9 = ue5_non16x9_active();
+    const char *rs = cfg_value("NS2_RENDER_SCALE");
+    int custom_rs = rs && strcmp(rs, "game");
+    const char *up = cfg_value("NS2_UPSCALER");
+    int want_temporal_sr = up && (!strcmp(up, "dlss") || !strcmp(up, "fsr4") || !strcmp(up, "fsr3") || !strcmp(up, "xess"));
+    int want_dlss = want_temporal_sr || vk_dlssg_wanted();
+    if (lines <= 0 && !non16x9 && !custom_rs && !want_dlss) return;
     if (!plat_mem_readable(0x7009635d70ull, 8)) return;
     uint64_t mgr = LD64(0x7009635d70ull);
     if (!mgr) return;
 
-    uint32_t th = (uint32_t)lines & ~1u;
-    uint32_t tw = ((uint32_t)lines * 16u / 9u) & ~1u;
+    const char *asp = cfg_value("NS2_ASPECT");
+    uint32_t th = (lines > 0 ? (uint32_t)lines : 1080u) & ~1u;
+    uint32_t tw = ue5_width_for_aspect(th, asp);
     int pct = 100;
-    const char *rs = cfg_value("NS2_RENDER_SCALE");
-    if (rs && strcmp(rs, "game")) {
+    if (custom_rs) {
         int v = atoi(rs);
         if (v >= 25 && v <= 200) pct = v;
+    } else if (want_temporal_sr) {
+        const char *pre = cfg_value("NS2_UPSCALER_PRESET");
+        if (pre && !strcmp(pre, "ultra_performance")) pct = 33;
+        else if (pre && !strcmp(pre, "performance")) pct = 50;
+        else if (pre && !strcmp(pre, "balanced")) pct = 58;
+        else if (pre && !strcmp(pre, "quality")) pct = 67;
+        else if (pre && !strcmp(pre, "ultra_quality")) pct = 77;
+        else pct = 100;
     }
     char res_buf[32], pct_buf[16];
     snprintf(res_buf, sizeof res_buf, "%ux%uf", tw, th);
@@ -841,22 +896,31 @@ void __wrap_f_700049829c(Cpu *c) {
     ue5_cvar_set_ascii(c, mgr, "r.DynamicRes.OperationMode", "0");
     ue5_cvar_set_ascii(c, mgr, "r.ScreenPercentage", pct_buf);
     ue5_cvar_set_ascii(c, mgr, "r.SecondaryScreenPercentage.GameViewport", "100");
+    if (want_dlss) {
+        ue5_cvar_set_ascii(c, mgr, "r.NGX.Enable", "1");
+        ue5_cvar_set_ascii(c, mgr, "r.NGX.DLSS.Enable", "1");
+        ue5_cvar_set_ascii(c, mgr, "r.AntiAliasingMethod", "2");
+        ue5_cvar_set_ascii(c, mgr, "r.TemporalAA.Upscaler", "1");
+        ue5_cvar_set_ascii(c, mgr, "r.TemporalAA.Upsampling", "1");
+    }
 
     memcpy(c->x, saved_x, sizeof saved_x);
     c->pc = saved_pc;
-    rt_log("resolution: UE5 CVar target %ux%u (NS2_RESOLUTION=%d, ScreenPercentage=%d%%, DynamicRes=off)",
-           tw, th, lines, pct);
+    rt_log("resolution: UE5 CVar target %ux%u (NS2_RESOLUTION=%d, NS2_ASPECT=%s, ScreenPercentage=%d%%, DLSS=%d, DynamicRes=off)",
+           tw, th, lines, asp ? asp : "fit", pct, want_dlss);
 }
 
 void __wrap_f_700582d83c(Cpu *c) {
-    if (game_profile_has(GAME_QUIRK_UE5_CVAR_RES) && res_mtf_lines() > 0) {
+    if (game_profile_has(GAME_QUIRK_UE5_CVAR_RES) &&
+        (res_mtf_lines() > 0 || ue5_non16x9_active() || strcmp(cfg_value("NS2_RENDER_SCALE"), "game") ||
+         vk_dlss_wanted() || vk_fsr4_wanted() || vk_xess_wanted())) {
         if (c->x[0] && plat_mem_readable(c->x[0] + 0x39ull, 1))
             ST8(c->x[0] + 0x39ull, (uint32_t)c->x[1]);
         static int logged;
         if (!logged) {
             logged = 1;
-            rt_log("resolution: skipped internal UE5 r.SetRes preset %u (NS2_RESOLUTION=%d active)",
-                   (unsigned)(c->x[1] & 0xffu), res_mtf_lines());
+            rt_log("resolution: skipped internal UE5 r.SetRes preset %u (NS2_RESOLUTION=%d, NS2_ASPECT=%s active)",
+                   (unsigned)(c->x[1] & 0xffu), res_mtf_lines(), cfg_value("NS2_ASPECT"));
         }
         return;
     }
@@ -868,10 +932,10 @@ void __wrap_f_700582d83c(Cpu *c) {
 }
 
 void __wrap_f_7002d7a41c(Cpu *c) {
-    if (game_profile_has(GAME_QUIRK_UE5_CVAR_RES) && res_mtf_lines() > 1080) {
+    if (game_profile_has(GAME_QUIRK_UE5_CVAR_RES) && (res_mtf_lines() > 1080 || ue5_non16x9_active())) {
         int32_t w = (int32_t)(c->x[1] & 0xffffffffull);
         int32_t h = (int32_t)((c->x[1] >> 32) & 0xffffffffull);
-        if (w > 1920 && h > 1080) {
+        if (w > 1920 || h > 1080) {
             static float base_1080_dpi = 0.0f;
             if (base_1080_dpi <= 0.0f) {
                 uint64_t saved_x0 = c->x[0], saved_x1 = c->x[1], saved_lr = c->x[30];
