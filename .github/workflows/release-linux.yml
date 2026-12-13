@@ -40,7 +40,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake meson nasm pkg-config \
             binutils file python3 \
-            libssl-dev libdrm-dev spirv-tools libspirv-tools-dev spirv-headers libvulkan-dev vulkan-headers
+            libssl-dev libdrm-dev spirv-tools spirv-headers libvulkan-dev
 
       - name: Content guard
         run: python3 tools/check_content.py
