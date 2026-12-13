@@ -888,6 +888,7 @@ int sl_shim_set_vulkan(VkInstance, VkPhysicalDevice, VkDevice, uint32_t, uint32_
 PFN_vkVoidFunction sl_shim_device_proc(VkDevice, const char *) { return nullptr; }
 PFN_vkVoidFunction sl_shim_instance_proc(VkInstance, const char *) { return nullptr; }
 int sl_shim_evaluate(VkCommandBuffer, const SlShimFrame *) { return 0; }
+int sl_shim_tag_fg_nvn2(VkCommandBuffer, const SlShimFrame *) { return 0; }
 int sl_shim_tag_fg(VkCommandBuffer, const SlShimFrame *) { return 0; }
 void sl_shim_fg_clear_tags(VkCommandBuffer, uint32_t, uint32_t, uint32_t, const int32_t *) {}
 void sl_shim_shutdown(void) {}
