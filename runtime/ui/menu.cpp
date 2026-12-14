@@ -712,6 +712,11 @@ static void tab_graphics(float scale) {
         opt_choice_list("NS2_ASPECT", UI_MENU_ASPECT, asp_vals, asp_names, 7, UI_MENU_ASPECT_DESC);
     }
     {
+        static const char *const hud_vals[] = {"16:9", "edges"};
+        static const char *const hud_names[] = {"16:9 area", "Screen edges"};
+        opt_choice_list("NS2_HUD_POSITION", UI_MENU_HUD_POSITION, hud_vals, hud_names, 2, UI_MENU_HUD_POSITION_DESC);
+    }
+    {
         static const char *const rs_vals[] = {"game", "33", "50", "58", "67", "75", "85", "100", "125", "150"};
         static const char *const rs_names[] = {"Game Default", "33% (Ultra Perf)", "50% (Performance)", "58% (Balanced)",
                                                "67% (Quality)", "75% (Ultra Quality)", "85%", "100% (Native)", "125% (SSAA)", "150% (SSAA)"};

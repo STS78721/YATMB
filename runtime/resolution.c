@@ -38,6 +38,7 @@
 #include "game_profile.h"
 #include "gfx_wsys.h"
 #include "host.h"
+#include "hud_plan.h"
 #include "platform/platform.h"
 #include "vk_dlss.h"
 #include "vk_fsr4.h"
@@ -975,7 +976,10 @@ void __wrap_f_7002d7a41c(Cpu *c) {
     if (game_profile_has(GAME_QUIRK_UE5_CVAR_RES) && (res_mtf_lines() > 1080 || ue5_non16x9_active())) {
         int32_t w = (int32_t)(c->x[1] & 0xffffffffull);
         int32_t h = (int32_t)((c->x[1] >> 32) & 0xffffffffull);
-        if (w > 1920 || h > 1080) {
+        // NS2_ASPECT=window: every shape other than 16:9 takes the 1080p scale times min(w / 1920, h / 1080)
+        // (hud_plan.c ui_scale), so the game's 16:9 layout fits a narrow window too (1240x1080 cut the dialogs)
+        int window_shape = ue5_aspect_window() && w > 0 && h > 0 && (int64_t)w * 9 != (int64_t)h * 16;
+        if (w > 1920 || h > 1080 || window_shape) {
             static float base_1080_dpi = 0.0f;
             if (base_1080_dpi <= 0.0f) {
                 uint64_t saved_x0 = c->x[0], saved_x1 = c->x[1], saved_lr = c->x[30];
@@ -992,9 +996,7 @@ void __wrap_f_7002d7a41c(Cpu *c) {
                 c->x[1] = saved_x1;
                 c->x[30] = saved_lr;
             }
-            float sx = (float)w / 1920.0f;
-            float sy = (float)h / 1080.0f;
-            float dpi = base_1080_dpi * (sx < sy ? sx : sy);
+            float dpi = base_1080_dpi * hud_plan(w, h, 0).ui_scale;
             uint32_t bits;
             memcpy(&bits, &dpi, sizeof bits);
             c->v[0] = (uint64_t)bits;

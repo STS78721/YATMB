@@ -142,6 +142,9 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_ASPECT_DESC] = "Display aspect ratio: 16:9 (Fit), Auto (matches display), native 21:9 Ultrawide (e.g. "
                             "3440x1440 / 2560x1080), 16:10 (Steam Deck / 1280x800), Window (fills the window: more world at the sides or above and below), or Stretch. Restart for 21:9 / 16:10 / Window.",
     [UI_MENU_ASPECT_FIT] = "Black bars", [UI_MENU_ASPECT_STRETCH] = "Stretch",
+    [UI_MENU_HUD_POSITION] = "HUD position",
+    [UI_MENU_HUD_POSITION_DESC] = "With Aspect ratio = Window: keep the HUD in the 16:9 area, or move each piece to its own "
+                                  "screen edge or corner (screen edges: not active yet in this build). Restart to apply.",
     [UI_MENU_FOV] = "Field of view",
     [UI_MENU_FOV_DESC] = "How much of the world the camera shows, in percent of the game's own.",
     [UI_MENU_SHARPNESS] = "Upscaler sharpness",
