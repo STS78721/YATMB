@@ -652,6 +652,7 @@ int plat_mem_read(uint64_t addr, void *out, size_t n) {
 }
 
 int plat_mem_readable(uint64_t addr, uint64_t n) {
+    if (n > UINT64_MAX - addr) return 0;   // the range wraps past 2^64: end would come out below addr
     for (uint64_t a = addr, end = addr + n; a < end || a == addr;) {
         MEMORY_BASIC_INFORMATION mbi;
         if (!VirtualQuery((void *)(uintptr_t)a, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return 0;
