@@ -332,7 +332,7 @@ extern "C" PFN_vkVoidFunction sl_shim_instance_proc(VkInstance inst, const char 
 
 extern "C" int sl_shim_evaluate(VkCommandBuffer cb, const SlShimFrame *f) {
     if (!g_init || !p_options) return 0;
-    sl::ViewportHandle vp{0};
+    sl::ViewportHandle vp{f->viewport};
     sl::FrameToken *tok = token(f->frame_index);
     if (!tok) return 0;
 
@@ -403,7 +403,9 @@ extern "C" int sl_shim_evaluate(VkCommandBuffer cb, const SlShimFrame *f) {
 
     sl::Resource depth = to_sl_res(f->depth), mvec = to_sl_res(f->mvec), in = to_sl_res(f->color_in),
                  out = to_sl_res(f->color_out), bias = to_sl_res(f->bias);
-    sl::Extent ein{0, 0, f->in_w, f->in_h}, eout{0, 0, f->out_w, f->out_h};
+    // sl::Extent is {top, left, width, height}
+    sl::Extent ein{f->color_y, f->color_x, f->in_w, f->in_h}, edep{f->depth_y, f->depth_x, f->in_w, f->in_h},
+        emv{f->mv_y, f->mv_x, f->in_w, f->in_h}, eout{f->out_y, f->out_x, f->out_w, f->out_h};
     // sl::Extent is {top, left, width, height}; bb_rect is {x, y, w, h}.
     // With frame generation, depth (overwritten on replay's next frame) and mvec (single shared image)
     // are reused before Present executes on Streamline's queue, so eOnlyValidNow snapshots them on cb.
@@ -414,8 +416,8 @@ extern "C" int sl_shim_evaluate(VkCommandBuffer cb, const SlShimFrame *f) {
     // masks — feed the reactive hint there. InvalidDepthMotion marks HUD/overlays whose depth/MVs do not match colour.
     sl::ResourceTag tags[12];
     uint32_t nt = 0;
-    tags[nt++] = sl::ResourceTag(&depth, sl::kBufferTypeDepth, fg_life, &ein);
-    tags[nt++] = sl::ResourceTag(&mvec, sl::kBufferTypeMotionVectors, fg_life, &ein);
+    tags[nt++] = sl::ResourceTag(&depth, sl::kBufferTypeDepth, fg_life, &edep);
+    tags[nt++] = sl::ResourceTag(&mvec, sl::kBufferTypeMotionVectors, fg_life, &emv);
     tags[nt++] = sl::ResourceTag(&in, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eValidUntilEvaluate, &ein);
     tags[nt++] = sl::ResourceTag(&out, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilEvaluate, &eout);
     if (f->bias.image) {
@@ -479,13 +481,13 @@ extern "C" int sl_shim_tag_fg_nvn2(VkCommandBuffer cb, const SlShimFrame *f) {
     if (p_consts(c, *tok, vp) != sl::Result::eOk) return 0;
 
     sl::Resource depth = to_sl_res(f->depth), mvec = to_sl_res(f->mvec);
-    sl::Extent ein{0, 0, f->in_w, f->in_h};
+    sl::Extent edep{f->depth_y, f->depth_x, f->in_w, f->in_h}, emv{f->mv_y, f->mv_x, f->in_w, f->in_h};
     sl::Extent ebb{};
     int have_ebb = (f->bb_rect[2] > 0 && f->bb_rect[3] > 0) ? to_sl_ebb(f->bb_rect, 0, 0, &ebb) : 0;
     sl::ResourceTag tags[3];
     uint32_t nt = 0;
-    tags[nt++] = sl::ResourceTag(&depth, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &ein);
-    tags[nt++] = sl::ResourceTag(&mvec, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &ein);
+    tags[nt++] = sl::ResourceTag(&depth, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &edep);
+    tags[nt++] = sl::ResourceTag(&mvec, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &emv);
     tags[nt++] = sl::ResourceTag(nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle{},
                                  have_ebb ? &ebb : nullptr);
     return p_tag(*tok, vp, tags, nt, reinterpret_cast<sl::CommandBuffer *>(cb)) == sl::Result::eOk ? 1 : 0;
@@ -508,6 +510,12 @@ extern "C" int sl_shim_tag_fg(VkCommandBuffer cb, const SlShimFrame *f) {
         return 0;
     }
     return 1;
+}
+
+extern "C" void sl_shim_free_view(uint32_t viewport) {
+    if (!g_init || !p_free) return;
+    sl::ViewportHandle vp{viewport};
+    p_free(sl::kFeatureDLSS, vp);
 }
 
 extern "C" void sl_shim_fg_clear_tags(VkCommandBuffer cb, uint32_t frame_index, uint32_t out_w, uint32_t out_h,
@@ -894,6 +902,7 @@ PFN_vkVoidFunction sl_shim_instance_proc(VkInstance, const char *) { return null
 int sl_shim_evaluate(VkCommandBuffer, const SlShimFrame *) { return 0; }
 int sl_shim_tag_fg_nvn2(VkCommandBuffer, const SlShimFrame *) { return 0; }
 int sl_shim_tag_fg(VkCommandBuffer, const SlShimFrame *) { return 0; }
+void sl_shim_free_view(uint32_t) {}
 void sl_shim_fg_clear_tags(VkCommandBuffer, uint32_t, uint32_t, uint32_t, const int32_t *) {}
 void sl_shim_shutdown(void) {}
 int sl_shim_fg_set(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) { return 0; }

@@ -6,6 +6,8 @@
 - **32:9 super ultrawide, `aspect = window` (Hor+/Vert+), and HUD edge docking (`hud_position = 16:9 | edges`).** Supports `32:9` (`3840x1080`, `5120x1440`, `7680x2160`), arbitrary window aspect ratios with Hor+/Vert+ camera projection (`f_7002424940`), narrow-window UI DPI scaling, UMG edge docking (`f_7000793340`), 16:9 movie aspect preservation, fullscreen `auto` monitor detection, and 8K pixel-count capping.
 - **Native HDR10 output:** Unreal Engine's own ST 2084 output renders into 10-bit window textures and an HDR10 swapchain, so nothing is expanded from SDR. Peak brightness, paper white and interface brightness are sliders in F1 → Display and apply at once.
 - **DLSS 5 Neural Rendering** over the temporal upscaler's output, with the player's own `nvngx_dlssnr.dll` beside the executable (not included).
+- **Native stereoscopic 3D:** side-by-side, over/under and LeiaSR output from two views rendered by Unreal Engine itself, with depth, convergence, interface depth and eye swap in F1 → Display. The interface and the F1 menu are drawn for each eye, and the temporal upscalers keep a separate history per eye. Frame generation and frame warp stay off in 3D.
+- **The upscaler follows a change of output size while the game runs.** The game kept its first network, so the picture was cut off at the right after such a change.
 
 ---
 

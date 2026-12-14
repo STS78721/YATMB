@@ -999,6 +999,7 @@ void nvn_cmd_eval_dlss(NVNcommandBuffer *cmd, const NVNtexture *in_color, const 
                        const NVNtexture *depth, const NVNtexture *mv,
                        const NVNtexture *exposure, const NVNtexture *bias,
                        uint32_t in_x, uint32_t in_y, uint32_t in_w, uint32_t in_h,
+                       uint32_t depth_x, uint32_t depth_y, uint32_t mv_x, uint32_t mv_y,
                        uint32_t out_x, uint32_t out_y, uint32_t out_w, uint32_t out_h,
                        uint32_t flags, float jx, float jy, float mvx, float mvy, float pre_exp, uint8_t reset) {
     if (!cmd || !in_color || !out_color) return;
@@ -1020,6 +1021,7 @@ void nvn_cmd_eval_dlss(NVNcommandBuffer *cmd, const NVNtexture *in_color, const 
     copy_view(&o->in_v, &o->has_in_v, in_v);
     copy_view(&o->out_v, &o->has_out_v, out_v);
     o->in_x = in_x; o->in_y = in_y; o->in_w = in_w; o->in_h = in_h;
+    o->depth_x = depth_x; o->depth_y = depth_y; o->mv_x = mv_x; o->mv_y = mv_y;
     o->out_x = out_x; o->out_y = out_y; o->out_w = out_w; o->out_h = out_h;
     o->flags = flags;
     o->jitter_x = jx; o->jitter_y = jy;

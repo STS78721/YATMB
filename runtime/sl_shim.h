@@ -22,6 +22,9 @@ typedef struct {
     int mode;    // 0 DLAA, 1 quality, 2 balanced, 3 performance, 4 ultra performance
     int model;   // 0 CNN (preset F), 1 transformer (K), 2 transformer 2nd gen (M; L for ultra), 3 auto (default)
     uint32_t in_w, in_h, out_w, out_h;
+    uint32_t viewport;    // which history it uses: 0, and 1 for the second eye in 3D
+    uint32_t color_x, color_y, depth_x, depth_y, mv_x, mv_y;   // where the in_w x in_h rectangle starts in each input
+    uint32_t out_x, out_y;
     int hdr;              // 1: linear HDR input/output buffers (UE5 NVN2 EvaluateDlss); 0: SDR
     int depth_inverted;   // 1: reverse-Z depth (1=near, 0=far, UE5); 0: standard Z
     int mv_dilated;       // 1: motion vectors already dilated; 0: raw
@@ -57,6 +60,7 @@ PFN_vkVoidFunction sl_shim_instance_proc(VkInstance inst, const char *name);
 int sl_shim_evaluate(VkCommandBuffer cb, const SlShimFrame *f);
 int sl_shim_tag_fg_nvn2(VkCommandBuffer cb, const SlShimFrame *f); // tags depth + MV + backbuffer for DLSS-G when FSR4/XeSS ran SR
 int sl_shim_tag_fg(VkCommandBuffer cb, const SlShimFrame *f);   // tags post-compose HUD-less + UI buffers for DLSS-G
+void sl_shim_free_view(uint32_t viewport);   // DLSS's memory for a viewport; the GPU must be idle
 void sl_shim_fg_clear_tags(VkCommandBuffer cb, uint32_t frame_index, uint32_t out_w, uint32_t out_h,
                            const int32_t *bb_rect);
 void sl_shim_shutdown(void);

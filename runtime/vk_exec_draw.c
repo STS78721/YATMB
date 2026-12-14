@@ -27,6 +27,7 @@
 #include "nvn_hmap.h"
 #include "nvn_geometry_control.h"
 #include "nvn_indirect_reset.h"
+#include "stereo.h"
 #include "tex.h"
 #include "vk.h"
 #include "vk_exec.h"
@@ -4165,6 +4166,61 @@ static void swap_programs(VkExec *ex) {
     bind_gen++;
 }
 
+// Native 3D (stereo.h): the engine draws its interface once, across the whole window texture, over the two eyes' pictures.
+// Every interface draw is repeated for each eye with its viewport and scissor squeezed into that eye's half. Interface
+// draws are told by Slate's vertex (FSlateVertex: 44 bytes, six attributes); the same draws into other textures are
+// widgets being prepared for a later draw and stay whole.
+static int stereo_interface_draw(const VkExec *ex) {
+    static const uint32_t layout[6] = {0x2e, 0x1016, 0x1816, 0x2025, 0x2425, 0x2814};   // va_st words
+    if (!stereo_active() || ex->rt.n != 1 || !ex->rt.color[0] || ex->pipe.vstream[0].stride != 44) return 0;
+    for (int i = 0; i < 6; i++)
+        if (memcmp(&ex->pipe.vattr[i], &layout[i], 4)) return 0;
+    return stereo_interface_target(ex->rt.color[0]);
+}
+
+static void stereo_draw(VkExec *ex, uint32_t op, const void *payload) {
+    float vp[16][6], size[2] = {(float)ex->rt.color[0]->d.width, (float)ex->rt.color[0]->d.height};
+    p_scissor scissor = ex->scissor;
+    int has_vp = ex->has_vp, has_scissor = ex->has_scissor, over_under = stereo_over_under(), k = over_under;
+    memcpy(vp, ex->vp, sizeof vp);
+    StereoSettings set;
+    stereo_settings(&set);
+    float whole[4] = {0, 0, size[0], size[1]};
+    if (!has_vp) memset(ex->vp, 0, sizeof ex->vp), memcpy(ex->vp[0], whole, sizeof whole);
+    if (!has_scissor) scissor = (p_scissor){0, 0, (int32_t)size[0], (int32_t)size[1]};
+    float from[16][6];
+    memcpy(from, ex->vp, sizeof from);
+    for (int half = 0; half < 2; half++) {
+        int eye = set.swap ? !half : half;   // 0: left
+        float shift = (eye ? 0.5f : -0.5f) * set.ui_depth * (over_under ? size[0] : size[0] * 0.5f);
+        float at = (float)half * size[k] * 0.5f;
+        for (int i = 0; i < 16; i++) {
+            ex->vp[i][k] = from[i][k] * 0.5f + at;
+            ex->vp[i][k + 2] = from[i][k + 2] * 0.5f;
+            ex->vp[i][0] += shift;
+        }
+        // the scissor moves with the picture and never leaves the eye's half
+        double lo[2] = {scissor.x, scissor.y}, hi[2] = {(double)scissor.x + scissor.w, (double)scissor.y + scissor.h};
+        lo[k] = lo[k] * 0.5 + at, hi[k] = hi[k] * 0.5 + at;
+        lo[0] += shift, hi[0] += shift;
+        for (int a = 0; a < 2; a++) {
+            double min = a == k ? at : 0, max = a == k ? at + size[k] * 0.5 : size[a];
+            lo[a] = lo[a] < min ? min : lo[a] > max ? max : lo[a];
+            hi[a] = hi[a] < min ? min : hi[a] > max ? max : hi[a];
+        }
+        ex->scissor.x = (int32_t)(lo[0] + 0.5), ex->scissor.y = (int32_t)(lo[1] + 0.5);
+        ex->scissor.w = (int32_t)(hi[0] + 0.5) - ex->scissor.x, ex->scissor.h = (int32_t)(hi[1] + 0.5) - ex->scissor.y;
+        ex->has_vp = ex->has_scissor = 1;
+        ex->dirty |= VK_EXEC_DIRTY_VIEWPORT | VK_EXEC_DIRTY_SCISSOR;
+        if (op == OP_DRAW) op_draw(ex, payload);
+        else op_draw_idx(ex, payload);
+    }
+    memcpy(ex->vp, vp, sizeof vp);
+    ex->scissor = scissor;
+    ex->has_vp = has_vp, ex->has_scissor = has_scissor;
+    ex->dirty |= VK_EXEC_DIRTY_VIEWPORT | VK_EXEC_DIRTY_SCISSOR;
+}
+
 void vk_exec_op_draw(VkExec *ex, uint32_t op, const void *payload) {
     if (ex->prog_dirty && (op == OP_DRAW || op == OP_DRAW_IDX || op == OP_DRAW_IDX_IND || op == OP_DRAW_IDX_IND_COUNT))
         resolve_program(ex);
@@ -4269,8 +4325,14 @@ void vk_exec_op_draw(VkExec *ex, uint32_t op, const void *payload) {
         break;
     }
     case OP_UPDATE_UB: op_update_ub(ex, payload); break;
-    case OP_DRAW: op_draw(ex, payload); break;
-    case OP_DRAW_IDX: op_draw_idx(ex, payload); break;
+    case OP_DRAW:
+        if (stereo_interface_draw(ex)) stereo_draw(ex, op, payload);
+        else op_draw(ex, payload);
+        break;
+    case OP_DRAW_IDX:
+        if (stereo_interface_draw(ex)) stereo_draw(ex, op, payload);
+        else op_draw_idx(ex, payload);
+        break;
     case OP_DISPATCH: swap_programs(ex), op_dispatch(ex, payload), swap_programs(ex); break;
     case OP_DRAW_IDX_IND: op_draw_idx_ind(ex, payload); break;
     case OP_DRAW_IDX_IND_COUNT: op_draw_idx_ind_count(ex, payload); break;

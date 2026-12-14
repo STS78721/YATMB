@@ -1189,6 +1189,46 @@ impl LauncherApp {
                             ],
                         );
                     }
+                    if self.manifest.features.stereo {
+                        self.draw_combo_setting(
+                            ui,
+                            "set_stereo",
+                            "Stereoscopic 3D",
+                            "stereo",
+                            &[
+                                ("off", "Off"),
+                                ("sbs", "Side by Side"),
+                                ("ou", "Over/Under"),
+                                ("leia", "LeiaSR Display (Glasses-Free)"),
+                            ],
+                        );
+                        self.draw_combo_setting(
+                            ui,
+                            "set_stereo_depth",
+                            "3D Depth",
+                            "stereo_depth",
+                            &[
+                                ("20", "20 (Subtle)"),
+                                ("40", "40 (Default)"),
+                                ("60", "60"),
+                                ("80", "80"),
+                                ("100", "100 (Strong)"),
+                            ],
+                        );
+                        self.draw_combo_setting(
+                            ui,
+                            "set_stereo_convergence",
+                            "3D Convergence",
+                            "stereo_convergence",
+                            &[
+                                ("50", "50% (Behind the Screen)"),
+                                ("75", "75%"),
+                                ("100", "100% (Default)"),
+                                ("150", "150%"),
+                                ("200", "200% (Out of the Screen)"),
+                            ],
+                        );
+                    }
                     if self.manifest.features.dlss {
                         let up_opts: &[(&str, &str)] = if self.manifest.features.fsr4 {
                             #[cfg(windows)]

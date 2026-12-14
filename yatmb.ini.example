@@ -48,6 +48,14 @@ hdr = off
 hdr_peak = 1000
 hdr_paper_white = 203
 hdr_ui_brightness = 203
+# stereo = off (options: off, sbs [side by side], ou [over/under], leia [LeiaSR / Acer SpatialLabs display, needs its
+# maker's software]): native stereoscopic 3D. stereo_depth = 0..100; stereo_convergence = 25..400 (percent; 100 puts
+# Yoshi at the depth of the screen); stereo_ui_depth = -50..50 (above 0 is behind the screen); stereo_swap = 0 or 1
+stereo = off
+stereo_depth = 40
+stereo_convergence = 100
+stereo_ui_depth = 0
+stereo_swap = 0
 vk_present = fifo
 perf_overlay = off
 color_preset = default

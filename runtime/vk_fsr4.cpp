@@ -58,7 +58,26 @@ using FfxvkLoadFn = int (*)(const char *);
 using FfxvkErrorFn = const char *(*)();
 using FfxvkModelFn = int (*)(const char *);
 
-struct Fsr4State {
+// What FSR keeps for one view. In 3D each eye needs its own, or one eye's history would be blended into the other.
+struct Fsr4View {
+    ffxContext ctx = nullptr;
+    uint32_t ctx_max_rw = 0, ctx_max_rh = 0;
+    uint32_t ctx_ow = 0, ctx_oh = 0;
+    bool ctx_hdr = false;
+    bool ctx_inv_z = true;
+    bool ctx_want_lite = false;
+    uint64_t eval_frames = 0;
+    uint64_t last_eval_frame = 0;
+    std::chrono::steady_clock::time_point last_time{};
+};
+
+struct Fsr4State : Fsr4View {   // the base holds the view in use, `other` the one that is not
+    Fsr4View other;
+    int view = 0;
+    void select(int v) {
+        if (v != view) std::swap(static_cast<Fsr4View &>(*this), other), view = v;
+    }
+
     std::mutex mu;
     bool tried = false;
     bool ok = false;
@@ -90,7 +109,6 @@ struct Fsr4State {
     char fsr3_ver[32] = {};
     char active_ver[48] = {};
 
-    ffxContext ctx = nullptr;
     ffxCreateContextDescUpscale desc_upscale{};
     ffxCreateBackendVKDesc desc_backend{};
     ffxCreateContextDescUpscaleVersion desc_ver{};
@@ -100,11 +118,6 @@ struct Fsr4State {
     VkImage unit_exp_img = VK_NULL_HANDLE;
     VmaAllocation unit_exp_alloc = nullptr;
 #endif
-    uint32_t ctx_max_rw = 0, ctx_max_rh = 0;
-    uint32_t ctx_ow = 0, ctx_oh = 0;
-    bool ctx_hdr = false;
-    bool ctx_inv_z = true;
-    bool ctx_want_lite = false;
 
     // Fallback storage output image if UE5 out_color lacks STORAGE_BIT
     VkImage scratch_out = VK_NULL_HANDLE;
@@ -112,11 +125,14 @@ struct Fsr4State {
     uint32_t scratch_w = 0, scratch_h = 0;
     VkFormat scratch_fmt = VK_FORMAT_UNDEFINED;
 
-    uint64_t eval_frames = 0;
-    uint64_t last_eval_frame = 0;
+    // FSR reads its inputs from their first texel. The right eye's begin further in, so they are copied out first.
+    VkImage crop_img[3] = {};   // colour, depth, motion vectors
+    VmaAllocation crop_alloc[3] = {};
+    uint32_t crop_w = 0, crop_h = 0;
+    VkFormat crop_fmt[3] = {};
+
     uint64_t nvn2_last_frame = 0;
     std::atomic<bool> nvn2_ever{false};
-    std::chrono::steady_clock::time_point last_time{};
 };
 
 Fsr4State &S() {
@@ -449,6 +465,18 @@ void free_scratch_locked(Fsr4State &s, VkCtx *c) {
     s.scratch_fmt = VK_FORMAT_UNDEFINED;
 }
 
+void free_crops_locked(Fsr4State &s, VkCtx *c) {
+    if (!c || !c->device || !c->vma || !(s.crop_img[0] || s.crop_img[1] || s.crop_img[2])) return;
+    vk_queue_lock();
+    vkDeviceWaitIdle(c->device);
+    vk_queue_unlock();
+    for (int i = 0; i < 3; i++) {
+        if (s.crop_img[i]) vmaDestroyImage(c->vma, s.crop_img[i], s.crop_alloc[i]);
+        s.crop_img[i] = VK_NULL_HANDLE;
+        s.crop_alloc[i] = nullptr;
+    }
+}
+
 bool ensure_scratch_locked(Fsr4State &s, VkCtx *c, uint32_t w, uint32_t h, VkFormat fmt) {
     if (s.scratch_out && s.scratch_w == w && s.scratch_h == h && s.scratch_fmt == fmt) return true;
     free_scratch_locked(s, c);
@@ -715,8 +743,9 @@ void vk_fsr4_post_device(VkPhysicalDevice phys, VkDevice dev) {
 void vk_fsr4_shutdown(VkCtx *c) {
     Fsr4State &s = S();
     std::lock_guard<std::mutex> lk(s.mu);
-    destroy_ctx_locked(s);
+    for (int v = 1; v >= 0; v--) s.select(v), destroy_ctx_locked(s);
     free_scratch_locked(s, c);
+    free_crops_locked(s, c);
 #ifndef _WIN32
     if (c && c->vma && s.unit_exp_img) {
         vmaDestroyImage(c->vma, s.unit_exp_img, s.unit_exp_alloc);
@@ -726,6 +755,50 @@ void vk_fsr4_shutdown(VkCtx *c) {
 #endif
     s.phys = VK_NULL_HANDLE;
     s.dev = VK_NULL_HANDLE;
+}
+
+// Copies a rectangle of the colour (which = 0), depth (1) or motion-vector (2) input to the start of an image of its own
+// and makes *ti name that image, in GENERAL as the original was.
+static bool crop_input_locked(Fsr4State &s, VkCtx *c, VkCommandBuffer cb, int which, VkTexImage *ti, uint32_t x,
+                              uint32_t y, uint32_t w, uint32_t h) {
+    if (s.crop_img[which] && (s.crop_w != w || s.crop_h != h || s.crop_fmt[which] != ti->format)) free_crops_locked(s, c);
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!s.crop_img[which]) {
+        VkImageCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = ti->format;
+        ci.extent = {w, h, 1};
+        ci.mipLevels = ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = usage;
+        VmaAllocationCreateInfo ai{};
+        ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        if (vmaCreateImage(c->vma, &ci, &ai, &s.crop_img[which], &s.crop_alloc[which], nullptr) != VK_SUCCESS) return false;
+        s.crop_w = w;
+        s.crop_h = h;
+        s.crop_fmt[which] = ti->format;
+    }
+    const VkImageAspectFlags asp = ti->aspect ? ti->aspect : (which == 1 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT);
+    constexpr VkAccessFlags2 kAny = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkImageMemoryBarrier2 b[2] = {
+        img_barrier(ti->image, asp, kAny, kAny, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL),
+        img_barrier(s.crop_img[which], asp, kAny, kAny, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL)};
+    VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    d.imageMemoryBarrierCount = 2;
+    d.pImageMemoryBarriers = b;
+    vkCmdPipelineBarrier2(cb, &d);
+    VkImageCopy cp{};
+    cp.srcSubresource = cp.dstSubresource = {asp, 0, 0, 1};
+    cp.srcOffset = {(int32_t)x, (int32_t)y, 0};
+    cp.extent = {w, h, 1};
+    vkCmdCopyImage(cb, ti->image, VK_IMAGE_LAYOUT_GENERAL, s.crop_img[which], VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+    ti->image = s.crop_img[which];
+    ti->width = w;
+    ti->height = h;
+    ti->usage = usage;
+    return true;
 }
 
 int vk_fsr4_available(void) {
@@ -786,7 +859,15 @@ int vk_fsr4_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     if (in_w < 32 || in_h < 32 || out_w < 32 || out_h < 32) return 0;
 
     uint64_t fidx = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
+    const int view = eval_dlss_view(p);
+    s.select(view);
     if (fidx <= s.last_eval_frame) return 0;
+    if (!view && s.other.ctx && fidx > s.other.last_eval_frame + 120) {   // 3D was turned off
+        s.select(1);
+        destroy_ctx_locked(s);
+        s.select(0);
+        free_crops_locked(s, c);
+    }
 
     bool hdr = in_i.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
                in_i.format == VK_FORMAT_R16G16B16A16_SFLOAT ||
@@ -794,7 +875,11 @@ int vk_fsr4_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     bool inv_z = vk_exec_depth_is_inverted(dep_i.image) != 0;
     if (!ensure_ctx_locked(s, in_w, in_h, out_w, out_h, hdr, inv_z)) return 0;
 
-    bool use_scratch = !(out_i.usage & VK_IMAGE_USAGE_STORAGE_BIT);
+    if ((p->in_x | p->in_y) && !crop_input_locked(s, c, cb, 0, &in_i, p->in_x, p->in_y, in_w, in_h)) return 0;
+    if ((p->depth_x | p->depth_y) && !crop_input_locked(s, c, cb, 1, &dep_i, p->depth_x, p->depth_y, in_w, in_h)) return 0;
+    if ((p->mv_x | p->mv_y) && !crop_input_locked(s, c, cb, 2, &mv_i, p->mv_x, p->mv_y, in_w, in_h)) return 0;
+
+    bool use_scratch = !(out_i.usage & VK_IMAGE_USAGE_STORAGE_BIT) || (p->out_x | p->out_y);
     VkImage dst_img = out_i.image;
     uint32_t dst_usage = out_i.usage;
     if (use_scratch) {

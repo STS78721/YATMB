@@ -31,7 +31,23 @@ extern "C" {
 
 namespace {
 
-struct XessState {
+// What XeSS keeps for one view. In 3D each eye needs its own, or one eye's history would be blended into the other.
+struct XessView {
+    xess_context_handle_t ctx = nullptr;
+    uint32_t ctx_ow = 0, ctx_oh = 0;
+    xess_quality_settings_t ctx_qual = XESS_QUALITY_SETTING_QUALITY;
+    bool ctx_hdr = false;
+    bool ctx_inv_z = true;
+    uint64_t eval_frames = 0;
+    uint64_t last_eval_frame = 0;
+};
+
+struct XessState : XessView {   // the base holds the view in use, `other` the one that is not
+    XessView other;
+    int view = 0;
+    void select(int v) {
+        if (v != view) std::swap(static_cast<XessView &>(*this), other), view = v;
+    }
     std::mutex mu;
     bool tried = false;
     bool ok = false;
@@ -58,11 +74,6 @@ struct XessState {
     VkPhysicalDevice phys = VK_NULL_HANDLE;
     VkDevice dev = VK_NULL_HANDLE;
 
-    xess_context_handle_t ctx = nullptr;
-    uint32_t ctx_ow = 0, ctx_oh = 0;
-    xess_quality_settings_t ctx_qual = XESS_QUALITY_SETTING_QUALITY;
-    bool ctx_hdr = false;
-    bool ctx_inv_z = true;
     char ver_str[32] = {};
 
     VkImage scratch_out = VK_NULL_HANDLE;
@@ -71,8 +82,6 @@ struct XessState {
     uint32_t scratch_w = 0, scratch_h = 0;
     VkFormat scratch_fmt = VK_FORMAT_UNDEFINED;
 
-    uint64_t eval_frames = 0;
-    uint64_t last_eval_frame = 0;
     uint64_t nvn2_last_frame = 0;
     std::atomic<bool> nvn2_ever{false};
 };
@@ -531,7 +540,7 @@ void vk_xess_post_device(VkInstance inst, VkPhysicalDevice phys, VkDevice dev) {
 void vk_xess_shutdown(VkCtx *c) {
     XessState &x = X();
     std::lock_guard<std::mutex> lk(x.mu);
-    destroy_ctx_locked(x);
+    for (int v = 1; v >= 0; v--) x.select(v), destroy_ctx_locked(x);
     free_scratch_locked(x, c);
     x.inst = VK_NULL_HANDLE;
     x.phys = VK_NULL_HANDLE;
@@ -570,6 +579,13 @@ int vk_xess_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     if (in_w < 32 || in_h < 32 || out_w < 32 || out_h < 32) return 0;
 
     uint64_t fidx = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
+    const int view = eval_dlss_view(p);
+    x.select(view);
+    if (!view && x.other.ctx && fidx > x.other.last_eval_frame + 120) {   // 3D was turned off
+        x.select(1);
+        destroy_ctx_locked(x);
+        x.select(0);
+    }
     if (fidx <= x.last_eval_frame) return 0;
 
     bool hdr = in_i.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
@@ -641,6 +657,10 @@ int vk_xess_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     ep.resetHistory = (p->history_reset || x.eval_frames == 0) ? 1u : 0u;
     ep.inputWidth = in_w;
     ep.inputHeight = in_h;
+    ep.inputColorBase = {p->in_x, p->in_y};
+    ep.inputDepthBase = {p->depth_x, p->depth_y};
+    ep.inputMotionVectorBase = {p->mv_x, p->mv_y};
+    if (!use_scratch) ep.outputColorBase = {p->out_x, p->out_y};
 
     // Drain async command recorder IMMEDIATELY before Intel XeSS records directly into cb (after pre_dep which
     // vk_rec.h queues onto the recorder thread — two threads must NEVER record into cb concurrently).
