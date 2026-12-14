@@ -1307,8 +1307,9 @@ impl LauncherApp {
                             "upscaler_preset",
                             &[
                                 ("native", "Native / DLAA (100%)"),
+                                ("ultra_quality", "Ultra Quality (77%)"),
                                 ("quality", "Quality (67%)"),
-                                ("balanced", "Balanced (58%)"),
+                                ("balanced", "Balanced (59%)"),
                                 ("performance", "Performance (50%)"),
                                 ("ultra_performance", "Ultra Performance (33%)"),
                             ],

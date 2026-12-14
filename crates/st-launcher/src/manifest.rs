@@ -27,6 +27,8 @@ pub struct TitleManifest {
     pub patches_file: String,
     pub runtime_lib: String,
     pub modules: Vec<String>,
+    #[serde(default)]
+    pub nro_prefix: String,
     pub supported_languages: Vec<LanguageEntry>,
     pub theme: ThemeConfig,
     #[serde(default)]
@@ -219,6 +221,8 @@ pub struct ExpectedManifest {
     pub title_id: Option<String>,
     #[serde(default)]
     pub display_version: Option<String>,
+    #[serde(default)]
+    pub linked_modules: Vec<String>,
     pub exefs_sha256: BTreeMap<String, String>,
 }
 
@@ -397,12 +401,25 @@ impl TitleManifest {
         let exp: ExpectedManifest = serde_json::from_str(&raw)
             .with_context(|| format!("failed to parse expected manifest {}", expected_path.display()))?;
 
-        let expected_modules: BTreeSet<String> = exp
+        let all_exefs_modules: BTreeSet<String> = exp
             .exefs_sha256
             .keys()
             .filter(|k| *k != "rtld" && *k != "main.npdm")
             .cloned()
             .collect();
+        let expected_modules: BTreeSet<String> = if !exp.linked_modules.is_empty() {
+            let declared: BTreeSet<String> = exp.linked_modules.iter().cloned().collect();
+            let unknown: Vec<_> = declared.difference(&all_exefs_modules).cloned().collect();
+            if !unknown.is_empty() {
+                bail!(
+                    "expected manifest `{}` lists linked_modules not present in exefs_sha256: {unknown:?}",
+                    expected_path.display()
+                );
+            }
+            declared
+        } else {
+            all_exefs_modules
+        };
         let manifest_modules: BTreeSet<String> = self.modules.iter().cloned().collect();
 
         if expected_modules != manifest_modules {

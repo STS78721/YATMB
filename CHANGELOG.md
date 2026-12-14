@@ -1,13 +1,33 @@
 # Changelog
 
-## Unreleased
+## SteelTemple YATMB 0.6.0 — Native HDR10, Stereoscopic 3D (SBS / OU / LeiaSR), 6K & 8K, 32:9 & Window Hor+/Vert+ HUD Docking, and Opt-In DLSS 5 Neural Rendering
 
-- **6K (`6144x3456`) and 8K (`7680x4320`) internal resolutions.** The game's memory pool grows from 9 GiB to 22 GiB for them, and to 26 GiB on GPUs with 32 GB of VRAM or more; Yoshi's first level uses 18.7 GiB at 8K.
-- **32:9 super ultrawide, `aspect = window` (Hor+/Vert+), and HUD edge docking (`hud_position = 16:9 | edges`).** Supports `32:9` (`3840x1080`, `5120x1440`, `7680x2160`), arbitrary window aspect ratios with Hor+/Vert+ camera projection (`f_7002424940`), narrow-window UI DPI scaling, UMG edge docking (`f_7000793340`), 16:9 movie aspect preservation, fullscreen `auto` monitor detection, and 8K pixel-count capping.
-- **Native HDR10 output:** Unreal Engine's own ST 2084 output renders into 10-bit window textures and an HDR10 swapchain, so nothing is expanded from SDR. Peak brightness, paper white and interface brightness are sliders in F1 → Display and apply at once.
-- **DLSS 5 Neural Rendering** over the temporal upscaler's output, with the player's own `nvngx_dlssnr.dll` beside the executable (not included).
-- **Native stereoscopic 3D:** side-by-side, over/under and LeiaSR output from two views rendered by Unreal Engine itself, with depth, convergence, interface depth and eye swap in F1 → Display. The interface and the F1 menu are drawn for each eye, and the temporal upscalers keep a separate history per eye. Frame generation and frame warp stay off in 3D.
-- **The upscaler follows a change of output size while the game runs.** The game kept its first network, so the picture was cut off at the right after such a change.
+Major visual and display expansion bringing native Unreal Engine 5 HDR10 output, true dual-view stereoscopic 3D, 6K/8K resolutions, full ultrawide & arbitrary window Hor+/Vert+ projection with HUD edge docking, and opt-in BYO-DLL DLSS 5 Neural Rendering — all keeping clean zero-config defaults (`resolution = original`, `aspect = fit`, `hud_position = 16:9`, `hdr = off`, `dlss5 = off`, `stereo = off`).
+
+### Highlights
+
+- **Native UE5 HDR10 Output (`#30`, by `@victoria4dx`):**
+  - Drives Unreal Engine 5's native ACES ST 2084 / Rec. 2020 HDR renderer directly into 10-bit window textures and a Vulkan HDR10 swapchain (`hdr = on`, off by default), with live **Peak Brightness** (`400–4000 nits`), **Paper White** (`80–500 nits`), and **Interface Brightness** (`80–500 nits`) sliders in F1 → Display and YATMBLauncher.
+  - Colour grading, spatial scalers (FSR 1.0, NIS, MAKO), Optical-Flow FG, Frame Warp, F1 menu overlay, and PNG screenshots all handle PQ / ST 2084 values natively; `hdr_frame_is_pq()` ensures 10-bit temporal targets stay active even at `10000 nits`.
+- **Native Stereoscopic 3D — Side-by-Side, Over/Under & LeiaSR (`#39`, by `@victoria4dx`):**
+  - Renders true dual-eye views natively in Unreal Engine 5 (`stereo = sbs | ou | leia`, off by default), with live **Depth**, **Convergence**, **Interface Depth**, and **Eye Swap** controls in F1 → Display and YATMBLauncher.
+  - **LeiaSR / Acer SpatialLabs:** Interleaves directly via Vulkan–D3D11 shared textures and timeline fences using the display maker's installed runtime (with HDR10 passthrough when HDR is active).
+  - Per-eye temporal upscaler history across **DLSS**, **AMD FSR 4 / 3.1** (including right-eye colour, depth, and motion-vector cropping), and **Intel XeSS**, plus the `nvnDlssNetworkBuilderGetStorageSize` fix so live output-size changes resize the upscaler cleanly without right-edge clipping.
+- **Native 6K (`6144x3456`) & 8K (`7680x4320`) Internal Resolutions (`#31`, by `@victoria4dx`):**
+  - Adds `3456p (6K)` and `4320p (8K)` internal resolution tiers for Unreal Engine 5 (`NS2_RESOLUTION`) and output sizes in F1 → Display and YATMBLauncher.
+  - Dynamically grows the UE5 application pool from 9 GiB to 22 GiB (or 26 GiB on 32 GB+ GPUs via `vk_vram_bytes_early()`) whenever the frame exceeds `3840x2160` pixels.
+- **32:9 Super Ultrawide, `aspect = window` (Hor+/Vert+), and HUD Edge Docking (`#33` by `@victoria4dx`, `#37` by `@simonwjackson`):**
+  - Adds `32:9` Super Ultrawide (`3840x1080`, `5120x1440`, `7680x2160`), fullscreen `auto` monitor-aspect detection before window creation, and an 8K total-pixel cap (`7680x4320`) for wide shapes.
+  - Adds `aspect = window` so arbitrary wide, ultrawide, narrow, or tall windows render natively with unified Hor+ / Vert+ camera projection (`f_7002424940`) across `window`, `21:9`, `32:9`, `16:10`, and `auto` (eliminating 16:9 camera pillarboxing in levels).
+  - Adds **HUD Position** (`hud_position = 16:9 | edges`) in F1 → Graphics and YATMBLauncher: keeps UI crisp on narrow windows via `hud_plan`, optionally docks UMG HUD elements to screen edges/corners (`f_7000793340`) while keeping off-screen hidden counters off-screen, and preserves 16:9 aspect ratio on full-window title movies.
+- **Opt-In BYO-DLL DLSS 5 Neural Rendering (`#32`, by `@victoria4dx`):**
+  - Runs NVIDIA's DLSS 5 Neural Rendering model over temporal upscaler output (`dlss5 = on`, off by default) when the player places their own `nvngx_dlssnr.dll` next to `yatmb.exe`, sharing Streamline's NGX session safely with Style, Model Preset, Intensity, Local Structure, and Local Tone controls. No proprietary DLLs are bundled or downloaded.
+- **Memory-Readability Wraparound Test Suite (`#38`, by `@simonwjackson`):**
+  - Adds `tests/mem_readable_check.{c,py}` validating `plat_mem_readable()` across mapped, unmapped, partially mapped, and `2^64`-wrapping ranges at `-O0` and `-O2`, plus `tests/hud_plan_test.{c,py}` and `tools/hud_plan_render.py`.
+
+### Community Contributors
+
+Huge thanks to **`@victoria4dx`** (`#30`, `#31`, `#32`, `#33`, `#39`) and **`@simonwjackson`** (`#37`, `#38`) for these major display, ultrawide, HDR10, 3D, and testing contributions!
 
 ---
 

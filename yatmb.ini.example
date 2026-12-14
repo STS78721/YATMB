@@ -64,6 +64,8 @@ color_preset = default
 # original = Switch 2 baseline; also supports 720, 900, 1080, 1440, 2160 (4K), 3456 (6K, 6144x3456),
 # 4320 (8K, 7680x4320). 6K and 8K need a lot of memory (tested on a 32 GB graphics card).
 resolution = original
+# render_scale = game (engine default; or 33, 50, 58, 67, 75, 85, 100, 125, 150, 200)
+render_scale = game
 aniso = 16
 # memory = auto (mirror on discrete GPUs, import on UMA/iGPUs)
 memory = auto
