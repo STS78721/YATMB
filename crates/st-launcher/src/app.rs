@@ -1256,6 +1256,18 @@ impl LauncherApp {
                             ],
                         );
                     }
+                    if self.manifest.features.dlss5 {
+                        self.draw_combo_setting(
+                            ui,
+                            "set_dlss5",
+                            "DLSS 5 Neural Rendering",
+                            "dlss5",
+                            &[
+                                ("off", "Off"),
+                                ("on", "On (needs your nvngx_dlssnr.dll)"),
+                            ],
+                        );
+                    }
                     if self.manifest.features.fsr4 {
                         self.draw_combo_setting(
                             ui,

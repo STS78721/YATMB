@@ -41,6 +41,7 @@ Zero Python runtime, zero `.NET` / C# shader translator. All 5 ARM64 modules (`m
 
 ### 🎨 Multi-Vendor Upscaling, Frame Generation & Low Latency
 - **Temporal Super Resolution (UE5 Engine-Native):** **NVIDIA DLSS 4/4.5** (Streamline 2.14.16, Transformer 2 M/L, K & CNN F), **AMD FSR 4 (4.1.2 ML)** & **AMD FSR 3.1 (3.1.6)** across **Windows, Linux & Steam Deck** (FP8 / INT8 / INT8 Lite), and **Intel XeSS 2 (2.0.2)** (Windows Arc XMX + DP4a).
+- **DLSS 5 Neural Rendering (your own DLL):** Put `nvngx_dlssnr.dll` beside `yatmb.exe`, pick DLSS, FSR 3/4 or XeSS as the upscaler and turn it on in F1 → Graphics. The file is not included. Tested with DLSS; FSR 3/4 and XeSS take the same path but are untested.
 - **Spatial Scalers & Render Scale:** **AMD FSR 1.0 (EASU + RCAS)** (clean default), **NVIDIA NIS**, **MAKO Spatial Scaler**, and UE5 native render scale (`r.ScreenPercentage`).
 - **Frame Generation (Tier 1 Hybrid UE5 Depth + Motion Vectors):** **NVIDIA DLSS-G / Multi-Frame Generation (`2×/3×/4×/6×`)** on RTX 40/50, **AMD Native Vulkan FSR Frame Generation (`FSR 4.0.2 ML / 3.1.6` with 3-layer HUD protection)**, **Intel XeSS-FG 3.0 (`libxess_fg.dll`)**, and **Universal GPU Compute Optical-Flow FG (`2×/3×/4×`, GPU-timestamp paced)** across all Vulkan GPUs on Windows and Linux / Steam Deck.
 - **Low Latency:** **NVIDIA Reflex (`Off / On / On + Boost`)**, **AMD Anti-Lag 2 (`Off / On`)**, **Intel XeLL (`Off / On`)**, and opt-in **Frame Warp (Reflex 2 — Experimental, Off by default)** working across NVIDIA, AMD, Intel, and Steam Deck.

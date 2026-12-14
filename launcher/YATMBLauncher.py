@@ -702,6 +702,7 @@ INI_SECTIONS: list[tuple[str, set[str]]] = [
             "fg_mode",
             "perf_overlay",
             "color_preset",
+            "dlss5",
         },
     ),
     ("frame rate", {"fps_limit"}),
@@ -787,6 +788,7 @@ def clean_default_settings() -> dict[str, str]:
         "perf_overlay": "off",
         "aniso": "16",
         "color_preset": "default",
+        "dlss5": "off",
         "pad_layout": "auto",
         "stick_deadzone": "8",
         "volume": "100",
@@ -885,8 +887,8 @@ class YATMBLauncherApp(tk.Tk):
         self.gpu_name = "Checking GPU..."
 
         self.title(f"{APP_TITLE} {self.version} — Yoshi and the Mysterious Book PC")
-        self.geometry("1060x750")
-        self.minsize(940, 690)
+        self.geometry("1060x770")
+        self.minsize(940, 760)
         self.configure(bg=C_BG)
 
         self._icon_photo = None
@@ -1515,7 +1517,9 @@ class YATMBLauncherApp(tk.Tk):
         self._combo_row(left, "Output / Window Size", "output_res",
                         ["1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160"])
         self._combo_row(left, "Window Mode", "fullscreen", ["0", "1"], hint="0 = Windowed, 1 = Fullscreen")
-        self._combo_row(left, "Upscaler", "upscaler", ["fsr", "bilinear", "off", "smrs"])
+        self._combo_row(left, "Upscaler", "upscaler", ["fsr", "dlss", "bilinear", "off", "smrs"])
+        self._combo_row(left, "DLSS 5 Neural Rendering", "dlss5", ["off", "on"],
+                        hint="Needs upscaler = dlss and your own nvngx_dlssnr.dll beside yatmb.exe")
         self._combo_row(left, "FSR Sharpness (0-100)", "sharpness", ["0", "40", "60", "80", "90", "100"])
         self._combo_row(left, "V-Sync / Present", "vk_present", ["mailbox", "fifo", "immediate"])
 

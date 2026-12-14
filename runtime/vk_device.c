@@ -12,6 +12,7 @@
 #include "host.h"
 #include "vk.h"
 #include "vk_dlss.h"
+#include "vk_dlssnr.h"
 #include "vk_framewarp.h"
 #include "vk_fsr4.h"
 #include "vk_fsr_fg.h"
@@ -557,6 +558,7 @@ static int create_device(void) {
                                               .queueFamilyIndex = g_vk.compute_family, .queueCount = comp_qcount,
                                               .pQueuePriorities = prios};
     }
+    vk_dlssnr_pre_device(g_vk.props.vendorID, ep, ne, ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext));
     uint32_t sl_queues = 0;
     vk_fsr4_pre_device(ep, ne, ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext));
     vk_xess_pre_device(g_vk.instance, g_vk.phys, ep, ne, ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext));
@@ -738,6 +740,7 @@ static void destroy_all(void) {
     if (g_vk.device) vk_xefg_shutdown(&g_vk);
     if (g_vk.device) vk_fsr4_shutdown(&g_vk);
     if (g_vk.device) vk_xess_shutdown(&g_vk);
+    if (g_vk.device) vk_dlssnr_shutdown(&g_vk);
     if (g_vk.device) vk_dlss_shutdown(&g_vk);
     if (g_vk.device) vk_clear_shutdown(g_vk.device);
     if (g_vk.device) vk_astc_release();

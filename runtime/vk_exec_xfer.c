@@ -46,6 +46,7 @@
 #include "tex.h"
 #include "vk.h"
 #include "vk_dlss.h"
+#include "vk_dlssnr.h"
 #include "vk_exec.h"
 #include "vk_fsr4.h"
 #include "vk_fsr_fg.h"
@@ -875,6 +876,7 @@ static void eval_dlss(VkExec *ex, const p_eval_dlss *p) {
         vk_dlss_tag_fg_nvn2(ex->cb, p, ex->fence);
     }
     if (ran) {
+        vk_dlssnr_eval_nvn2(ex->cb, p, ex->fence);
         ex->dirty = VK_EXEC_DIRTY_ALL;
         ex->recorded++;
         return;
