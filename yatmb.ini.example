@@ -1,6 +1,6 @@
 # Yoshi and the Mysterious Book PC (SteelTemple YATMB) — example / safe defaults
 # Hardware-agnostic baseline. Do not ship a personal yatmb.ini in releases.
-# Players can raise internal resolution (720p/900p/1080p/1440p/2160p), fullscreen,
+# Players can raise internal resolution (720p/900p/1080p/1440p/2160p/6K/8K), fullscreen,
 # upscaling, and visual preferences in-game (F1) or in YATMBLauncher after install.
 
 [paths]
@@ -40,7 +40,8 @@ perf_overlay = off
 color_preset = default
 
 [graphics]
-# original = Switch 2 baseline; also supports 720, 900, 1080, 1440, 2160 (native 4K)
+# original = Switch 2 baseline; also supports 720, 900, 1080, 1440, 2160 (4K), 3456 (6K, 6144x3456),
+# 4320 (8K, 7680x4320). 6K and 8K need a lot of memory (tested on a 32 GB graphics card).
 resolution = original
 aniso = 16
 # memory = auto (mirror on discrete GPUs, import on UMA/iGPUs)

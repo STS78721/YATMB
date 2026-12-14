@@ -802,7 +802,9 @@ impl LauncherApp {
                         ("1080", "1080p (Full HD)"),
                         ("1440", "1440p (QHD)"),
                         ("2160", "2160p (Native 4K)"),
-                    ],
+                        ("3456", "3456p (Native 6K)"),
+                        ("4320", "4320p (Native 8K)"),
+                    ][..if self.manifest.features.hires { 8 } else { 6 }],
                 );
                 ui.add_space(8.0);
                 ui.separator();
@@ -1103,7 +1105,9 @@ impl LauncherApp {
                             ("1080", "1080p"),
                             ("1440", "1440p"),
                             ("2160", "2160p (4K)"),
-                        ],
+                            ("3456", "3456p (6K)"),
+                            ("4320", "4320p (8K)"),
+                        ][..if self.manifest.features.hires { 8 } else { 6 }],
                     );
                     self.draw_combo_setting(
                         ui,
@@ -1119,6 +1123,8 @@ impl LauncherApp {
                             ("2560x1440", "2560x1440 (1440p)"),
                             ("3440x1440", "3440x1440 (21:9 UW)"),
                             ("3840x2160", "3840x2160 (4K)"),
+                            ("6144x3456", "6144x3456 (6K)"),
+                            ("7680x4320", "7680x4320 (8K)"),
                         ],
                     );
                     self.draw_combo_setting(

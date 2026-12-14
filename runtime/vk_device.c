@@ -179,6 +179,35 @@ static int name_has(const char *s, const char *sub) {
     return 0;
 }
 
+// Video memory of the GPU the game will most likely run on, before the renderer exists: the one TOTK_GPU_INDEX or
+// TOTK_GPU_NAME picks, else the largest of the discrete GPUs. 0 when there is none. An instance of its own answers it.
+uint64_t vk_vram_bytes_early(void) {
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1};
+    VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+    VkInstance inst;
+    if (vkCreateInstance(&ci, NULL, &inst) != VK_SUCCESS) return 0;
+    VkPhysicalDevice pd[16];
+    uint32_t n = 16;
+    if (vkEnumeratePhysicalDevices(inst, &n, pd) < 0) n = 0;   // VK_INCOMPLETE keeps the first 16
+    const char *e = cfg_get("TOTK_GPU_INDEX"), *name = cfg_get("TOTK_GPU_NAME");
+    int want = e && *e ? atoi(e) : -1;
+    uint64_t best = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        VkPhysicalDeviceProperties p;
+        VkPhysicalDeviceMemoryProperties m;
+        vkGetPhysicalDeviceProperties(pd[i], &p);
+        if (p.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) continue;
+        if (want >= 0 && (int)i != want) continue;
+        if (name && *name && !name_has(p.deviceName, name)) continue;
+        vkGetPhysicalDeviceMemoryProperties(pd[i], &m);
+        for (uint32_t h = 0; h < m.memoryHeapCount; h++)
+            if ((m.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && m.memoryHeaps[h].size > best)
+                best = m.memoryHeaps[h].size;
+    }
+    vkDestroyInstance(inst, NULL);
+    return best;
+}
+
 // First discrete GPU with Vulkan 1.3, the required extensions and a graphics+present queue; TOTK_GPU_INDEX (index) or
 // TOTK_GPU_NAME (case-insensitive part of the name) overrides.
 static int pick_device(void) {

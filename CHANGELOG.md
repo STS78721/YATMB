@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **6K (`6144x3456`) and 8K (`7680x4320`) internal resolutions.** The game's memory pool grows from 9 GiB to 22 GiB for them, and to 26 GiB on GPUs with 32 GB of VRAM or more; Yoshi's first level uses 18.7 GiB at 8K.
+
+---
+
 ## SteelTemple YATMB 0.5.0 — Tier 1 UE5 Hybrid Frame Generation, All-Vendor FG/Low-Latency Parity, FSR 3.1 Crash Fix & 4–6 GB VRAM Guard
 
 Major graphics, stability, and hardware-compatibility release fixing all reported `0.4.0` gameplay issues (`#27`, `#28`, `#29`) and bringing *Yoshi and the Mysterious Book* to complete all-vendor Tier 1 Hybrid Frame Generation parity.

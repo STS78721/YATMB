@@ -1257,7 +1257,7 @@ class YATMBLauncherApp(tk.Tk):
         c2.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
         notes = [
             ("Zero-Config Baseline", "Starts cleanly at 1920x1080 Windowed, Original internal, Storybook Meadow F1 menu, Aniso 16x, Frame Gen Off, 60 FPS."),
-            ("Native 720p–4K & Locked 60 FPS", "Supports Original, 720p, 900p, 1080p, 1440p, and native 4K (2160p) with linear UI scaling. Pick it here or in-game (F1)."),
+            ("Native 720p–8K & 60 FPS", "Supports Original, 720p, 900p, 1080p, 1440p, 4K (2160p), 6K (3456p) and 8K (4320p) with linear UI scaling. Pick it here or in-game (F1)."),
             ("No Personal Settings Bundled", "Your yatmb.ini and saves stay strictly local on your PC; updates never overwrite them."),
             ("Controls", "Supports Xbox, DualSense, Nintendo Switch / Switch 2 Pro controllers, plus Keyboard."),
         ]
@@ -1510,10 +1510,10 @@ class YATMBLauncherApp(tk.Tk):
 
         left = self._card(cols, "DISPLAY & RESOLUTION")
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 7))
-        self._combo_row(left, "Internal Resolution", "resolution", ["original", "720", "900", "1080", "1440", "2160"],
-                        hint="original = console tier. 1080 / 1440 / 2160 (4K) lock native UE5 resolution with crisp UI scaling.")
+        self._combo_row(left, "Internal Resolution", "resolution", ["original", "720", "900", "1080", "1440", "2160", "3456", "4320"],
+                        hint="original = console tier. 1080 / 1440 / 2160 (4K) / 3456 (6K) / 4320 (8K) lock native UE5 resolution with crisp UI scaling.")
         self._combo_row(left, "Output / Window Size", "output_res",
-                        ["1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160"])
+                        ["1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160", "6144x3456", "7680x4320"])
         self._combo_row(left, "Window Mode", "fullscreen", ["0", "1"], hint="0 = Windowed, 1 = Fullscreen")
         self._combo_row(left, "Upscaler", "upscaler", ["fsr", "bilinear", "off", "smrs"])
         self._combo_row(left, "FSR Sharpness (0-100)", "sharpness", ["0", "40", "60", "80", "90", "100"])

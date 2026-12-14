@@ -483,7 +483,7 @@ static void list_gpus(VkInstance inst) {
 
 // Window sizes: the common 16:9 sizes that fit the monitor, the 1920x1080 default and the current size.
 static const int kSizes[][2] = {{1280, 720}, {1366, 768}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3200, 1800},
-                                {3840, 2160}};
+                                {3840, 2160}, {6144, 3456}, {7680, 4320}};
 enum { MAX_SIZES = sizeof kSizes / sizeof *kSizes + 1 };
 
 static void row_window_size(void) {
@@ -702,9 +702,11 @@ static const char *fg_status_note(void) {
 static void tab_graphics(float scale) {
     opt_begin("##graphics", scale);
     {
-        static const char *const vals[] = {"original", "720", "900", "1080", "1440", "2160"};
-        const char *names[] = {menu_text(UI_MENU_RESOLUTION_ORIGINAL), "720p", "900p", "1080p", "1440p", "2160p (4K)"};
-        opt_choice_list("NS2_RESOLUTION", UI_MENU_RESOLUTION, vals, names, 6, UI_MENU_RESOLUTION_DESC);
+        static const char *const vals[] = {"original", "720", "900", "1080", "1440", "2160", "3456", "4320"};
+        const char *names[] = {menu_text(UI_MENU_RESOLUTION_ORIGINAL), "720p", "900p", "1080p", "1440p", "2160p (4K)",
+                               "3456p (6K)", "4320p (8K)"};
+        int n = game_profile_has(GAME_QUIRK_UE5_CVAR_RES) ? 8 : 6;   // the other engines' hooks end at 2160 lines
+        opt_choice_list("NS2_RESOLUTION", UI_MENU_RESOLUTION, vals, names, n, UI_MENU_RESOLUTION_DESC);
     }
     {
         static const char *const asp_vals[] = {"fit", "auto", "16:9", "21:9", "16:10", "stretch"};
