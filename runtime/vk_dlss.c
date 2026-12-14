@@ -19,6 +19,7 @@
 #include "vk_dlss.h"
 #include "vk_fsr_fg.h"
 #include "vk_xefg.h"
+#include "stereo.h"
 
 static struct {
     int wanted_sr, wanted_fg, started, ok;
@@ -29,6 +30,7 @@ static struct {
     uint32_t fg_set;          // last frames sent to sl_shim_fg_set (~0u = never)
     uint32_t last_in_w, last_in_h, last_out_w, last_out_h;
     uint64_t eval_frames, last_eval_frame, nvn2_last_frame;
+    uint64_t view_last_frame[2];   // the last frame each of eval_dlss_view's views was upscaled in
     volatile int nvn2_ever;
     volatile uint32_t nvn2_last_fid;
     volatile uint64_t fg_tagged_fid;
@@ -220,7 +222,8 @@ int vk_dlssg_reflex(void) { return (D.have & SL_SHIM_REFLEX) != 0; }
 uint32_t vk_dlssg_max_mult(void) { return (D.have & SL_SHIM_FG) ? (D.fg_max ? D.fg_max + 1 : 2) : 0; }
 
 uint32_t vk_dlssg_frames(void) {
-    if (!(D.have & SL_SHIM_FG) || !vk_dlssg_wanted()) return 0;
+    // Not in 3D: it reads one view's depth and motion for the whole picture, which holds two.
+    if (!(D.have & SL_SHIM_FG) || !vk_dlssg_wanted() || stereo_active()) return 0;
     const char *ms = cfg_value("TOTK_FG_MULT");
     int m = (ms && *ms) ? atoi(ms) : 2;
     if (m < 2) m = 2;
@@ -460,11 +463,20 @@ int vk_dlss_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
         vk_present_drain();
     }
     uint64_t cur_frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
-    if (D.nvn2_last_frame == cur_frame) return 0;   // secondary pass in same game frame: blit fallback keeps common consts clean
+    int view = eval_dlss_view(p);
+    if (D.view_last_frame[view] == cur_frame) return 0;   // secondary pass in same game frame: blit fallback keeps common consts clean
+    if (!view && D.view_last_frame[1] && cur_frame > D.view_last_frame[1] + 120) {   // 3D was turned off
+        vk_queue_lock();
+        vkDeviceWaitIdle(c->device);
+        vk_queue_unlock();
+        sl_shim_free_view(1);
+        D.view_last_frame[1] = 0;
+    }
     uint32_t fidx = (uint32_t)vk_reflex_current_present_id();
     if (!fidx) fidx = (uint32_t)cur_frame;
     if (!fidx) fidx = 1;
-    if (fidx <= (uint32_t)D.last_eval_frame) fidx = (uint32_t)D.last_eval_frame + 1;
+    if (view && D.nvn2_last_frame == cur_frame) fidx = (uint32_t)D.last_eval_frame;   // the second eye of the same frame
+    else if (fidx <= (uint32_t)D.last_eval_frame) fidx = (uint32_t)D.last_eval_frame + 1;
 
     EvalViews *ev = calloc(1, sizeof *ev);
     if (!ev) return 0;
@@ -541,7 +553,16 @@ int vk_dlss_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     f.near_plane = 0.1f; f.far_plane = 10000.0f;
     f.fov = 1.0471975f; f.aspect = (float)out_w / (float)out_h;
     f.color_in = (SlShimImage){in_i.image, in_v, in_i.format, in_i.width, in_i.height, in_i.usage};
-    f.color_out = (SlShimImage){dst_img, dst_v, out_i.format, out_w, out_h, dst_usage};
+    f.viewport = (uint32_t)view;
+    f.color_x = p->in_x; f.color_y = p->in_y;
+    f.depth_x = p->depth_x; f.depth_y = p->depth_y;
+    f.mv_x = p->mv_x; f.mv_y = p->mv_y;
+    if (use_scratch) {
+        f.color_out = (SlShimImage){dst_img, dst_v, out_i.format, out_w, out_h, dst_usage};
+    } else {
+        f.color_out = (SlShimImage){dst_img, dst_v, out_i.format, out_i.width, out_i.height, dst_usage};
+        f.out_x = p->out_x; f.out_y = p->out_y;
+    }
     f.depth = (SlShimImage){dep_i.image, dep_v, dep_i.format, dep_i.width, dep_i.height, dep_i.usage};
     f.mvec = (SlShimImage){mv_i.image, mv_v, mv_i.format, mv_i.width, mv_i.height, mv_i.usage};
     f.fg = (vk_dlssg_frames() > 0 && !menu_is_open()) ? 1 : 0;
@@ -571,12 +592,13 @@ int vk_dlss_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
         D.last_out_w = out_w; D.last_out_h = out_h;
         D.eval_frames++;
         D.last_eval_frame = fidx;
-        D.nvn2_last_frame = cur_frame;
+        D.nvn2_last_frame = D.view_last_frame[view] = cur_frame;
         __atomic_store_n(&D.nvn2_last_fid, fidx, __ATOMIC_RELEASE);
         if (f.fg) __atomic_store_n(&D.fg_tagged_fid, fidx, __ATOMIC_RELEASE);
-        if (D.eval_frames == 1 || (D.eval_frames % 600) == 0) {
-            rt_log("dlss: NVIDIA Streamline DLSS active (%ux%u -> %ux%u, fmt=%d, invZ=%d, frames=%llu)",
-                   in_w, in_h, out_w, out_h, (int)in_i.format, f.depth_inverted, (unsigned long long)D.eval_frames);
+        static int said[2];
+        if (!said[view]++ || (D.eval_frames % 600) == 0) {
+            rt_log("dlss: NVIDIA Streamline DLSS active (view %d at %u,%u, %ux%u -> %ux%u, fmt=%d, invZ=%d, frames=%llu)",
+                   view, p->in_x, p->in_y, in_w, in_h, out_w, out_h, (int)in_i.format, f.depth_inverted, (unsigned long long)D.eval_frames);
         }
     }
     return ok;
@@ -632,6 +654,8 @@ int vk_dlss_tag_fg_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence
     f.fov = 1.0471975f; f.aspect = (float)out_w / (float)out_h;
     f.depth = (SlShimImage){dep_i.image, dep_v, dep_i.format, dep_i.width, dep_i.height, dep_i.usage};
     f.mvec = (SlShimImage){mv_i.image, mv_v, mv_i.format, mv_i.width, mv_i.height, mv_i.usage};
+    f.depth_x = p->depth_x; f.depth_y = p->depth_y;
+    f.mv_x = p->mv_x; f.mv_y = p->mv_y;
     f.fg = 1;
     rec_drain();
     int ok = sl_shim_tag_fg_nvn2(cb, &f);

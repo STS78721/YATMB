@@ -25,6 +25,8 @@
 #include "gfx_wsys.h"
 #include "nvn_api.h"
 #include "ui/menu.h"
+#include "stereo.h"
+#include "stereo_leia.h"
 #include "vk.h"
 #include "vk_dlss.h"
 #include "vk_fg.h"
@@ -115,6 +117,7 @@ static VkImageView g_sc_view[MAX_IMAGES];   // colour attachment views for the m
 static VkSemaphore g_render_done[MAX_IMAGES];
 static VkCommandPool g_pool;
 static VkCommandBuffer g_cb[FRAMES];
+static VkCommandBuffer g_cb_woven[FRAMES];   // what follows the weaving of a frame on a LeiaSR display
 static VkFence g_fence[FRAMES];
 static VkSemaphore g_acquire[FRAMES];
 // The perf line's present figure (perf_present_gpu): the blit, colour adjustment, upscaler and overlay go to the queue
@@ -306,8 +309,8 @@ static void window_settings_live(void) {
     xell_apply_locked();
     if (started) {
         int want_dlssg = vk_dlssg_frames() > 0;
-        int want_fsr_fg = !want_dlssg && vk_fsr_fg_wanted() && vk_fsr_fg_available();
-        int want_xefg = !want_dlssg && !want_fsr_fg && vk_xefg_wanted();
+        int want_fsr_fg = !want_dlssg && !stereo_active() && vk_fsr_fg_wanted() && vk_fsr_fg_available();
+        int want_xefg = !want_dlssg && !want_fsr_fg && !stereo_active() && vk_xefg_wanted();
         if (want_dlssg != g_sc_dlssg || want_fsr_fg != g_sc_is_fsr_fg || want_xefg != g_xefg_mode)
             plat_xchg32(&g_dirty, 1);
     }
@@ -548,8 +551,8 @@ static void xell_apply_locked(void) {
     if (!c) return;
     const char *xv = cfg_value("NS2_XELL");
     int want_dlssg = vk_dlssg_frames() > 0;
-    int want_fsr_fg = !want_dlssg && vk_fsr_fg_wanted() && vk_fsr_fg_available();
-    int want_xefg = !want_dlssg && !want_fsr_fg && vk_xefg_wanted();
+    int want_fsr_fg = !want_dlssg && !stereo_active() && vk_fsr_fg_wanted() && vk_fsr_fg_available();
+    int want_xefg = !want_dlssg && !want_fsr_fg && !stereo_active() && vk_xefg_wanted();
     int want = (xv && (!strcmp(xv, "on") || !strcmp(xv, "1") || !strcmp(xv, "boost"))) ||
                vk_xefg_active() || want_xefg;
     // Leave minimumIntervalUs=0 so XeLL performs pure low-latency queue pacing without fighting DXGI Present(1,0)
@@ -564,7 +567,8 @@ static char g_fg_logged[160];
 static void fg_apply_locked(void) {
     VkCtx *c = vk_ctx();
     if (!c) return;
-    const char *mode = cfg_value("NS2_FG_MODE");
+    // Not in 3D: every kind would blend the two eyes' pictures where they meet, or read one eye's motion for both.
+    const char *mode = stereo_active() ? "off" : cfg_value("NS2_FG_MODE");
     const char *mult_s = cfg_value("NS2_FG_MULT");
     int prev_mult = __atomic_load_n(&g_fg_mult, __ATOMIC_RELAXED);
     if (!mode || !*mode || !strcmp(mode, "off")) {
@@ -676,8 +680,8 @@ static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
                           : !strcmp(e, "immediate") ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
     int fg_mult = vk_fg_active_multiplier();
     uint32_t dg = vk_dlssg_frames();
-    int native_fsr_fg = !dg && vk_fsr_fg_wanted() && vk_fsr_fg_available();
-    int native_xefg = !dg && !native_fsr_fg && vk_xefg_wanted();
+    int native_fsr_fg = !dg && !stereo_active() && vk_fsr_fg_wanted() && vk_fsr_fg_available();
+    int native_xefg = !dg && !native_fsr_fg && !stereo_active() && vk_xefg_wanted();
     if (dg > 0 && want == VK_PRESENT_MODE_MAILBOX_KHR) {
         // Streamline DLSS-G on Vulkan: MAILBOX (Fast Sync) paces generated frames unevenly and tears
         // once output hits or exceeds the monitor refresh ceiling; use tear-free FIFO (V-Sync / VRR)
@@ -828,8 +832,8 @@ static int create_swapchain(void) {
     wsys_client_size(&cw, &ch);
 
     int dlssg = vk_dlssg_frames() > 0;
-    int want_fsr_fg = !dlssg && vk_fsr_fg_wanted() && vk_fsr_fg_available();
-    int want_xefg = !dlssg && !want_fsr_fg && vk_xefg_wanted();
+    int want_fsr_fg = !dlssg && !stereo_active() && vk_fsr_fg_wanted() && vk_fsr_fg_available();
+    int want_xefg = !dlssg && !want_fsr_fg && !stereo_active() && vk_xefg_wanted();
 
     // Mutually exclusive swapchain owner #3: Intel XeSS-FG Vulkan->DX12 bridge (DXGI owns HWND cleanly).
     if (want_xefg) {
@@ -1281,6 +1285,14 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     int overlay = dst_view &&
                   menu_overlay_frame(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), &mt, &menu_shot);
     int cap = (g_capture || menu_shot) && ensure_capture_buffer();
+    // A LeiaSR display: made ready as soon as it is chosen, which is what the engine waits for to draw two eyes
+    int leia = 0;
+    if (stereo_leia_chosen()) {
+        leia = leia_begin(c, wsys_native_hwnd(), g_sc_ext.width, g_sc_ext.height, 0) && stereo_active() &&
+               !g_xefg_mode && !g_sc_is_fsr_fg;
+    } else {
+        leia_end();
+    }
     int thumb = g_th_n && ensure_thumbs();
 
     VkCommandBuffer cb = g_cb[slot];
@@ -1335,11 +1347,15 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     // 2) Spatial upscalers (FSR 1.0, NIS, MAKO, Bilinear, Off)
     const char *cfg_upscaler = cfg_value("NS2_UPSCALER");
     uint32_t pres_fid = (uint32_t)(explicit_pid ? explicit_pid : __atomic_load_n(&g_reflex_present_id, __ATOMIC_RELAXED));
-    int upscaler_done = vk_temporal_present(cb, psrc,
+    // In 3D every eye's half of the window gets its own bars. Where they would lie between the two pictures, those are
+    // placed one at a time, by plain filtering.
+    const int eyes_ou = stereo_over_under(), eyes_apart = stereo_active() && to[eyes_ou ? 1 : 0] > 0;
+    int upscaler_done = !eyes_apart && vk_temporal_present(cb, psrc,
                                             general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                             pfmt, prect, dst, to, g_sc_ext.width, g_sc_ext.height, pres_fid,
                                             menu_is_open());
-    if (!upscaler_done && general &&
+    if (eyes_apart) {
+    } else if (!upscaler_done && general &&
         (!strcmp(cfg_upscaler, "smrs") || !strcmp(cfg_upscaler, "fsr") || !strcmp(cfg_upscaler, "dlss") ||
          !strcmp(cfg_upscaler, "fsr4") || !strcmp(cfg_upscaler, "fsr3") || !strcmp(cfg_upscaler, "xess"))) {
         upscaler_done = vk_fsr_record(cb, slot, psrc, pfmt, graded ? cw : w, graded ? ch : h, prect, dst, to);
@@ -1353,19 +1369,29 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         if (general)   // a GENERAL source (vk_texture.c images): earlier submissions' writes become visible to the blit here
             sync_barrier(cb, psrc, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                          VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-        VkImageBlit region = {
-            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .srcOffsets = {{prect[0], prect[1], 0}, {prect[0] + cw, prect[1] + ch, 1}},
-            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{to[0], to[1], 0}, {to[0] + to[2], to[1] + to[3], 1}}};
+        VkImageBlit region[2];
+        for (int e = 0; e <= eyes_apart; e++) {
+            int s[4] = {prect[0], prect[1], cw, ch}, d[4] = {to[0], to[1], to[2], to[3]};
+            if (eyes_apart) {
+                const int a = eyes_ou ? 1 : 0, window = (int)(eyes_ou ? g_sc_ext.height : g_sc_ext.width);
+                s[a + 2] /= 2, s[a] += e * s[a + 2];
+                d[a] = d[a] / 2 + e * (window / 2), d[a + 2] /= 2;
+            }
+            region[e] = (VkImageBlit){
+                .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                .srcOffsets = {{s[0], s[1], 0}, {s[0] + s[2], s[1] + s[3], 1}},
+                .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                .dstOffsets = {{d[0], d[1], 0}, {d[0] + d[2], d[1] + d[3], 1}}};
+        }
         VkFilter filt = (!strcmp(cfg_upscaler, "off") && cw == to[2] && ch == to[3]) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
         vkCmdBlitImage(cb, psrc, general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, filt);
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1 + eyes_apart, region, filt);
         if (general)   // later submissions that write the source wait for the blit's read
             sync_barrier(cb, psrc, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
     }
     // Pure-Vulkan Reflex 2-style Frame Warp (Experimental, strictly opt-in): runs before ImGui so menus stay pixel-locked.
-    if (!menu_is_open())
+    if (!menu_is_open() && !stereo_active())
         vk_framewarp_apply(cb, dst, g_sc_fmt, g_sc_ext.width, g_sc_ext.height, crumb, slot);
     // last: the image's layout, and the stage and access of its last write, as each step leaves it
     VkImageLayout last = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -1411,6 +1437,36 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         last = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         last_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
         last_write = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    }
+    VkSemaphore leia_sem = VK_NULL_HANDLE;
+    uint64_t leia_val = 0;
+    if (leia) {   // ends this command buffer, has the picture woven and goes on in a second one
+        sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, last_stage, last_write,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        VkSemaphoreSubmitInfo lw = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_acquire[slot],
+                                    .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+        VkSemaphoreSubmitInfo ls = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                                    .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+        leia_record_in(cb, dst, &ls.semaphore, &ls.value);
+        vkEndCommandBuffer(cb);
+        VkCommandBufferSubmitInfo lc = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb};
+        VkSubmitInfo2 lsi = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = 1, .pWaitSemaphoreInfos = &lw,
+                             .commandBufferInfoCount = 1, .pCommandBufferInfos = &lc, .signalSemaphoreInfoCount = 1,
+                             .pSignalSemaphoreInfos = &ls};
+        vk_queue_lock();
+        VkResult lr = vkQueueSubmit2(c->gfx_queue, 1, &lsi, VK_NULL_HANDLE);
+        vk_queue_unlock();
+        vk_device_fault_report(lr);
+        leia_weave(&leia_sem, &leia_val);
+        cb = g_cb_woven[slot];
+        vkResetCommandBuffer(cb, 0);
+        vkBeginCommandBuffer(cb, &bi);
+        sync_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        leia_record_out(cb, dst);
+        last = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        last_write = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     }
     if (cap) {
         sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, last_stage, last_write,
@@ -1463,6 +1519,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     } else {
         waits[nw++] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_acquire[slot],
                                               .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+        if (leia) waits[0].semaphore = leia_sem, waits[0].value = leia_val;   // the first half waited for the image
         if (g_sc_dlssg) {
             VkSemaphore isem = VK_NULL_HANDLE;
             uint64_t ival = 0;
@@ -1710,6 +1767,7 @@ void gfx_window_release_vk(void) {
         vk_xefg_destroy_swapchain(c);
         g_xefg_mode = 0;
         menu_vk_release();
+        leia_release(c);
         vk_framewarp_release();
         vk_fg_release();
         vk_upscale_release();
@@ -1758,6 +1816,7 @@ void gfx_window_start(void) {
         VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool,
                                           .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = FRAMES};
         vkAllocateCommandBuffers(c->device, &ai, g_cb);
+        vkAllocateCommandBuffers(c->device, &ai, g_cb_woven);
         VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
         VkSemaphoreCreateInfo semi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         for (int i = 0; i < FRAMES; i++) {

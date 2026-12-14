@@ -702,6 +702,11 @@ INI_SECTIONS: list[tuple[str, set[str]]] = [
             "fg_mode",
             "perf_overlay",
             "color_preset",
+            "stereo",
+            "stereo_depth",
+            "stereo_convergence",
+            "stereo_ui_depth",
+            "stereo_swap",
         },
     ),
     ("frame rate", {"fps_limit"}),
@@ -787,6 +792,11 @@ def clean_default_settings() -> dict[str, str]:
         "perf_overlay": "off",
         "aniso": "16",
         "color_preset": "default",
+        "stereo": "off",
+        "stereo_depth": "40",
+        "stereo_convergence": "100",
+        "stereo_ui_depth": "0",
+        "stereo_swap": "0",
         "pad_layout": "auto",
         "stick_deadzone": "8",
         "volume": "100",
@@ -1525,6 +1535,10 @@ class YATMBLauncherApp(tk.Tk):
         self._combo_row(right, "FPS Limit", "fps_limit", ["60", "120", "144", "30"])
         self._combo_row(right, "Color Preset", "color_preset", ["default", "vivid", "clarity"])
         self._combo_row(right, "Perf Overlay", "perf_overlay", ["off", "fps", "full"])
+        self._combo_row(right, "Stereoscopic 3D", "stereo", ["off", "sbs", "ou", "leia"],
+                        hint="sbs = side by side, ou = over/under, leia = LeiaSR / SpatialLabs display")
+        self._combo_row(right, "3D Depth (0-100)", "stereo_depth", ["20", "40", "60", "80", "100"])
+        self._combo_row(right, "3D Convergence (%)", "stereo_convergence", ["50", "75", "100", "150", "200"])
         self._combo_row(right, "Anisotropic Filtering", "aniso", ["game", "2", "4", "8", "16"])
         self._combo_row(right, "Controller Button Layout", "pad_layout", ["auto", "nintendo", "xbox", "xbox_prompts"])
         self._combo_row(

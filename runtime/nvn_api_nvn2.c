@@ -418,8 +418,14 @@ NVN_API(nvnDlssNetworkBuilderGetOptimalSettings) {
     dlss_write_u32(c, 6, max_h);
     ret_x(c, 1);
 }
-NVN_API(nvnDlssNetworkBuilderGetStorageSize) { (void)c; ret_x(c, 4096ull); }
-NVN_API(nvnDlssNetworkBuilderGetMemorySize) { dlss_builder_t *b = dlss_builder_of(arg_p(c, 0), 0); ret_x(c, (b && b->size) ? b->size : 4096ull); }
+// A network's memory holds nothing here, but its size has to differ between networks as on the console: Unreal Engine's
+// plugin takes an equal size for an equal network and goes on with the old one, at the old output size.
+static uint64_t dlss_storage_size(const dlss_builder_t *b) {
+    if (!b) return 4096;
+    return 4096 + 16ull * (b->out_w * 31ull + b->out_h * 17ull) + 4096ull * ((b->method & 7) * 8 + (b->flags & 0xff));
+}
+NVN_API(nvnDlssNetworkBuilderGetStorageSize) { ret_x(c, dlss_storage_size(dlss_builder_of(arg_p(c, 0), 0))); }
+NVN_API(nvnDlssNetworkBuilderGetMemorySize) { dlss_builder_t *b = dlss_builder_of(arg_p(c, 0), 0); ret_x(c, (b && b->size) ? b->size : dlss_storage_size(b)); }
 NVN_API(nvnDlssNetworkBuilderSetStorage) {
     dlss_builder_t *b = dlss_builder_of(arg_p(c, 0), 0);
     if (b) { b->mem = arg_p(c, 1); b->size = arg_x(c, 2); }
@@ -542,6 +548,7 @@ NVN_API(nvnCommandBufferEvaluateDlss) {
                       p->depth.tex, p->motion_vecs.tex,
                       p->exposure.tex, p->bias_mask.tex,
                       p->in_color_x, p->in_color_y, p->in_w, p->in_h,
+                      p->depth_x, p->depth_y, p->mv_x, p->mv_y,
                       p->out_x, p->out_y, n ? n->out_w : 0, n ? n->out_h : 0,
                       n ? n->flags : 0, p->jitter_x, p->jitter_y,
                       p->mv_scale_x, p->mv_scale_y, p->pre_exposure, p->history_reset);

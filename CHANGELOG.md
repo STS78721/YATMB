@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Native stereoscopic 3D:** side-by-side, over/under and LeiaSR output from two views rendered by Unreal Engine itself, with depth, convergence, interface depth and eye swap in F1 → Display. The interface and the F1 menu are drawn for each eye, and the temporal upscalers keep a separate history per eye. Frame generation and frame warp stay off in 3D.
+- **The upscaler follows a change of output size while the game runs.** The game kept its first network, so the picture was cut off at the right after such a change.
+
 ## SteelTemple YATMB 0.5.1 — Direct-`.nup` Zstd Shader Prewarming Fix (#36), Cutscene Decode & Runtime Hardening
 
 Targeted stability & tooling patch fixing direct-`.nup` shader prewarming and hardening runtime memory/sampler/video paths across Windows, Linux, and Steam Deck.

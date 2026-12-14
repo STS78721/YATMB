@@ -20,6 +20,7 @@ enum {
     GAME_QUIRK_GRAPHICS_SCALE_ZERO = 1u << 7, // nn::oe::GetCurrentGraphicsScale: 0 is full quality (1.0x), 2 is throttled
     GAME_QUIRK_UE5_CVAR_RES     = 1u << 8, // Drive NS2_RESOLUTION via UE5 console variables (r.SetRes, DynamicRes, ScreenPercentage)
     GAME_QUIRK_UE5_NO_HANG_DETECTOR = 1u << 9, // Disable UE5 FThreadHeartBeat watchdog (prevents 25s false kills during PC shader compile)
+    GAME_QUIRK_UE5_STEREO       = 1u << 11, // Render two eyes with the engine's stereo device for NS2_STEREO (stereo.c)
 };
 
 typedef struct {

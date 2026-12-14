@@ -39,6 +39,8 @@ static int g_font_bad;
 extern "C" {
 #include "cfg.h"
 #include "game_profile.h"
+#include "stereo.h"
+#include "stereo_leia.h"
 #include "input.h"
 #include "input_map.h"
 #include "perfmon.h"
@@ -139,6 +141,15 @@ extern "C" void menu_event_mouse_button(int button, int down) { push({EV_BUTTON,
 extern "C" void menu_event_wheel(float dx, float dy) { push({EV_WHEEL, 0, 0, dx, dy}); }
 extern "C" void menu_event_focus(int focused) { push({EV_FOCUS, focused, 0, 0, 0}); }
 
+// In 3D the menu is drawn once for each eye, squeezed like the game's picture. 0: not in 3D, 1: side by side, 2: over/under
+static int eyes_split() { return !stereo_active() ? 0 : stereo_over_under() ? 2 : 1; }
+
+// The coordinate that is halved; null where the mouse already points at the whole picture (2D, a LeiaSR display)
+static float *eyes_axis(float &x, float &y) {
+    if (!eyes_split() || stereo_leia_chosen()) return nullptr;
+    return eyes_split() == 2 ? &y : &x;
+}
+
 static void drain_events(ImGuiIO &io) {
     Ev q[EV_MAX];
     plat_mutex_lock(&ev_lock);
@@ -150,7 +161,15 @@ static void drain_events(ImGuiIO &io) {
         const Ev &e = q[i];
         switch (e.type) {
         case EV_KEY: io.AddKeyEvent((ImGuiKey)e.a, e.b != 0); break;
-        case EV_POS: io.AddMousePosEvent(e.x, e.y); break;
+        case EV_POS: {
+            float x = e.x, y = e.y;
+            if (float *v = eyes_axis(x, y)) {   // either eye's copy of the menu can be pointed at
+                const float size = eyes_split() == 2 ? io.DisplaySize.y : io.DisplaySize.x;
+                *v = (*v >= size / 2 ? *v - size / 2 : *v) * 2;
+            }
+            io.AddMousePosEvent(x, y);
+            break;
+        }
         case EV_BUTTON: io.AddMouseButtonEvent(e.a, e.b != 0); break;
         case EV_WHEEL: io.AddMouseWheelEvent(e.x, e.y); break;
         case EV_FOCUS: io.AddFocusEvent(e.a != 0); break;
@@ -642,6 +661,27 @@ static void row_rumble(void) {
     opt_choice_list("NS2_RUMBLE_STRENGTH", UI_MENU_RUMBLE, vals, names, 4, UI_MENU_RUMBLE_DESC, cur);
 }
 
+// Native stereoscopic 3D (stereo.h), all of it live
+static void rows_stereo(void) {
+    if (!stereo_supported()) return;
+    opt_group(UI_MENU_STEREO_GROUP);
+    static const char *const vals[] = {"off", "sbs", "ou", "leia"};
+    const char *names[] = {menu_text(UI_MENU_OFF), menu_text(UI_MENU_STEREO_SBS), menu_text(UI_MENU_STEREO_OU),
+                           menu_text(UI_MENU_STEREO_LEIA)};
+    const char *note = nullptr;
+    if (stereo_leia_chosen()) {
+        const LeiaState st = leia_state();
+        if (st == LEIA_NO_DISPLAY || leia_flat()) note = menu_text(UI_MENU_STEREO_NO_DISPLAY);
+        else if (st == LEIA_NO_INTEROP) note = menu_text(UI_MENU_STEREO_NO_INTEROP);
+        else if (st == LEIA_NO_RUNTIME || st == LEIA_NO_SERVICE) note = menu_text(UI_MENU_STEREO_NO_RUNTIME);
+    }
+    opt_choice_list("NS2_STEREO", UI_MENU_STEREO, vals, names, 4, UI_MENU_STEREO_DESC, -1, note);
+    opt_slider("NS2_STEREO_DEPTH", UI_MENU_STEREO_DEPTH, 0, 100, UI_MENU_STEREO_DEPTH_DESC, 5, "%.0f");
+    opt_slider("NS2_STEREO_CONVERGENCE", UI_MENU_STEREO_CONV, 25, 400, UI_MENU_STEREO_CONV_DESC, 5, "%.0f %%");
+    opt_slider("NS2_STEREO_UI_DEPTH", UI_MENU_STEREO_UI, -50, 50, UI_MENU_STEREO_UI_DESC, 5, "%.0f");
+    opt_toggle("NS2_STEREO_SWAP", UI_MENU_STEREO_SWAP, UI_MENU_STEREO_SWAP_DESC);
+}
+
 static void tab_display(float scale) {
     opt_begin("##display", scale);
     static const UiTextId mode[] = {UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD};
@@ -656,6 +696,7 @@ static void tab_display(float scale) {
     row_fps_limit();
     static const UiTextId perf[] = {UI_MENU_PERF_OFF, UI_MENU_PERF_FPS, UI_MENU_PERF_FULL};
     opt_choice("NS2_PERF_OVERLAY", UI_MENU_PERF_OVERLAY, perf, 3, UI_MENU_PERF_OVERLAY_DESC);
+    rows_stereo();
     rows_color();
     opt_end();
 }
@@ -668,6 +709,7 @@ static uint64_t g_perf_xefg_last = 0;
 
 static const char *fg_status_note(void) {
     static char note[128];
+    if (stereo_active()) return strcmp(cfg_value("NS2_FG_MODE"), "off") ? "Off while 3D is on" : nullptr;
     if (vk_fsr_fg_active()) {
         const char *fv = vk_fsr_fg_version_str();
         uint64_t gf = vk_fsr_fg_generated_frames();
@@ -1713,7 +1755,7 @@ static void perf_picture(const MenuTarget *t, const ImVec4 &c) {
     const char *u_now = cfg_value("NS2_UPSCALER");
     const char *p_now = cfg_value("NS2_UPSCALER_PRESET");
     uint32_t dg_now = vk_dlssg_frames();
-    int fgm_now = vk_fg_active_multiplier();
+    int fgm_now = stereo_active() ? 1 : vk_fg_active_multiplier();   // no generated frames in 3D
     char fg_suf[32] = "";
     if (dg_now > 0) snprintf(fg_suf, sizeof fg_suf, " + DLSS-G %ux", dg_now + 1);
     else if (vk_fsr_fg_active()) snprintf(fg_suf, sizeof fg_suf, " + FSR FG 2x");
@@ -1997,7 +2039,31 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
 
 extern "C" void menu_overlay_draw(VkCommandBuffer cb) {
     uint64_t t0 = plat_now_ns();
-    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cb);
+    ImDrawData *dd = ImGui::GetDrawData();
+    if (const int split = eyes_split()) {
+        ImDrawData both = *dd;
+        both.CmdLists.resize(0);
+        for (int eye = 0; eye < 2; eye++) {
+            const ImVec2 k = split == 2 ? ImVec2(1, 0.5f) : ImVec2(0.5f, 1);
+            const ImVec2 o = !eye ? ImVec2(0, 0)
+                             : split == 2 ? ImVec2(0, dd->DisplaySize.y / 2) : ImVec2(dd->DisplaySize.x / 2, 0);
+            for (ImDrawList *l : dd->CmdLists) {
+                ImDrawList *copy = l->CloneOutput();
+                for (ImDrawVert &v : copy->VtxBuffer) v.pos = ImVec2(v.pos.x * k.x + o.x, v.pos.y * k.y + o.y);
+                for (ImDrawCmd &cmd : copy->CmdBuffer) {
+                    ImVec4 &r = cmd.ClipRect;
+                    r = ImVec4(r.x * k.x + o.x, r.y * k.y + o.y, r.z * k.x + o.x, r.w * k.y + o.y);
+                }
+                both.CmdLists.push_back(copy);
+            }
+        }
+        both.CmdListsCount = both.CmdLists.Size;
+        both.TotalVtxCount *= 2, both.TotalIdxCount *= 2;
+        ImGui_ImplVulkan_RenderDrawData(&both, cb);
+        for (ImDrawList *l : both.CmdLists) IM_DELETE(l);
+    } else {
+        ImGui_ImplVulkan_RenderDrawData(dd, cb);
+    }
     g_cost_ns += plat_now_ns() - t0;
     if (++g_cost_frames == 600) {
         rt_log("menu: %.3f ms CPU per open frame (layout and recording, mean of 600)", g_cost_ns / 600 / 1e6);

@@ -18,6 +18,7 @@
 #include "nvn_hmap.h"
 #include "nvn_geometry_control.h"
 #include "nvn_tex.h"
+#include "stereo.h"
 #include "platform/platform.h"
 
 // ---------- Descriptor pools
@@ -756,6 +757,7 @@ NVN_API(nvnWindowInitialize) {
         return;
     }
     memcpy(o->tex, s->tex, sizeof o->tex);
+    stereo_window_textures(o->ntex, (const void *const *)o->tex);
     const tex_t *t0 = (const tex_t *)o->tex[0];
     NVN_LOG("WindowInitialize %d textures, interval %d, first %ux%u format %#x", o->ntex, o->interval,
             t0 ? t0->d.width : 0, t0 ? t0->d.height : 0, t0 ? t0->d.format : 0);

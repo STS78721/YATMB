@@ -465,6 +465,7 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
                     f' -I {cmd_path(RUNTIME / "third_party" / "eglantine")}'
                     f' -I {cmd_path(RUNTIME / "third_party" / "fidelityfx")}'
                     f' -I {cmd_path(RUNTIME / "third_party" / "xess" / "inc")}'
+                    + (' -fms-extensions' if src.name == 'stereo_leia.cpp' else '')   # __try around a Microsoft C++ library
                 )
         rt.append(o)
     objs['runtime'] = rt

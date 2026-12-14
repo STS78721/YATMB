@@ -150,6 +150,26 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_SMRS_SHARPNESS_DESC] = "Spatial reconstruction and edge enhancement filter; 0 turns it off.",
     [UI_MENU_FG_FLOW] = "Optical flow sensitivity",
     [UI_MENU_FG_FLOW_DESC] = "Motion-vector interpolation blend sensitivity for GPU Optical-Flow Frame Generation.",
+    [UI_MENU_STEREO_GROUP] = "Stereoscopic 3D",
+    [UI_MENU_STEREO] = "3D output",
+    [UI_MENU_STEREO_DESC] = "The game renders the scene twice, once for each eye. Side by side and over/under are for 3D TVs, "
+                            "projectors and headsets; LeiaSR is for glasses-free displays such as Acer SpatialLabs. "
+                            "Frame generation is off in 3D.",
+    [UI_MENU_STEREO_SBS] = "Side by side",
+    [UI_MENU_STEREO_OU] = "Over/under",
+    [UI_MENU_STEREO_LEIA] = "LeiaSR display",
+    [UI_MENU_STEREO_NO_RUNTIME] = "the SpatialLabs / LeiaSR software is missing or not running",
+    [UI_MENU_STEREO_NO_DISPLAY] = "the window is not on a LeiaSR display",
+    [UI_MENU_STEREO_NO_INTEROP] = "this graphics driver cannot share the picture with it",
+    [UI_MENU_STEREO_DEPTH] = "Depth",
+    [UI_MENU_STEREO_DEPTH_DESC] = "How far apart the two eyes' cameras are. Lower it if the background is hard to fuse.",
+    [UI_MENU_STEREO_CONV] = "Convergence",
+    [UI_MENU_STEREO_CONV_DESC] = "What appears at the depth of the screen. At 100 % it is Yoshi; lower values pull the screen "
+                                 "towards you and push the scene behind it, higher ones bring more of the scene out.",
+    [UI_MENU_STEREO_UI] = "Interface depth",
+    [UI_MENU_STEREO_UI_DESC] = "Moves the game's interface behind the screen (above 0) or in front of it (below 0).",
+    [UI_MENU_STEREO_SWAP] = "Swap eyes",
+    [UI_MENU_STEREO_SWAP_DESC] = "For displays that show the pictures to the wrong eyes: near and far look reversed.",
     [UI_MENU_COLOR] = "Colour",
     [UI_MENU_COLOR_PRESET] = "Colour profile",
     [UI_MENU_COLOR_PRESET_DESC] = "Sets the four values below. Vivid: more contrast and saturation, shadows opened a "
@@ -472,6 +492,26 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_SMRS_SHARPNESS_DESC] = "Фильтр резкости и пространственной реконструкции Nodix SMRS; 0 выключает его.",
     [UI_MENU_FG_FLOW] = "Чувствительность оптического потока",
     [UI_MENU_FG_FLOW_DESC] = "Плавность интерполяции векторов движения для Super Motion и MFG.",
+    [UI_MENU_STEREO_GROUP] = "Стереоскопическое 3D",
+    [UI_MENU_STEREO] = "Вывод 3D",
+    [UI_MENU_STEREO_DESC] = "Игра рисует сцену дважды, отдельно для каждого глаза. Рядом и друг под другом — для 3D-телевизоров, "
+                            "проекторов и шлемов; LeiaSR — для экранов без очков, таких как Acer SpatialLabs. "
+                            "Генерация кадров в 3D отключена.",
+    [UI_MENU_STEREO_SBS] = "Рядом (SBS)",
+    [UI_MENU_STEREO_OU] = "Друг под другом (OU)",
+    [UI_MENU_STEREO_LEIA] = "Экран LeiaSR",
+    [UI_MENU_STEREO_NO_RUNTIME] = "программа SpatialLabs / LeiaSR не установлена или не запущена",
+    [UI_MENU_STEREO_NO_DISPLAY] = "окно не на экране LeiaSR",
+    [UI_MENU_STEREO_NO_INTEROP] = "драйвер видеокарты не может передать ей картинку",
+    [UI_MENU_STEREO_DEPTH] = "Глубина",
+    [UI_MENU_STEREO_DEPTH_DESC] = "Расстояние между камерами глаз. Уменьшите, если фон двоится.",
+    [UI_MENU_STEREO_CONV] = "Сведение",
+    [UI_MENU_STEREO_CONV_DESC] = "Что находится на глубине экрана. При 100 % это Йоши; меньше — сцена уходит за экран, "
+                                 "больше — выступает из него.",
+    [UI_MENU_STEREO_UI] = "Глубина интерфейса",
+    [UI_MENU_STEREO_UI_DESC] = "Сдвигает интерфейс игры за экран (больше 0) или перед ним (меньше 0).",
+    [UI_MENU_STEREO_SWAP] = "Поменять глаза",
+    [UI_MENU_STEREO_SWAP_DESC] = "Если экран показывает картинки не тем глазам: близкое и далёкое поменялись местами.",
     [UI_MENU_COLOR] = "Цвет",
     [UI_MENU_COLOR_PRESET] = "Цветовой профиль",
     [UI_MENU_COLOR_PRESET_DESC] = "Задаёт четыре значения ниже. «Яркий»: больше контраста и насыщенности, тени немного "
