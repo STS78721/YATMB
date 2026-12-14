@@ -7,7 +7,7 @@
 // Captures the rendered game picture (after blit/FSR/grade, before ImGui overlay) into the 4-slot FG history ring.
 // Writes the previous and current ring slot indices into out_prev / out_cur when non-NULL.
 // Returns 1 when both prev and cur frames are valid so intermediate interpolated frames can be generated.
-int vk_fg_capture_record(VkCommandBuffer cb, VkImage src_swap_img, VkImageLayout src_layout, uint32_t w, uint32_t h,
+int vk_fg_capture_record(VkCommandBuffer cb, VkImage src_swap_img, VkImageLayout src_layout, VkFormat sc_fmt, uint32_t w, uint32_t h,
                          int *out_prev, int *out_cur);
 
 // Records an optical-flow interpolated frame at fractional time alpha in (0, 1) from prev_slot -> cur_slot into

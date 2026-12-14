@@ -20,6 +20,7 @@
 #include "cfg.h"
 #include "fsr_easu_spv.h"
 #include "fsr_rcas_spv.h"
+#include "hdr.h"
 #include "host.h"
 
 #define SLOTS 8
@@ -206,7 +207,7 @@ int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, 
     int last = 0;
     if (dw == (uint32_t)cw && dh == (uint32_t)ch) {
         // Native 1:1 sharpening: skip EASU spatial filter entirely, run RCAS directly on src
-        float rcas[8] = {(float)dw, (float)dh, (float)(100 - sharp) / 50.0f, 0, 0, 0, 0, 0};
+        float rcas[8] = {(float)dw, (float)dh, (float)(100 - sharp) / 50.0f, hdr_frame_limit(), 0, 0, 0, 0};
         bind_pass(cb, F.rcas, F.src_view[slot], F.view[0], rcas);
         vkCmdDispatch(cb, gx, gy, 1);
         last = 0;
@@ -217,7 +218,7 @@ int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, 
         if (sharp > 0) {
             barrier(cb, F.img[0], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                     CS, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            float rcas[8] = {(float)dw, (float)dh, (float)(100 - sharp) / 50.0f, 0, 0, 0, 0, 0};
+            float rcas[8] = {(float)dw, (float)dh, (float)(100 - sharp) / 50.0f, hdr_frame_limit(), 0, 0, 0, 0};
             bind_pass(cb, F.rcas, F.view[0], F.view[1], rcas);
             vkCmdDispatch(cb, gx, gy, 1);
             last = 1;

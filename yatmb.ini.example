@@ -38,6 +38,12 @@ antilag2 = off
 xell = off
 # framewarp = 0 (EXPERIMENTAL Reflex 2-style pure-Vulkan Frame Warp: 0=off [default], 1=on)
 framewarp = 0
+# hdr = off (options: off, on): native HDR10 output; the display must be in HDR mode. Brightness in cd/m2 (nits):
+# hdr_peak = 400..4000 (what the display reaches), hdr_paper_white and hdr_ui_brightness = 80..500
+hdr = off
+hdr_peak = 1000
+hdr_paper_white = 203
+hdr_ui_brightness = 203
 vk_present = fifo
 perf_overlay = off
 color_preset = default

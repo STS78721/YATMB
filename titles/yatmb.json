@@ -101,6 +101,7 @@
     "dlss_model": true,
     "hires": true,
     "hud_position": true,
+    "hdr": true,
     "render_scale": true,
     "frame_gen": true,
     "fg_mult": true,

@@ -10,7 +10,7 @@ layout(push_constant) uniform P {
     ivec2 src_size;
     ivec2 dst_size;
     float sharpness;   // 0..1
-    float pad0;
+    float limit;       // largest value a channel may end at: 1, or the peak of an HDR picture
 } pc;
 
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
@@ -119,5 +119,5 @@ void main() {
         base = clamp(base + vec3(delta), vec3(0.0), vec3(1.0));
     }
 
-    imageStore(dst, g, vec4(clamp(base, vec3(0.0), vec3(1.0)), 1.0));
+    imageStore(dst, g, vec4(clamp(base, vec3(0.0), vec3(pc.limit)), 1.0));
 }

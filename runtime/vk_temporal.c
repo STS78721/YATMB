@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "hdr.h"
 #include "host.h"
 #include "temporal_mv_spv.h"
 #include "vk.h"
@@ -14,6 +15,7 @@
 #include "vk_xess.h"
 
 static struct {
+    VkFormat fmt;                           // of hist and out: 8 bits a channel, 10 for a frame of ST 2084 values
     int tried, ok;
     PFN_vkCmdPushDescriptorSetKHR push;
     VkDescriptorSetLayout dsl;
@@ -138,19 +140,21 @@ static int make_img(VkCtx *c, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsage
 }
 
 static int ensure_images(VkCtx *c, uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h) {
-    if (T.out && T.in_w == in_w && T.in_h == in_h && T.out_w == out_w && T.out_h == out_h) return 1;
+    VkFormat fmt = hdr_frame_is_pq() ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM;   // hdr.h
+    if (T.out && T.fmt == fmt && T.in_w == in_w && T.in_h == in_h && T.out_w == out_w && T.out_h == out_h) return 1;
     if (T.out) {
         vk_queue_lock();
         vkDeviceWaitIdle(c->device);
         vk_queue_unlock();
         free_images(c);
     }
+    T.fmt = fmt;
     VkImageUsageFlags iu = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
     VkImageUsageFlags ou = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     VkImageUsageFlags du = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     VkImageUsageFlags mu = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     for (int i = 0; i < 2; i++) {
-        if (!make_img(c, in_w, in_h, VK_FORMAT_R8G8B8A8_UNORM, iu, VK_IMAGE_ASPECT_COLOR_BIT,
+        if (!make_img(c, in_w, in_h, T.fmt, iu, VK_IMAGE_ASPECT_COLOR_BIT,
                       &T.hist[i], &T.hist_alloc[i], &T.hist_view[i])) {
             free_images(c);
             return 0;
@@ -158,7 +162,7 @@ static int ensure_images(VkCtx *c, uint32_t in_w, uint32_t in_h, uint32_t out_w,
     }
     if (!make_img(c, in_w, in_h, VK_FORMAT_R16G16_SFLOAT, mu, VK_IMAGE_ASPECT_COLOR_BIT, &T.mv, &T.mv_alloc, &T.mv_view) ||
         !make_img(c, in_w, in_h, VK_FORMAT_D32_SFLOAT, du, VK_IMAGE_ASPECT_DEPTH_BIT, &T.depth, &T.depth_alloc, &T.depth_view) ||
-        !make_img(c, out_w, out_h, VK_FORMAT_R8G8B8A8_UNORM, ou, VK_IMAGE_ASPECT_COLOR_BIT, &T.out, &T.out_alloc, &T.out_view)) {
+        !make_img(c, out_w, out_h, T.fmt, ou, VK_IMAGE_ASPECT_COLOR_BIT, &T.out, &T.out_alloc, &T.out_view)) {
         free_images(c);
         return 0;
     }
@@ -282,17 +286,17 @@ int vk_temporal_present(VkCommandBuffer cb, VkImage src, VkImageLayout src_layou
 
     int sr_ok = 0, fg_tagged = 0;
     if (want_dlss_sr) {
-        sr_ok = vk_dlss_eval_present(cb, T.hist[cur], T.hist_view[cur], VK_FORMAT_R8G8B8A8_UNORM, in_w, in_h,
-                                     T.out, T.out_view, VK_FORMAT_R8G8B8A8_UNORM, out_w, out_h,
+        sr_ok = vk_dlss_eval_present(cb, T.hist[cur], T.hist_view[cur], T.fmt, in_w, in_h,
+                                     T.out, T.out_view, T.fmt, out_w, out_h,
                                      T.depth, T.depth_view, T.mv, T.mv_view, reset, want_dlss_fg, frame_id);
         if (sr_ok && want_dlss_fg) fg_tagged = 1;
     } else if (want_fsr4) {
-        sr_ok = vk_fsr4_eval_present(cb, T.hist[cur], VK_FORMAT_R8G8B8A8_UNORM, in_w, in_h,
-                                     T.out, VK_FORMAT_R8G8B8A8_UNORM, out_w, out_h,
+        sr_ok = vk_fsr4_eval_present(cb, T.hist[cur], T.fmt, in_w, in_h,
+                                     T.out, T.fmt, out_w, out_h,
                                      T.depth, T.mv, reset, frame_id);
     } else if (want_xess) {
-        sr_ok = vk_xess_eval_present(cb, T.hist[cur], T.hist_view[cur], VK_FORMAT_R8G8B8A8_UNORM, in_w, in_h,
-                                     T.out, T.out_view, VK_FORMAT_R8G8B8A8_UNORM, out_w, out_h,
+        sr_ok = vk_xess_eval_present(cb, T.hist[cur], T.hist_view[cur], T.fmt, in_w, in_h,
+                                     T.out, T.out_view, T.fmt, out_w, out_h,
                                      T.depth, T.depth_view, T.mv, T.mv_view, reset, frame_id);
     }
 

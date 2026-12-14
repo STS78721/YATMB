@@ -7,6 +7,7 @@
 #include "vk.h"
 #include "framewarp_spv.h"
 #include "cfg.h"
+#include "hdr.h"
 #include "host.h"
 #include "input.h"
 #include "platform/platform.h"
@@ -81,13 +82,13 @@ static void free_images(VkCtx *c) {
     FW.img_w = FW.img_h = 0;
 }
 
-static int ensure_images(VkCtx *c, uint32_t w, uint32_t h) {
-    if (FW.src_img && FW.out_img && FW.img_w == w && FW.img_h == h) return 1;
+static int ensure_images(VkCtx *c, VkFormat fmt, uint32_t w, uint32_t h) {
+    if (FW.src_img && FW.out_img && FW.img_w == w && FW.img_h == h && FW.img_fmt == fmt) return 1;
     free_images(c);
     VkImageCreateInfo ci = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D,
-        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .format = fmt,
         .extent = {w, h, 1},
         .mipLevels = 1,
         .arrayLayers = 1,
@@ -104,7 +105,7 @@ static int ensure_images(VkCtx *c, uint32_t w, uint32_t h) {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image = FW.src_img,
         .viewType = VK_IMAGE_VIEW_TYPE_2D,
-        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .format = fmt,
         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
     };
     if (vkCreateImageView(c->device, &vi, NULL, &FW.src_view) != VK_SUCCESS) { free_images(c); return 0; }
@@ -112,7 +113,7 @@ static int ensure_images(VkCtx *c, uint32_t w, uint32_t h) {
     if (vkCreateImageView(c->device, &vi, NULL, &FW.out_view) != VK_SUCCESS) { free_images(c); return 0; }
     FW.img_w = w;
     FW.img_h = h;
-    FW.img_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    FW.img_fmt = fmt;
     return 1;
 }
 
@@ -212,11 +213,11 @@ static void img_bar(VkCommandBuffer cb, VkImage img, VkPipelineStageFlags2 ss, V
 
 int vk_framewarp_apply(VkCommandBuffer cb, VkImage img, VkFormat fmt, uint32_t w, uint32_t h,
                        uint64_t frame, uint32_t slot) {
-    (void)fmt;
+    fmt = hdr_is_pq_format(fmt) ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM;
     cfg_refresh();
     if (!FW.enabled || !img || !w || !h) return 0;
     VkCtx *c = vk_ctx();
-    if (!c || !fw_init(c) || !ensure_images(c, w, h)) return 0;
+    if (!c || !fw_init(c) || !ensure_images(c, fmt, w, h)) return 0;
 
     float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
     input_latest_sticks(&lx, &ly, &rx, &ry);
