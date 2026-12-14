@@ -652,12 +652,15 @@ int plat_mem_read(uint64_t addr, void *out, size_t n) {
 }
 
 int plat_mem_readable(uint64_t addr, uint64_t n) {
-    for (uint64_t a = addr, end = addr + n; a < end || a == addr;) {
+    uint64_t len = n ? n : 1;
+    if (len > UINT64_MAX - addr) return 0;
+    for (uint64_t a = addr, end = addr + len; a < end;) {
         MEMORY_BASIC_INFORMATION mbi;
         if (!VirtualQuery((void *)(uintptr_t)a, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return 0;
         if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return 0;
-        a = (uint64_t)(uintptr_t)mbi.BaseAddress + mbi.RegionSize;
-        if (a >= end) return 1;
+        uint64_t next = (uint64_t)(uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        if (next <= a || next >= end) return next >= end;
+        a = next;
     }
     return 1;
 }

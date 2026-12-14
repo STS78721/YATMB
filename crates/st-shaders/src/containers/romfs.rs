@@ -4,7 +4,49 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_REGION_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII temp-file deleter for streamed zstd regions.
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Lock-free positional reader bounded to `[start .. start + remaining)` on a shared `File`.
+struct FileRangeReader<'a> {
+    file: &'a File,
+    pos: u64,
+    remaining: u64,
+}
+
+impl Read for FileRangeReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = (buf.len() as u64).min(self.remaining) as usize;
+        #[cfg(windows)]
+        let n = {
+            use std::os::windows::fs::FileExt;
+            self.file.seek_read(&mut buf[..want], self.pos)?
+        };
+        #[cfg(unix)]
+        let n = {
+            use std::os::unix::fs::FileExt;
+            self.file.read_at(&mut buf[..want], self.pos)?
+        };
+        self.pos += n as u64;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RomfsManifest {
@@ -205,10 +247,62 @@ fn try_open_totkrfs2(index_path: &Path) -> Result<Option<RomfsSource>> {
     }))
 }
 
+fn try_open_totkrfs3(index_path: &Path) -> Result<Option<RomfsSource>> {
+    let bytes = match fs::read(index_path) {
+        Ok(b) => b,
+        Err(_) => return Ok(None),
+    };
+    if bytes.len() < 48 || &bytes[0..8] != b"TOTKRFS3" {
+        return Ok(None);
+    }
+    let file_count = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let strings_offset = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+    let root_path_len = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
+    if strings_offset != 48 + file_count * 16 || strings_offset + root_path_len > bytes.len() {
+        bail!("invalid TOTKRFS3 index layout in {}", index_path.display());
+    }
+    if root_path_len <= 1 {
+        bail!(
+            "TOTKRFS3 index {} has no embedded root directory path",
+            index_path.display()
+        );
+    }
+    let root_str = std::str::from_utf8(&bytes[strings_offset..strings_offset + root_path_len - 1])
+        .context("non-UTF8 root path in TOTKRFS3 index")?;
+    let dir = PathBuf::from(root_str);
+    if !dir.is_dir() {
+        bail!(
+            "TOTKRFS3 loose RomFS directory does not exist: {}",
+            dir.display()
+        );
+    }
+    let mut files = Vec::with_capacity(file_count);
+    for i in 0..file_count {
+        let row = 48 + i * 16;
+        let size = u64::from_le_bytes(bytes[row..row + 8].try_into().unwrap());
+        let name_off = u32::from_le_bytes(bytes[row + 8..row + 12].try_into().unwrap()) as usize;
+        let name_len = u32::from_le_bytes(bytes[row + 12..row + 16].try_into().unwrap()) as usize;
+        if name_len <= 1 || strings_offset + name_off + name_len > bytes.len() {
+            bail!("TOTKRFS3 entry {i} name out of bounds");
+        }
+        let rel = std::str::from_utf8(
+            &bytes[strings_offset + name_off..strings_offset + name_off + name_len - 1],
+        )
+        .context("non-UTF8 path in TOTKRFS3")?
+        .to_owned();
+        let abs = dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        files.push((rel, abs, size));
+    }
+    Ok(Some(RomfsSource::Loose { dir, files }))
+}
+
 impl RomfsSource {
     pub fn open(path: &Path) -> Result<Self> {
         if path.is_file() {
             if let Some(src) = try_open_totkrfs2(path)? {
+                return Ok(src);
+            }
+            if let Some(src) = try_open_totkrfs3(path)? {
                 return Ok(src);
             }
             // Single file input (e.g., direct data.zip, .pak, .bfsha, etc.)
@@ -251,10 +345,13 @@ impl RomfsSource {
         }
 
         let v2_idx = path.join("romfs-index.bin");
-        if v2_idx.is_file()
-            && let Some(src) = try_open_totkrfs2(&v2_idx)?
-        {
-            return Ok(src);
+        if v2_idx.is_file() {
+            if let Some(src) = try_open_totkrfs2(&v2_idx)? {
+                return Ok(src);
+            }
+            if let Some(src) = try_open_totkrfs3(&v2_idx)? {
+                return Ok(src);
+            }
         }
 
         if !path.is_dir() {
@@ -362,13 +459,63 @@ impl RomfsSource {
                     .iter()
                     .find(|e| e.path == rel_path)
                     .ok_or_else(|| anyhow::anyhow!("direct-NUP entry not found: {rel_path}"))?;
-                if ent.codec != 0 {
-                    bail!("with_region requires uncompressed RAW entry (got zstd for {rel_path})");
+                if ent.codec == 0 {
+                    return f(FileRegion {
+                        file: image,
+                        base_offset: ent.offset,
+                        len: ent.size,
+                    });
                 }
+                if ent.codec != 1 {
+                    bail!(
+                        "with_region: unsupported direct-NUP codec {} for {rel_path}",
+                        ent.codec
+                    );
+                }
+                // Stream-decompress zstd entry to a temporary file so FileRegion supports
+                // lock-free random access even for multi-GB UE5 .pak/.ucas containers.
+                let seq = TEMP_REGION_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_path = std::env::temp_dir().join(format!(
+                    "st_region_{}_{}.tmp",
+                    std::process::id(),
+                    seq
+                ));
+                // Declare guard BEFORE file handles so files close before removal on Drop.
+                let _guard = TempFileGuard(tmp_path.clone());
+                {
+                    let reader = BufReader::with_capacity(
+                        256 * 1024,
+                        FileRangeReader {
+                            file: image,
+                            pos: ent.offset,
+                            remaining: ent.stored_size,
+                        },
+                    );
+                    let wfile = File::create(&tmp_path).with_context(|| {
+                        format!(
+                            "create temp file {} for zstd entry {rel_path}",
+                            tmp_path.display()
+                        )
+                    })?;
+                    let mut writer = BufWriter::with_capacity(256 * 1024, wfile);
+                    zstd::stream::copy_decode(reader, &mut writer).with_context(|| {
+                        format!("zstd stream-decode direct-NUP entry {rel_path}")
+                    })?;
+                    writer.flush().with_context(|| {
+                        format!("flush temp file {} for {rel_path}", tmp_path.display())
+                    })?;
+                }
+                let tmp_file = File::open(&tmp_path).with_context(|| {
+                    format!("reopen temp file {} for {rel_path}", tmp_path.display())
+                })?;
+                let actual_len = tmp_file
+                    .metadata()
+                    .with_context(|| format!("stat temp file {}", tmp_path.display()))?
+                    .len();
                 f(FileRegion {
-                    file: image,
-                    base_offset: ent.offset,
-                    len: ent.size,
+                    file: &tmp_file,
+                    base_offset: 0,
+                    len: actual_len,
                 })
             }
             Self::Loose { files, .. } => {
@@ -405,4 +552,56 @@ fn walk_loose(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf, u64)>) ->
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_direct_nup_zstd_with_region() {
+        let dir = std::env::temp_dir().join(format!(
+            "st_shaders_zstd_region_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let payload: Vec<u8> = (0..131072u32)
+            .map(|i| ((i.wrapping_mul(2654435761)) >> 24) as u8)
+            .collect();
+        let compressed = zstd::stream::encode_all(&payload[..], 3).unwrap();
+
+        // Write synthetic .nup image containing prefix padding + zstd payload
+        let nup_path = dir.join("game.nup");
+        let mut img = vec![0xAAu8; 4096];
+        let offset = img.len() as u64;
+        img.extend_from_slice(&compressed);
+        fs::write(&nup_path, &img).unwrap();
+
+        let src = RomfsSource::DirectNup {
+            nup_path: nup_path.clone(),
+            image: File::open(&nup_path).unwrap(),
+            entries: vec![DirectNupEntry {
+                path: "PJ045/Content/Paks/PJ045-Sage.pak".to_string(),
+                offset,
+                size: payload.len() as u64,
+                stored_size: compressed.len() as u64,
+                codec: 1,
+            }],
+        };
+
+        let got = src
+            .with_region("PJ045/Content/Paks/PJ045-Sage.pak", |reg| {
+                assert_eq!(reg.len, payload.len() as u64);
+                let head = reg.read_vec_at(0, 64)?;
+                let tail = reg.read_vec_at(payload.len() as u64 - 64, 64)?;
+                Ok((head, tail))
+            })
+            .unwrap();
+        assert_eq!(got.0, &payload[..64]);
+        assert_eq!(got.1, &payload[payload.len() - 64..]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

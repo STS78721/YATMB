@@ -14,6 +14,7 @@
 // - the picture is read with ReadDecoderOutputImageNv12 (Y plane, then interleaved UV, each with the caller's pitch).
 //   GetDecoderImagePoolNativeImageHandle (the player's GPU path) has no image yet and returns 0.
 // libvpx is BSD-3-Clause and already linked for ov_movie.c.
+#include <emmintrin.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,13 +75,16 @@ typedef struct {
     int npics, pics_end;   // pics_end: the last picture in pics ends the stream
     uint32_t seq;
     Slot slot[SLOTS];
-    Slot last;         // the newest picture, for packets that show none
+    Slot last;         // fallback picture when <=1 slot is registered
+    Slot scratch;      // reusable off-lock decode destination swapped into Slot under lock
+    int last_slot;     // index of most recently decoded slot (-1: none)
     Packet queue[QUEUED];
     int qhead, qn;
 } Dec;
 
 static Dec decs[DECODERS];
-static PlatMutex lock = PLAT_MUTEX_INIT;   // every decoder call; held across a decode (one 960x540 frame, a few ms)
+static PlatMutex dec_mu = PLAT_MUTEX_INIT; // serializes decoder init/fini/flush/decode (lock order: dec_mu -> lock)
+static PlatMutex lock = PLAT_MUTEX_INIT;   // protects slot metadata & NV12 readback; never held across vpx_codec_decode()
 
 enum { NI_MAX = 64 };
 typedef struct {
@@ -315,7 +319,7 @@ void codec_native_image_detach(uint32_t handle, const uint8_t *mem) {
     plat_mutex_unlock(&lock);
 }
 
-// Copies a decoded I420 picture into s as NV12.
+// Copies a decoded I420 picture into s as NV12 (SSE2-vectorized UV interleave; x86-64-v2 baseline).
 static void put_picture(Slot *s, const vpx_image_t *img) {
     uint16_t w = (uint16_t)img->d_w, h = (uint16_t)img->d_h;
     if (!s->nv12 || s->w != w || s->h != h) {
@@ -324,12 +328,23 @@ static void put_picture(Slot *s, const vpx_image_t *img) {
         if (!s->nv12) rt_fatal("codec: out of memory for a %ux%u picture", w, h);
         s->w = w, s->h = h;
     }
-    for (uint32_t y = 0; y < h; y++) memcpy(s->nv12 + (size_t)y * w, img->planes[0] + (size_t)y * img->stride[0], w);
+    if (img->stride[0] == (int)w)
+        memcpy(s->nv12, img->planes[0], (size_t)w * h);
+    else
+        for (uint32_t y = 0; y < h; y++) memcpy(s->nv12 + (size_t)y * w, img->planes[0] + (size_t)y * img->stride[0], w);
     uint8_t *uv = s->nv12 + (size_t)w * h;
-    for (uint32_t y = 0; y < ch(h); y++) {
+    uint32_t c_w = cw(w), c_h = ch(h);
+    for (uint32_t y = 0; y < c_h; y++) {
         const uint8_t *u = img->planes[1] + (size_t)y * img->stride[1], *v = img->planes[2] + (size_t)y * img->stride[2];
-        uint8_t *o = uv + (size_t)y * 2 * cw(w);
-        for (uint32_t x = 0; x < cw(w); x++) o[2 * x] = u[x], o[2 * x + 1] = v[x];
+        uint8_t *o = uv + (size_t)y * 2 * c_w;
+        uint32_t x = 0;
+        for (; x + 16 <= c_w; x += 16) {
+            __m128i vu = _mm_loadu_si128((const __m128i *)(u + x));
+            __m128i vv = _mm_loadu_si128((const __m128i *)(v + x));
+            _mm_storeu_si128((__m128i *)(o + 2 * x), _mm_unpacklo_epi8(vu, vv));
+            _mm_storeu_si128((__m128i *)(o + 2 * x + 16), _mm_unpackhi_epi8(vu, vv));
+        }
+        for (; x < c_w; x++) o[2 * x] = u[x], o[2 * x + 1] = v[x];
     }
 }
 
@@ -345,8 +360,10 @@ static void dec_free(Dec *d) {
     pics_drop(d);
     for (int i = 0; i < SLOTS; i++) free(d->slot[i].nv12);
     free(d->last.nv12);
+    free(d->scratch.nv12);
     queue_drop(d);
     memset(d, 0, sizeof *d);
+    d->last_slot = -1;
 }
 
 // Copies a decoded dav1d picture (any layout, 8 to 16 bit) into s as 8-bit NV12.
@@ -466,47 +483,73 @@ static int decode_h264(Dec *d, Slot *s, const uint8_t *data, size_t size, int64_
 
 static int decode_into(Dec *d, Slot *s, const uint8_t *data, size_t size, int64_t pts, int end, uint64_t wake[WAITERS],
                        NiDirty *dirty, int *ndirty) {
+    // dec_mu and lock are both held on entry. Release lock while running CPU decode + SSE2 NV12 packing into
+    // d->scratch so concurrent ReadDecoderOutputImageNv12 / Release calls on other slots never stall on decode.
     const vpx_image_t *img = NULL, *f;
     Dav1dPicture pic = {0};
-    int have_pic = 0;
-    if (d->av1 && d->dav && data && size) {
-        Dav1dData dd = {0};
-        uint8_t *buf = dav1d_data_create(&dd, size);
-        if (buf) {
-            memcpy(buf, data, size);
-            for (;;) {
-                int r = dav1d_send_data(d->dav, &dd);
-                if (r < 0 && r != DAV1D_ERR(EAGAIN)) {
-                    LOG_FIRST("codec: AV1 packet of %zu bytes failed (%d)", size, r);
-                    break;
+    int have_pic = 0, vpx_failed = 0, decoded_to_scratch = 0;
+    if ((d->av1 && d->dav && data && size) || (d->vpx_ok && data && size)) {
+        plat_mutex_unlock(&lock);
+        if (d->av1 && d->dav) {
+            Dav1dData dd = {0};
+            uint8_t *buf = dav1d_data_create(&dd, size);
+            if (buf) {
+                memcpy(buf, data, size);
+                for (;;) {
+                    int r = dav1d_send_data(d->dav, &dd);
+                    if (r < 0 && r != DAV1D_ERR(EAGAIN)) {
+                        LOG_FIRST("codec: AV1 packet of %zu bytes failed (%d)", size, r);
+                        break;
+                    }
+                    Dav1dPicture q = {0};
+                    while (dav1d_get_picture(d->dav, &q) == 0) {
+                        if (have_pic) dav1d_picture_unref(&pic);
+                        pic = q, have_pic = 1;
+                        memset(&q, 0, sizeof q);
+                    }
+                    if (!dd.sz) break;
                 }
-                Dav1dPicture q = {0};
-                while (dav1d_get_picture(d->dav, &q) == 0) {
-                    if (have_pic) dav1d_picture_unref(&pic);
-                    pic = q, have_pic = 1;
-                    memset(&q, 0, sizeof q);
-                }
-                if (!dd.sz) break;
+                dav1d_data_unref(&dd);
             }
-            dav1d_data_unref(&dd);
+            if (have_pic) {
+                put_picture_av1(&d->scratch, &pic);
+                dav1d_picture_unref(&pic);
+                decoded_to_scratch = 1;
+            }
+        } else if (d->vpx_ok) {
+            if (vpx_codec_decode(&d->vpx, data, (unsigned)size, NULL, 0) != VPX_CODEC_OK) {
+                vpx_failed = 1;
+                LOG_FIRST("codec: VP9 packet of %zu bytes failed: %s", size, vpx_codec_error_detail(&d->vpx));
+            }
+            vpx_codec_iter_t it = NULL;
+            while ((f = vpx_codec_get_frame(&d->vpx, &it))) img = f;   // a superframe shows at most one; keep the last
+            if (img) {
+                put_picture(&d->scratch, img);
+                decoded_to_scratch = 1;
+            }
         }
+        plat_mutex_lock(&lock);
     }
-    int vpx_failed = 0;
-    if (d->vpx_ok && data && size) {
-        if (vpx_codec_decode(&d->vpx, data, (unsigned)size, NULL, 0) != VPX_CODEC_OK) {
-            vpx_failed = 1;
-            LOG_FIRST("codec: VP9 packet of %zu bytes failed: %s", size, vpx_codec_error_detail(&d->vpx));
-        }
-        vpx_codec_iter_t it = NULL;
-        while ((f = vpx_codec_get_frame(&d->vpx, &it))) img = f;   // a superframe shows at most one; keep the last
-    }
+    int cur_idx = (int)(s - d->slot);
+    const Slot *prev = (d->last_slot >= 0 && d->last_slot < SLOTS && d->last_slot != cur_idx && d->slot[d->last_slot].nv12)
+                           ? &d->slot[d->last_slot]
+                           : (d->last.nv12 ? &d->last : NULL);
+    int reg_slots = 0;
+    for (int i = 0; i < SLOTS; i++)
+        if (d->slot[i].pool) reg_slots++;
     int filled = 1;
-    if (have_pic) put_picture_av1(s, &pic), copy_slot(&d->last, s), dav1d_picture_unref(&pic);
-    else if (img) put_picture(s, img), copy_slot(&d->last, s);
-    else if (end && d->last.nv12) copy_slot(s, &d->last);
+    if (decoded_to_scratch) {
+        // Swap NV12 buffer pointer in O(1) — avoids 5.5 MB per-frame memcpy on 2560x1440 VP9 cutscenes.
+        uint8_t *old = s->nv12;
+        uint16_t ow = s->w, oh = s->h;
+        s->nv12 = d->scratch.nv12, s->w = d->scratch.w, s->h = d->scratch.h;
+        d->scratch.nv12 = old, d->scratch.w = ow, d->scratch.h = oh;
+        d->last_slot = cur_idx;
+        if (reg_slots <= 1) copy_slot(&d->last, s);
+    } else if (end && prev) copy_slot(s, prev);
     // A corrupt mid-stream packet used to leave the buffer waiting; the intro then hitch-stalled on its fence.
     // Hold the previous picture only when decode failed, so intentional no-show packets stay waiting.
-    else if (vpx_failed && d->last.nv12) copy_slot(s, &d->last);
+    else if (vpx_failed && prev) copy_slot(s, prev);
     else if (end) {
         vpx_image_t black = {.d_w = 16, .d_h = 16};
         static uint8_t y[16 * 16], uv[8 * 8];
@@ -514,7 +557,7 @@ static int decode_into(Dec *d, Slot *s, const uint8_t *data, size_t size, int64_
         black.planes[0] = y, black.planes[1] = black.planes[2] = uv, black.stride[0] = 16, black.stride[1] = black.stride[2] = 8;
         put_picture(s, &black);
     } else filled = 0;
-    TRACE("decode %zu bytes pts %lld%s: buffer %d %s", size, (long long)pts, end ? " end" : "", (int)(s - d->slot),
+    TRACE("decode %zu bytes pts %lld%s: buffer %d %s", size, (long long)pts, end ? " end" : "", cur_idx,
           filled ? "filled" : "still waiting (no picture shown)");
     LOG_FIRST("codec: first VP9 packet: %zu bytes, picture %ux%u", size, s->w, s->h);
     return filled ? fill(s, pts, end, wake, dirty, ndirty) : 0;
@@ -525,6 +568,7 @@ static void ov_video_init(Cpu *c) { ret_x(c, 0); }
 static void ov_video_fini(Cpu *c) { ret_x(c, 0); }
 
 static void vp9_init(Cpu *c, uint64_t key, unsigned w, unsigned h, int av1, int vp8) {
+    plat_mutex_lock(&dec_mu);
     plat_mutex_lock(&lock);
     Dec *d = dec_of(key);
     if (!d) d = dec_of(0);
@@ -540,15 +584,17 @@ static void vp9_init(Cpu *c, uint64_t key, unsigned w, unsigned h, int av1, int 
         ok = dav1d_open(&d->dav, &st) == 0;
         if (!ok) d->dav = NULL;
     } else {
-        // Mario Tennis Fever's intro is 2560x1440 VP9; two threads cannot keep 60 fps on software decode.
+        // Mario Tennis Fever's intro is 2560x1440 VP9 (4 tile columns). Cap tile threads at 6 (>=720p) / 4 (<720p)
+        // so 16+ thread CPUs don't oversubscribe and starve Horizon OS audio/render threads during cutscenes.
         unsigned threads = plat_cpu_count();
         if (threads < 2) threads = 2;
-        if (threads > 16) threads = 16;
-        if (w * h < 1280u * 720u && threads > 4) threads = 4;
+        unsigned cap = (w * h >= 1280u * 720u) ? 6u : 4u;
+        if (threads > cap) threads = cap;
         vpx_codec_dec_cfg_t cfg = {.threads = threads, .w = w, .h = h};
         ok = d->vpx_ok = vpx_codec_dec_init(&d->vpx, vp8 ? vpx_codec_vp8_dx() : vpx_codec_vp9_dx(), &cfg, 0) == VPX_CODEC_OK;
     }
     plat_mutex_unlock(&lock);
+    plat_mutex_unlock(&dec_mu);
     rt_log("codec: %s decoder %#llx %ux%u on the host (%s%s)", av1 ? "AV1" : "VP9", (unsigned long long)key, w, h,
            av1 ? "dav1d" : "libvpx", ok ? "" : " failed to start: pictures stay black");
     ret_x(c, 0);
@@ -617,6 +663,7 @@ static void h264_init(Cpu *c, uint64_t key, unsigned w, unsigned h, const uint8_
         ret_x(c, 0x1c0001u);
         return;
     }
+    plat_mutex_lock(&dec_mu);
     plat_mutex_lock(&lock);
     Dec *d = dec_of(key);
     if (!d) d = dec_of(0);
@@ -624,6 +671,7 @@ static void h264_init(Cpu *c, uint64_t key, unsigned w, unsigned h, const uint8_
     dec_free(d);
     d->key = key, d->is_h264 = 1, d->h264 = x;
     plat_mutex_unlock(&lock);
+    plat_mutex_unlock(&dec_mu);
     rt_log("codec: H.264 decoder %#llx %ux%u on the host (%s), configuration %zu bytes%s", (unsigned long long)key, w, h,
            h264_backend(), config_size, config && config_size && config[0] == 1 ? " (avcC)" : "");
     ret_x(c, 0);
@@ -640,10 +688,12 @@ static void ov_h264_init_rm(Cpu *c) { h264_init(c, arg_x(c, 0), arg_x(c, 2) & 0x
 
 // Result FinalizeVp9Decoder(Vp9DecoderType *)
 static void ov_vp9_fini(Cpu *c) {
+    plat_mutex_lock(&dec_mu);
     plat_mutex_lock(&lock);
     Dec *d = dec_of(arg_x(c, 0));
     if (d) dec_free(d);
     plat_mutex_unlock(&lock);
+    plat_mutex_unlock(&dec_mu);
     ret_x(c, 0);
 }
 
@@ -651,6 +701,7 @@ static void ov_vp9_fini(Cpu *c) {
 // already-signalled (S_FILLED) buffers through TryWaitSyncPoint + Release/Acquire before pausing its event manager, so
 // leave S_FILLED H.264 slots signalled as hardware syncpoints do while still dropping queued packets and reorder frames.
 static void ov_vp9_flush(Cpu *c) {
+    plat_mutex_lock(&dec_mu);
     plat_mutex_lock(&lock);
     Dec *d = dec_of(arg_x(c, 0));
     if (d && !d->is_h264)
@@ -659,6 +710,7 @@ static void ov_vp9_flush(Cpu *c) {
     if (d) queue_drop(d);   // and so are the packets not decoded yet
     if (d && d->is_h264) pics_drop(d), h264_flush(d->h264);
     plat_mutex_unlock(&lock);
+    plat_mutex_unlock(&dec_mu);
     TRACE("flush");
     ret_x(c, 0);
 }
@@ -807,6 +859,7 @@ static void ov_vp9_submit(Cpu *c) {
     size_t size = arg_x(c, 3);
     int64_t pts = (int64_t)arg_x(c, 4);
     int end = (int)(arg_x(c, 5) & 1);
+    plat_mutex_lock(&dec_mu);
     plat_mutex_lock(&lock);
     Dec *d = dec_of(key);
     Slot *s = d && !d->qn ? oldest_wait(d) : NULL;
@@ -822,6 +875,7 @@ static void ov_vp9_submit(Cpu *c) {
         int waiting = d ? d->qn : 0;
         int can_accept = d && (oldest_wait(d) != NULL || d->qn < QUEUED);
         plat_mutex_unlock(&lock);
+        plat_mutex_unlock(&dec_mu);
         if (queued && can_accept) codec_signal_event(c, event_for(c, key));
         TRACE("submit %zu bytes pts %lld%s: %s (%d queued)", size, (long long)pts, end ? " end" : "",
               queued ? "queued for the next reserved buffer" : "not ready", waiting);
@@ -836,6 +890,7 @@ static void ov_vp9_submit(Cpu *c) {
     if (id) *id = d->seq;
     int can_accept = d && (oldest_wait(d) != NULL || d->qn < QUEUED);
     plat_mutex_unlock(&lock);
+    plat_mutex_unlock(&dec_mu);
     ni_notify_dirty(dirty, ndirty);
     for (int k = 0; k < n; k++) codec_signal_event(c, wake[k]);
     if (can_accept) codec_signal_event(c, event_for(c, key));
@@ -851,6 +906,7 @@ static void ov_vp9_acquire(Cpu *c) {
     uint64_t wake[SLOTS * WAITERS];
     NiDirty dirty[SLOTS];
     int n = 0, ndirty = 0;
+    plat_mutex_lock(&dec_mu);
     plat_mutex_lock(&lock);
     Dec *d = dec_of(key);
     int got = -1;
@@ -874,6 +930,7 @@ static void ov_vp9_acquire(Cpu *c) {
     }
     int can_accept = d && (oldest_wait(d) != NULL || d->qn < QUEUED);
     plat_mutex_unlock(&lock);
+    plat_mutex_unlock(&dec_mu);
     if (got < 0) rt_log("codec: AcquireVp9DecoderOutputBuffer with every registered buffer reserved");
     else TRACE("acquire: buffer %d", got);
     ni_notify_dirty(dirty, ndirty);
@@ -927,13 +984,22 @@ static void ov_read_nv12(Cpu *c) {
         uint32_t cx = x0 < s->w ? x0 : s->w, cy = y0 < s->h ? y0 : s->h;
         uint32_t rw = w < s->w - cx ? w : s->w - cx, rh = h < s->h - cy ? h : s->h - cy;
         size_t n = rw < yp ? rw : yp;   // each row stays inside the caller's pitch and buffer
-        for (uint32_t r = 0; r < rh && ly && r * yp + n <= ys; r++)
-            memcpy(ly + r * yp, s->nv12 + (size_t)(cy + r) * s->w + cx, n);
+        if (ly && cx == 0 && rw == s->w && yp == s->w && (size_t)rh * yp <= ys) {
+            memcpy(ly, s->nv12 + (size_t)cy * s->w, (size_t)rh * s->w);
+        } else {
+            for (uint32_t r = 0; r < rh && ly && r * yp + n <= ys; r++)
+                memcpy(ly + r * yp, s->nv12 + (size_t)(cy + r) * s->w + cx, n);
+        }
         const uint8_t *uv = s->nv12 + (size_t)s->w * s->h;
         uint32_t uw = 2 * ((rw + 1) / 2), uh = (rh + 1) / 2, ux = 2 * (cx / 2), uy = cy / 2;
+        uint32_t src_uv_stride = 2 * cw(s->w);
         n = uw < uvp ? uw : uvp;
-        for (uint32_t r = 0; r < uh && luv && r * uvp + n <= uvs; r++)
-            memcpy(luv + r * uvp, uv + (size_t)(uy + r) * 2 * cw(s->w) + ux, n);
+        if (luv && ux == 0 && uw == src_uv_stride && uvp == src_uv_stride && (size_t)uh * uvp <= uvs) {
+            memcpy(luv, uv + (size_t)uy * src_uv_stride, (size_t)uh * src_uv_stride);
+        } else {
+            for (uint32_t r = 0; r < uh && luv && r * uvp + n <= uvs; r++)
+                memcpy(luv + r * uvp, uv + (size_t)(uy + r) * src_uv_stride + ux, n);
+        }
     }
     int64_t pts = s ? s->pts : -1;
     static volatile int32_t image_stats;

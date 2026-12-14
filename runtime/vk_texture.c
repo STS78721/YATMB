@@ -88,8 +88,8 @@ typedef struct {
     view_t v;
     tex_t t;
 } TexSlot;
-typedef struct { samp_par p; VkSampler s, sp; uint8_t used; } SampSlot;   // s: vk_sampler_for(&p) once looked up; sp:
-                                                                           // its point-sampled form (vk_sampler_point_by_id_locked)
+typedef struct { samp_par p; VkSampler s, s_nocmp, sp; uint8_t used; } SampSlot;   // s: vk_sampler_for(&p); s_nocmp:
+                                                                                    // non-compare copy; sp: point-sampled
 enum { DESC_TEXTURE = 1, DESC_SAMPLER };
 typedef struct {
     uint32_t kind, serial;
@@ -2711,8 +2711,19 @@ VkSampler vk_sampler_by_id_locked(const dpool_ref *pool, int id) {
     DescSlot *d = descriptor_slot(pool, id, 1u << 12, 0);
     if (d && d->kind == DESC_SAMPLER) {
         SampSlot *s = &d->u.sampler;
-        if (!s->s) s->s = sampler_for(c, &s->p);
-        v = s->s;
+        // Non-shadow sampler lookups must bind compareEnable=VK_FALSE even if the game reused
+        // a compare-enabled NVN sampler slot for ordinary color/VSM fetches.
+        if (s->p.cmp_mode) {
+            if (!s->s_nocmp) {
+                samp_par k = s->p;
+                k.cmp_mode = 0;
+                s->s_nocmp = sampler_for(c, &k);
+            }
+            v = s->s_nocmp;
+        } else {
+            if (!s->s) s->s = sampler_for(c, &s->p);
+            v = s->s;
+        }
     }
     return v;
 }
@@ -2728,6 +2739,7 @@ VkSampler vk_sampler_point_by_id_locked(const dpool_ref *pool, int id) {
         k.minf = k.minf == NVN_MIN_FILTER_LINEAR ? NVN_MIN_FILTER_NEAREST :
                  k.minf > NVN_MIN_FILTER_LINEAR ? NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST : k.minf;
         k.aniso = 1;
+        k.cmp_mode = 0;
         s->sp = sampler_for(c, &k);
     }
     return s->sp;
@@ -2752,7 +2764,7 @@ VkSampler vk_sampler_shadow_by_id_locked(const dpool_ref *pool, int id, int *mod
     // is in shadow. The builder's func is kept: with near at -w and a 0..1 depth range, LESS is the lit test.
     samp_par k = s->p;
     k.cmp_mode = 1;
-    if (k.cmp_func < NVN_COMPARE_FUNC_NEVER || k.cmp_func > NVN_COMPARE_FUNC_ALWAYS)
+    if (k.cmp_func <= NVN_COMPARE_FUNC_NEVER || k.cmp_func > NVN_COMPARE_FUNC_ALWAYS)
         k.cmp_func = NVN_COMPARE_FUNC_LESS;
     static int logged;
     if (!logged) {

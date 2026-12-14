@@ -984,9 +984,15 @@ int plat_mem_read(uint64_t addr, void *out, size_t n) {
 
 int plat_mem_readable(uint64_t addr, uint64_t n) {
     uint8_t b;
-    uint64_t end = addr + (n ? n : 1);
-    for (uint64_t a = addr; a < end; a = (a | 4095) + 1)
+    uint64_t len = n ? n : 1;
+    if (len > UINT64_MAX - addr) return 0;
+    uint64_t end = addr + len;
+    for (uint64_t a = addr; a < end;) {
         if (!plat_mem_read(a, &b, 1)) return 0;
+        uint64_t next = (a | 4095) + 1;
+        if (next <= a) break;
+        a = next;
+    }
     return 1;
 }
 
