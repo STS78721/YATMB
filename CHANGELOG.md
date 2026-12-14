@@ -5,6 +5,7 @@
 - **6K (`6144x3456`) and 8K (`7680x4320`) internal resolutions.** The game's memory pool grows from 9 GiB to 22 GiB for them, and to 26 GiB on GPUs with 32 GB of VRAM or more; Yoshi's first level uses 18.7 GiB at 8K.
 - **32:9 super ultrawide, `aspect = window` (Hor+/Vert+), and HUD edge docking (`hud_position = 16:9 | edges`).** Supports `32:9` (`3840x1080`, `5120x1440`, `7680x2160`), arbitrary window aspect ratios with Hor+/Vert+ camera projection (`f_7002424940`), narrow-window UI DPI scaling, UMG edge docking (`f_7000793340`), 16:9 movie aspect preservation, fullscreen `auto` monitor detection, and 8K pixel-count capping.
 - **Native HDR10 output:** Unreal Engine's own ST 2084 output renders into 10-bit window textures and an HDR10 swapchain, so nothing is expanded from SDR. Peak brightness, paper white and interface brightness are sliders in F1 → Display and apply at once.
+- **DLSS 5 Neural Rendering** over the temporal upscaler's output, with the player's own `nvngx_dlssnr.dll` beside the executable (not included).
 
 ---
 

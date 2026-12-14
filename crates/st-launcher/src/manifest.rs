@@ -87,6 +87,8 @@ pub struct FeatureFlags {
     #[serde(default)]
     pub hdr: bool,
     #[serde(default)]
+    pub dlss5: bool,
+    #[serde(default)]
     pub shadow_scale: bool,
     #[serde(default)]
     pub fg_mult: bool,
@@ -123,6 +125,7 @@ impl Default for FeatureFlags {
             hires: false,
             hud_position: false,
             hdr: false,
+            dlss5: false,
             shadow_scale: false,
             fg_mult: false,
             reflex: false,

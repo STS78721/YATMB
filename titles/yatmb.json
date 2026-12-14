@@ -102,6 +102,7 @@
     "hires": true,
     "hud_position": true,
     "hdr": true,
+    "dlss5": true,
     "render_scale": true,
     "frame_gen": true,
     "fg_mult": true,

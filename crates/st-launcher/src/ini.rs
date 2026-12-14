@@ -23,6 +23,7 @@ const INI_SECTIONS: &[(&str, &[&str])] = &[
             "dlss_model",
             "hdr",
             "hdr_peak",
+            "dlss5",
             "fsr4_model",
             "sharpness",
             "smaa",

@@ -48,6 +48,7 @@ extern "C" {
 #include "ui/menu.h"
 #include "ui_text.h"
 #include "vk_dlss.h"
+#include "vk_dlssnr.h"
 #include "vk_fg.h"
 #include "vk_framewarp.h"
 #include "vk_fsr4.h"
@@ -714,6 +715,29 @@ static const char *fg_status_note(void) {
     return nullptr;
 }
 
+static void rows_dlss5(void) {
+#ifdef _WIN32
+    if (!vk_gpu_is_nvidia()) return;
+    opt_group(UI_MENU_DLSS5_GROUP);
+    const DlssNrState st = vk_dlssnr_state();
+    const bool sr = vk_fsr4_wanted() ? vk_fsr4_available() : vk_xess_wanted() ? vk_xess_available() : vk_dlss_available();
+    const bool on = !strcmp(cfg_value("NS2_DLSS5"), "on");
+    if (st == DLSSNR_NO_FILE) opt_disable_next(UI_MENU_DLSS5_NO_FILE);
+    else if (st == DLSSNR_NO_GPU) opt_disable_next(UI_MENU_DLSS5_NO_GPU);
+    static const UiTextId onoff[] = {UI_MENU_OFF, UI_MENU_ON};
+    opt_choice("NS2_DLSS5", UI_MENU_DLSS5, onoff, 2, UI_MENU_DLSS5_DESC,
+               st == DLSSNR_FAILED ? menu_text(UI_MENU_DLSS5_FAILED) : on && !sr ? menu_text(UI_MENU_DLSS5_NO_SR) : nullptr);
+    if (!on || st == DLSSNR_NO_FILE || st == DLSSNR_NO_GPU) return;
+    static const char *const sv[] = {"default", "natural", "cinematic"}, *const sn[] = {"Default", "Natural", "Cinematic"};
+    opt_choice_list("NS2_DLSS5_STYLE", UI_MENU_DLSS5_STYLE, sv, sn, 3, UI_MENU_DLSS5_STYLE_DESC);
+    static const char *const pv[] = {"auto", "1", "2", "3"}, *const pn[] = {"Auto", "1", "2", "3"};
+    opt_choice_list("NS2_DLSS5_PRESET", UI_MENU_DLSS5_PRESET, pv, pn, 4, UI_MENU_DLSS5_PRESET_DESC);
+    opt_slider("NS2_DLSS5_INTENSITY", UI_MENU_DLSS5_INTENSITY, 0, 200, UI_MENU_DLSS5_INTENSITY_DESC, 5, "%.0f %%");
+    opt_slider("NS2_DLSS5_STRUCTURE", UI_MENU_DLSS5_STRUCTURE, 0, 200, UI_MENU_DLSS5_STRUCTURE_DESC, 5, "%.0f %%");
+    opt_slider("NS2_DLSS5_TONE", UI_MENU_DLSS5_TONE, 0, 200, UI_MENU_DLSS5_TONE_DESC, 5, "%.0f %%");
+#endif
+}
+
 static void tab_graphics(float scale) {
     opt_begin("##graphics", scale);
     {
@@ -880,6 +904,7 @@ static void tab_graphics(float scale) {
         static const char *const fw_names[] = {"Auto", "Camera stick", "Left stick", "Demo sweep"};
         opt_choice_list("NS2_FRAMEWARP_MODE", UI_MENU_FRAMEWARP_MODE, fw_vals, fw_names, 4, UI_MENU_FRAMEWARP_MODE_DESC);
     }
+    rows_dlss5();
     opt_end();
 }
 

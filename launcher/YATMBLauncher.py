@@ -706,6 +706,7 @@ INI_SECTIONS: list[tuple[str, set[str]]] = [
             "hdr_peak",
             "hdr_paper_white",
             "hdr_ui_brightness",
+            "dlss5",
         },
     ),
     ("frame rate", {"fps_limit"}),
@@ -795,6 +796,7 @@ def clean_default_settings() -> dict[str, str]:
         "hdr_peak": "1000",
         "hdr_paper_white": "203",
         "hdr_ui_brightness": "203",
+        "dlss5": "off",
         "pad_layout": "auto",
         "stick_deadzone": "8",
         "volume": "100",
@@ -1523,7 +1525,9 @@ class YATMBLauncherApp(tk.Tk):
         self._combo_row(left, "Output / Window Size", "output_res",
                         ["1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160", "6144x3456", "7680x4320"])
         self._combo_row(left, "Window Mode", "fullscreen", ["0", "1"], hint="0 = Windowed, 1 = Fullscreen")
-        self._combo_row(left, "Upscaler", "upscaler", ["fsr", "bilinear", "off", "smrs"])
+        self._combo_row(left, "Upscaler", "upscaler", ["fsr", "dlss", "bilinear", "off", "smrs"])
+        self._combo_row(left, "DLSS 5 Neural Rendering", "dlss5", ["off", "on"],
+                        hint="Needs upscaler = dlss and your own nvngx_dlssnr.dll beside yatmb.exe")
         self._combo_row(left, "FSR Sharpness (0-100)", "sharpness", ["0", "40", "60", "80", "90", "100"])
         self._combo_row(left, "V-Sync / Present", "vk_present", ["mailbox", "fifo", "immediate"])
         self._combo_row(left, "Color Preset", "color_preset", ["default", "vivid", "clarity"])
