@@ -47,7 +47,7 @@ Zero Python runtime, zero `.NET` / C# shader translator. All 5 ARM64 modules (`m
 
 ### ⚡ Vulkan 1.4 Fast-Path, Ultrawide, Direct `.nup` & SSE4.2/AVX2
 - **Vulkan 1.4 Auto-Fallback:** Negotiates `VK_API_VERSION_1_4` (`maintenance5` inline shader modules, `maintenance6`, zero-copy `indexTypeUint8`, guarded `hostImageCopy`) with automatic fallback to Vulkan 1.3 and full ReBAR safety for discrete GPUs.
-- **Native 720p–8K + Ultrawide `21:9` / `16:10`:** Switch cleanly between `original`, `720p`–`2160p`, 6K (`6144x3456`), 8K (`7680x4320`), `21:9` (`3440x1440`, `5120x2160`), and `16:10` (`1280x800` Steam Deck, `1920x1200`, `2560x1600`).
+- **Native 720p–8K + Ultrawide `21:9` / `32:9` / `16:10` / `Window`:** Switch cleanly between `original`, `720p`–`2160p`, 6K (`6144x3456`), 8K (`7680x4320`), `21:9` (`3440x1440`, `5120x2160`), `32:9` (`3840x1080`, `5120x1440`, `7680x2160`), `16:10` (`1280x800` Steam Deck, `1920x1200`, `2560x1600`), and arbitrary `Window` (Hor+/Vert+ with optional HUD edge docking).
 - **Direct In-Place `.nup` RomFS & Universal CPUs:** Read `.nup` RomFS directly without duplicating ~20 GB on disk; shipped `libyatmbrt.a` targets **`x86-64-v2` (SSE4.2)** (`0` unguarded AVX2/BMI instructions) while local builds auto-select `x86-64-v3` on AVX2+FMA CPUs.
 
 </td>
@@ -78,7 +78,7 @@ Supports Xbox, DualSense, Steam Deck / Steam Controller, Nintendo Switch / Switc
 | Universal Spatial Scalers (FSR 1.0, NIS, MAKO) & Optical-Flow FG (`2×–4×`) | ✅ Working (NVIDIA, AMD, Intel, Steam Deck; GPU-timestamp paced) |
 | NVIDIA Reflex, AMD Anti-Lag 2, Intel XeLL & Experimental Frame Warp | ✅ Working (Frame Warp opt-in / Experimental, Off by default) |
 | 4–6 GB VRAM Discrete GPU Budget Guard (GTX 1650 / 1060 / RX 570) | ✅ Working (auto headroom/eviction guard + dynamic-res floor protection) |
-| Native `720p–4K` + Ultrawide `21:9` / `16:10` & Direct `.nup` RomFS | ✅ Working |
+| Native `720p–8K` + Ultrawide `21:9` / `32:9` / `16:10` / `Window` & Direct `.nup` RomFS | ✅ Working |
 | Automatic Vulkan 1.4 fast-path & Universal SSE4.2 (`x86-64-v2`) / AVX2 (`v3`) | ✅ Working (`0` validation errors, `0` unguarded AVX/BMI) |
 | Audio (Stereo 2.0 & Native 5.1 Surround), saves, 14 locales & controller input | ✅ Working |
 | Linux & Steam Deck (`x86_64` AppImage — shadow diff-sync, UMA & Wave64 fixes) | ✅ Playable |

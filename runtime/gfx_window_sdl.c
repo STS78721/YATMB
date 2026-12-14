@@ -131,8 +131,9 @@ static void refresh_rate_update(void) {
 }
 
 int gfx_window_monitor_size(int *w, int *h) {
-    if (!g_win) return 0;
-    const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_win));
+    SDL_DisplayID id = g_win ? SDL_GetDisplayForWindow(g_win) : SDL_GetPrimaryDisplay();
+    if (!id) return 0;
+    const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(id);
     if (!m) return 0;
     *w = (int)(m->w * m->pixel_density + 0.5f);
     *h = (int)(m->h * m->pixel_density + 0.5f);

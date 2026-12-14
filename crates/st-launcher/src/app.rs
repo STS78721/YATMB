@@ -1122,7 +1122,10 @@ impl LauncherApp {
                             ("2560x1080", "2560x1080 (21:9 UW)"),
                             ("2560x1440", "2560x1440 (1440p)"),
                             ("3440x1440", "3440x1440 (21:9 UW)"),
+                            ("3840x1080", "3840x1080 (32:9 SUW)"),
+                            ("5120x1440", "5120x1440 (32:9 SUW)"),
                             ("3840x2160", "3840x2160 (4K)"),
+                            ("7680x2160", "7680x2160 (32:9 SUW)"),
                             ("6144x3456", "6144x3456 (6K)"),
                             ("7680x4320", "7680x4320 (8K)"),
                         ],
@@ -1135,12 +1138,26 @@ impl LauncherApp {
                         &[
                             ("fit", "Fit 16:9 (Default)"),
                             ("auto", "Auto (Match Display)"),
+                            ("window", "Window (Hor+/Vert+)"),
                             ("16:9", "16:9 Widescreen"),
                             ("21:9", "21:9 Ultrawide"),
+                            ("32:9", "32:9 Super Ultrawide"),
                             ("16:10", "16:10 (Steam Deck)"),
                             ("stretch", "Stretch"),
                         ],
                     );
+                    if self.manifest.features.hud_position {
+                        self.draw_combo_setting(
+                            ui,
+                            "set_hud_pos",
+                            "HUD Position",
+                            "hud_position",
+                            &[
+                                ("16:9", "Centred 16:9 Area (Default)"),
+                                ("edges", "Screen Edges & Corners"),
+                            ],
+                        );
+                    }
                     self.draw_combo_setting(
                         ui,
                         "set_fs",

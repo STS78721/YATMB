@@ -139,9 +139,13 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_FRAME_GEN] = "Frame generation",
     [UI_MENU_FRAME_GEN_DESC] = "Enables frame interpolation with Nodix Super Motion, FSR 3.1 FG, or XeSS Frame Generation.",
     [UI_MENU_ASPECT] = "Aspect ratio",
-    [UI_MENU_ASPECT_DESC] = "Display aspect ratio: 16:9 (Fit), Auto (matches display), native 21:9 Ultrawide (e.g. "
-                            "3440x1440 / 2560x1080), 16:10 (Steam Deck / 1280x800), or Stretch. Restart for 21:9 / 16:10.",
+    [UI_MENU_ASPECT_DESC] = "Display aspect ratio: 16:9 (Fit), Auto (matches display), Window (fills any window shape "
+                            "Hor+/Vert+), native 21:9 Ultrawide, 32:9 Super Ultrawide (2160p renders 7680x2160), 16:10 "
+                            "(Steam Deck), or Stretch. Restart to change the shape.",
     [UI_MENU_ASPECT_FIT] = "Black bars", [UI_MENU_ASPECT_STRETCH] = "Stretch",
+    [UI_MENU_HUD_POSITION] = "HUD position",
+    [UI_MENU_HUD_POSITION_DESC] = "On non-16:9 shapes (Window / 21:9 / 32:9 / 16:10): keep the HUD in the centred 16:9 "
+                                  "area, or dock each piece to its screen edge or corner.",
     [UI_MENU_FOV] = "Field of view",
     [UI_MENU_FOV_DESC] = "How much of the world the camera shows, in percent of the game's own.",
     [UI_MENU_SHARPNESS] = "Upscaler sharpness",
@@ -461,9 +465,12 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_FRAMEWARP_MODE] = "Режим Frame Warp (Эксп.)",
     [UI_MENU_FRAMEWARP_MODE_DESC] = "Источник ввода для экспериментального Frame Warp: Авто, правый стик, левый стик или демо.",
     [UI_MENU_ASPECT] = "Подгонка картинки под окно",
-    [UI_MENU_ASPECT_DESC] = "Когда форма окна отличается от разрешения игры (картинка 16:9 на экране 21:9): сохранить "
-                            "форму картинки с чёрными полосами или растянуть её на всё окно. Обзор камеры не расширяется.",
+    [UI_MENU_ASPECT_DESC] = "Форма картинки: 16:9 (Fit), Auto (по экрану), Window (под окно Hor+/Vert+), 21:9, 32:9 "
+                            "(2160p — это 7680x2160), 16:10 или Stretch. Широкие форматы показывают больше мира по "
+                            "бокам. Смена формы — после перезапуска.",
     [UI_MENU_ASPECT_FIT] = "Чёрные полосы", [UI_MENU_ASPECT_STRETCH] = "Растянуть",
+    [UI_MENU_HUD_POSITION] = "Положение HUD",
+    [UI_MENU_HUD_POSITION_DESC] = "Для экранов не 16:9: оставить HUD в центре 16:9 или прижать элементы к краям и углам окна.",
     [UI_MENU_FOV] = "Поле зрения",
     [UI_MENU_FOV_DESC] = "Сколько мира показывает камера, в процентах от игрового. Только для версии игры 1.4.3.",
     [UI_MENU_SHARPNESS] = "Резкость FSR",

@@ -81,6 +81,9 @@ pub struct FeatureFlags {
     /// 6K and 8K internal resolutions
     #[serde(default)]
     pub hires: bool,
+    /// HUD position (16:9 area vs screen edges on non-16:9 shapes)
+    #[serde(default)]
+    pub hud_position: bool,
     #[serde(default)]
     pub shadow_scale: bool,
     #[serde(default)]
@@ -116,6 +119,7 @@ impl Default for FeatureFlags {
             dlss_preset: false,
             dlss_model: false,
             hires: false,
+            hud_position: false,
             shadow_scale: false,
             fg_mult: false,
             reflex: false,
@@ -327,6 +331,7 @@ impl TitleManifest {
         map.insert("output_res".to_owned(), "1920x1080".to_owned());
         map.insert("window_size".to_owned(), "1920x1080".to_owned());
         map.insert("aspect".to_owned(), "fit".to_owned());
+        map.insert("hud_position".to_owned(), "16:9".to_owned());
         map.insert("fullscreen".to_owned(), "0".to_owned());
         map.insert("upscaler".to_owned(), "fsr".to_owned());
         map.insert("sharpness".to_owned(), "80".to_owned());

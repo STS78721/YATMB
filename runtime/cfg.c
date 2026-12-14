@@ -55,6 +55,7 @@ static const char *const known[] = {
     "VK_PRESENT", "VK_RECORDER", "VK_SSBO_ALIGN", "VK_SUBGROUP", "VK_SUBGROUP_PIN", "VK_VALIDATION", "VOLUME", "VRAM_HEADROOM", "VS_OUTS",
     "WB_EXACT", "WB_FENCE_LIMIT", "WINDOW_SIZE", "XESS_PRESET", "XLATE", "XLATE_ID", "XLATE_PROCS", "ZERO_UPLOAD", "ZSTD_CHECK", "ZSTD_NATIVE",
     "ANTILAG2",
+    "HUD_POSITION",
     "DLSS_MODEL",
     "DLSS_LOG",
     "FSR4_MODEL",
@@ -83,7 +84,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"RESOLUTION", "graphics"}, {"ANISO", "graphics"}, {"UPSCALER", "display"},
     {"UPSCALER_PRESET", "display"}, {"REFLEX", "display"},
     {"LOW_LATENCY", "display"}, {"FRAME_GEN", "display"}, {"XESS_PRESET", "display"},
-    {"SHARPNESS", "display"}, {"ASPECT", "display"}, {"FOV", "display"}, {"RES_HOOK", "display"}, {"OPERATION_MODE", "display"},
+    {"SHARPNESS", "display"}, {"ASPECT", "display"}, {"HUD_POSITION", "display"}, {"FOV", "display"}, {"RES_HOOK", "display"}, {"OPERATION_MODE", "display"},
     {"VK_NOOPT", "display"}, {"COLOR_PRESET", "display"},
     {"COLOR_BRIGHTNESS", "display"}, {"COLOR_CONTRAST", "display"}, {"COLOR_SATURATION", "display"},
     {"COLOR_GAMMA", "display"},
@@ -166,7 +167,9 @@ static const CfgMeta metas[] = {
     {"FG_STILL", "1", "0|1", LIVE},
     {"FG_FLOW", "80", "10..100", LIVE},
     {"XESS_PRESET", "quality", "native|quality|balanced|performance|ultra_performance", RESTART},
-    {"ASPECT", "fit", "fit|auto|16:9|21:9|16:10|stretch", LIVE}, {"FOV", "100", "70..140", LIVE},
+    {"ASPECT", "fit", "fit|auto|window|16:9|21:9|32:9|16:10|stretch", LIVE},
+    {"HUD_POSITION", "16:9", "16:9|edges", LIVE},   // NS2_ASPECT=window/ultrawide: HUD in the 16:9 area or at the edges
+    {"FOV", "100", "70..140", LIVE},
     // colour adjustment (vk_color.c); the preset is the menu's, the four values are what the present uses
     {"COLOR_PRESET", "default", "default|vivid|clarity|custom", LIVE}, {"COLOR_BRIGHTNESS", "0", "-30..30", LIVE},
     {"COLOR_CONTRAST", "100", "70..150", LIVE}, {"COLOR_SATURATION", "100", "50..200", LIVE},

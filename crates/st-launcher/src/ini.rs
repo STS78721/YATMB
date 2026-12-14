@@ -14,6 +14,7 @@ const INI_SECTIONS: &[(&str, &[&str])] = &[
             "window_size",
             "output_res",
             "aspect",
+            "hud_position",
             "gpu_name",
             "vk_present",
             "upscaler",
