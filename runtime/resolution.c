@@ -143,7 +143,24 @@ uint64_t res_heap_extra_kib(void) {
     return (uint64_t)ceil(DTA_KIB * (1.0 + grow) / 1024.0) * 1024 - DTA_KIB;
 }
 
-uint64_t res_heap_extra_bytes(void) { return ((res_heap_extra_kib() << 10) + 0x1fffff) & ~0x1fffffull; }
+static int parse_mtf_lines_cfg(void);
+
+// Unreal Engine 5 takes its render targets from the application pool. The console's 9 GiB, and 16 GiB too, run out at
+// 7680x4320 when a level loads (the engine aborts on a 255 MiB allocation; Yoshi's first level was seen to use 18.7
+// GiB), so frames above 2160 lines get a pool of 22 GiB, and 26 GiB on a GPU with 32 GB or more (such a GPU reports a
+// little under 32 GiB). Only what the game allocates is committed on the host.
+#define UE5_HIRES_EXTRA (13ull << 30)
+#define UE5_HIRES_EXTRA_32GB (17ull << 30)
+uint64_t res_heap_extra_bytes(void) {
+    uint64_t extra = ((res_heap_extra_kib() << 10) + 0x1fffff) & ~0x1fffffull;
+    if (game_profile_has(GAME_QUIRK_UE5_CVAR_RES) && parse_mtf_lines_cfg() > 2160) {
+        uint64_t vram = vk_vram_bytes_early();
+        extra += vram >= 31ull << 30 ? UE5_HIRES_EXTRA_32GB : UE5_HIRES_EXTRA;
+        rt_log("resolution: %llu MiB of video memory; the game's memory pool grows by %llu MiB",
+               (unsigned long long)(vram >> 20), (unsigned long long)(extra >> 20));
+    }
+    return extra;
+}
 
 // ---- the HeapDef table. BYML version 2..7, little endian ("YB"): a hash node is {u8 0xC1, u24 count} and count
 // entries {u24 key index, u8 type, u32 value}; an int (type 0xD1) is stored in the entry, so a size changes in place.
@@ -461,6 +478,7 @@ void res_live_snapshot(unsigned win_sz[2], unsigned crop_sz[2], unsigned out_tgt
 // Mario Tennis Fever picks a 16:9 frame in subsdk0 f_700205e8fc, then scale mode 1/2 at
 // *(*(0x7002560000+0xef0)) shrinks it (mode 2 -> 2/3). Stock docked ends at 1706x960.
 #define MTF_LINES_MAX 2160
+#define UE5_LINES_MAX 4320   // 7680x4320; Unreal Engine 5 sizes its targets from r.SetRes, up to 16384 a side
 
 static int g_mtf_boot_lines = -1;
 static volatile uint32_t g_mtf_base_w, g_mtf_base_h, g_mtf_tgt_w, g_mtf_tgt_h;
@@ -470,7 +488,8 @@ static int parse_mtf_lines_cfg(void) {
     if (!v || !strcmp(v, "original")) return 0;
     int lines = atoi(v);
     if (lines < 360) return 0;
-    return lines > MTF_LINES_MAX ? MTF_LINES_MAX : lines & ~1;
+    int max = game_profile_has(GAME_QUIRK_UE5_CVAR_RES) ? UE5_LINES_MAX : MTF_LINES_MAX;
+    return lines > max ? max : lines & ~1;
 }
 
 static int mtf_latch_boot_lines(void) {

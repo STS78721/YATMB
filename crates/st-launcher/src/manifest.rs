@@ -78,6 +78,9 @@ pub struct FeatureFlags {
     pub dlss_preset: bool,
     #[serde(default)]
     pub dlss_model: bool,
+    /// 6K and 8K internal resolutions
+    #[serde(default)]
+    pub hires: bool,
     #[serde(default)]
     pub shadow_scale: bool,
     #[serde(default)]
@@ -112,6 +115,7 @@ impl Default for FeatureFlags {
             upscaler_preset: false,
             dlss_preset: false,
             dlss_model: false,
+            hires: false,
             shadow_scale: false,
             fg_mult: false,
             reflex: false,

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **6K (`6144x3456`) and 8K (`7680x4320`) internal resolutions.** The game's memory pool grows from 9 GiB to 22 GiB for them, and to 26 GiB on GPUs with 32 GB of VRAM or more; Yoshi's first level uses 18.7 GiB at 8K.
+
+---
+
 ## SteelTemple YATMB 0.5.1 — Direct-`.nup` Zstd Shader Prewarming Fix (#36), Cutscene Decode & Runtime Hardening
 
 Targeted stability & tooling patch fixing direct-`.nup` shader prewarming and hardening runtime memory/sampler/video paths across Windows, Linux, and Steam Deck.

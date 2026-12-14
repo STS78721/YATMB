@@ -255,6 +255,7 @@ void movie_tick(Cpu *c);                                   // at every present, 
                                                            // decoded movie frames over when due, signals their events
 // ---- game resolution (resolution.c): TOTK_OUTPUT_RES, TOTK_RENDER_SCALE
 uint64_t res_heap_extra_bytes(void);                       // added to the application pool (mem_init), 2 MiB steps
+uint64_t vk_vram_bytes_early(void);                       // the GPU's video memory before vk_init; 0 = unknown (vk_device.c)
 uint64_t res_heap_extra_kib(void);                         // added to the HeapDef texture heap and its parent; 0 = none
 int res_heapdef_build(const void *in, size_t n, void **out, size_t *out_n);   // the HeapDef table (.byml.zs) with
                                                            // the grown heaps, malloc'd; 0 = cannot (logged)
