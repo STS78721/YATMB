@@ -707,9 +707,9 @@ static void tab_graphics(float scale) {
         opt_choice_list("NS2_RESOLUTION", UI_MENU_RESOLUTION, vals, names, 6, UI_MENU_RESOLUTION_DESC);
     }
     {
-        static const char *const asp_vals[] = {"fit", "auto", "16:9", "21:9", "16:10", "stretch"};
-        static const char *const asp_names[] = {"16:9 (Fit)", "Auto (Display)", "16:9", "21:9 Ultrawide", "16:10", "Stretch"};
-        opt_choice_list("NS2_ASPECT", UI_MENU_ASPECT, asp_vals, asp_names, 6, UI_MENU_ASPECT_DESC);
+        static const char *const asp_vals[] = {"fit", "auto", "window", "16:9", "21:9", "16:10", "stretch"};
+        static const char *const asp_names[] = {"16:9 (Fit)", "Auto (Display)", "Window", "16:9", "21:9 Ultrawide", "16:10", "Stretch"};
+        opt_choice_list("NS2_ASPECT", UI_MENU_ASPECT, asp_vals, asp_names, 7, UI_MENU_ASPECT_DESC);
     }
     {
         static const char *const rs_vals[] = {"game", "33", "50", "58", "67", "75", "85", "100", "125", "150"};
