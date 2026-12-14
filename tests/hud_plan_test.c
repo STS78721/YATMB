@@ -79,6 +79,26 @@ int main(void) {
     float dx, dy;
     HudRect bl = hud_place(&wide, &hud_pieces[0], &dx, &dy);
     CHECK(NEAR(bl.x, 28) && NEAR(dx, -320));
+    // the in-game rule (hud_dock.c): a child anchored to a point of the centred design canvas moves by its anchor
+    hud_dock_offset(&wide, 0, 1, &dx, &dy);
+    CHECK(NEAR(dx, -320) && NEAR(dy, 0));
+    hud_dock_offset(&wide, 1, 0, &dx, &dy);
+    CHECK(NEAR(dx, 320) && NEAR(dy, 0));
+    hud_dock_offset(&wide, 0.5f, 0.5f, &dx, &dy);
+    CHECK(NEAR(dx, 0) && NEAR(dy, 0));
+    CHECK(hud_is_area_16x9(&wide, (HudRect){320, 0, 1920, 1080}));
+    CHECK(!hud_is_area_16x9(&wide, (HudRect){0, 0, 2560, 1080}));
+    HudPlan tall = hud_plan(1600, 1200, 1);
+    hud_dock_offset(&tall, 0, 1, &dx, &dy);
+    CHECK(NEAR(dx, 0) && NEAR(dy, 150));
+    CHECK(hud_is_area_16x9(&tall, (HudRect){0, 150, 1600, 900}));
+    for (size_t k = 0; k < sizeof ladder / sizeof *ladder; k++) {
+        HudPlan off = hud_plan(ladder[k][0], ladder[k][1], 0);
+        for (float a = 0; a <= 1; a += 0.5f) {
+            hud_dock_offset(&off, a, 1 - a, &dx, &dy);
+            CHECK(NEAR(dx, 0) && NEAR(dy, 0));   // 16:9 setting: no move anywhere
+        }
+    }
     if (fails) return 1;
     puts("hud_plan_test: ok");
     return 0;

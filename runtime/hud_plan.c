@@ -21,30 +21,43 @@ HudPlan hud_plan(int window_w, int window_h, int edges) {
     return p;
 }
 
-// One axis: a piece at [pos, pos + size) of a design span of `span`, anchored at the start (0), centre (1) or end (2)
-// of an area [a0, a0 + alen), at scale s.
-static float place_axis(int where, float pos, float size, float span, float a0, float alen, float s) {
-    if (where == 0) return a0 + pos * s;
-    if (where == 2) return a0 + alen - (span - pos) * s;
-    return a0 + alen / 2 + (pos - span / 2) * s;
+void hud_dock_offset(const HudPlan *plan, float anchor_x, float anchor_y, float *dx, float *dy) {
+    const HudRect *a = &plan->area_16x9, *h = &plan->hud_area;
+    *dx = h->x - a->x + anchor_x * (h->w - a->w);
+    *dy = h->y - a->y + anchor_y * (h->h - a->h);
+}
+
+static float absf(float v) { return v < 0 ? -v : v; }
+
+int hud_is_area_16x9(const HudPlan *plan, HudRect r) {
+    const HudRect *a = &plan->area_16x9;
+    return absf(r.x - a->x) < 1.5f && absf(r.y - a->y) < 1.5f && absf(r.w - a->w) < 1.5f && absf(r.h - a->h) < 1.5f;
 }
 
 HudRect hud_place(const HudPlan *plan, const HudPiece *p, float *dx, float *dy) {
-    int hx = p->anchor % 3, vy = p->anchor / 3;
-    const HudRect *area = &plan->hud_area;
-    HudRect whole = {0, 0, (float)plan->window_w, (float)plan->window_h};
-    if (p->game_docks_window) area = &whole;   // one move per piece: the game already docks it
-    float s = plan->ui_scale;
-    const HudRect *r = &p->rect_1080p;
-    HudRect out = {place_axis(hx, r->x, r->w, HUD_DESIGN_W, area->x, area->w, s),
-                   place_axis(vy, r->y, r->h, HUD_DESIGN_H, area->y, area->h, s), r->w * s, r->h * s};
-    const HudRect *base_area = p->game_docks_window ? &whole : &plan->area_16x9;
-    if (dx) *dx = out.x - place_axis(hx, r->x, r->w, HUD_DESIGN_W, base_area->x, base_area->w, s);
-    if (dy) *dy = out.y - place_axis(vy, r->y, r->h, HUD_DESIGN_H, base_area->y, base_area->h, s);
+    // the game lays the piece out in the 16:9 area by its anchor; edges then moves it by that anchor's offset
+    float s = plan->ui_scale, fx = (p->anchor % 3) / 2.0f, fy = (p->anchor / 3) / 2.0f;
+    const HudRect *r = &p->rect_1080p, *a = &plan->area_16x9;
+    HudRect out = {a->x + fx * a->w + (r->x - fx * HUD_DESIGN_W) * s, a->y + fy * a->h + (r->y - fy * HUD_DESIGN_H) * s,
+                   r->w * s, r->h * s};
+    float ox = 0, oy = 0;
+    if (p->game_docks_window) {
+        // one move per piece: the game already anchors it to the window, not to the 16:9 area
+        HudPlan whole = *plan;
+        whole.hud_area = (HudRect){0, 0, (float)plan->window_w, (float)plan->window_h};
+        hud_dock_offset(&whole, fx, fy, &ox, &oy);
+        out.x += ox, out.y += oy, ox = oy = 0;
+    } else {
+        hud_dock_offset(plan, fx, fy, &ox, &oy);
+        out.x += ox, out.y += oy;
+    }
+    if (dx) *dx = ox;
+    if (dy) *dy = oy;
     return out;
 }
 
-// Probed from 1920x1080 shots of the 1.0.2 build (proof/2026-12-14-hud/README.md has the table and the shots).
+// Probed from 1920x1080 shots of the 1.0.2 build (proof/2026-12-14-hud/README.md has the table and the shots). In game
+// the anchors come from the game's own canvas slots (hud_dock.c); this table is the test and render input.
 const HudPiece hud_pieces[] = {
 // The habitat portrait hides while a dialog shows (walk clip, 2026-12-14), so "play" and "dialog" are separate layers.
     {"portrait (L + Mr. Book)", "portrait", "play", HUD_BOTTOM_LEFT, {28, 880, 162, 135}, 0},

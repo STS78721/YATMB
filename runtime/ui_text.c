@@ -144,7 +144,7 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_ASPECT_FIT] = "Black bars", [UI_MENU_ASPECT_STRETCH] = "Stretch",
     [UI_MENU_HUD_POSITION] = "HUD position",
     [UI_MENU_HUD_POSITION_DESC] = "With Aspect ratio = Window: keep the HUD in the 16:9 area, or move each piece to its own "
-                                  "screen edge or corner (screen edges: not active yet in this build). Restart to apply.",
+                                  "screen edge or corner.",
     [UI_MENU_FOV] = "Field of view",
     [UI_MENU_FOV_DESC] = "How much of the world the camera shows, in percent of the game's own.",
     [UI_MENU_SHARPNESS] = "Upscaler sharpness",

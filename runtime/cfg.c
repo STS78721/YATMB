@@ -168,7 +168,8 @@ static const CfgMeta metas[] = {
     {"FG_FLOW", "80", "10..100", LIVE},
     {"XESS_PRESET", "quality", "native|quality|balanced|performance|ultra_performance", RESTART},
     {"ASPECT", "fit", "fit|auto|window|16:9|21:9|16:10|stretch", LIVE},
-    {"HUD_POSITION", "16:9", "16:9|edges", RESTART},   // NS2_ASPECT=window: HUD in the 16:9 area or at the edges {"FOV", "100", "70..140", LIVE},
+    {"HUD_POSITION", "16:9", "16:9|edges", LIVE},   // NS2_ASPECT=window: HUD in the 16:9 area or at the edges
+    {"FOV", "100", "70..140", LIVE},
     // colour adjustment (vk_color.c); the preset is the menu's, the four values are what the present uses
     {"COLOR_PRESET", "default", "default|vivid|clarity|custom", LIVE}, {"COLOR_BRIGHTNESS", "0", "-30..30", LIVE},
     {"COLOR_CONTRAST", "100", "70..150", LIVE}, {"COLOR_SATURATION", "100", "50..200", LIVE},

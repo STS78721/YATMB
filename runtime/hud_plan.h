@@ -1,7 +1,7 @@
 // HUD placement for NS2_ASPECT=window (baseline A5): one pure decision from the window size and the HUD position
-// setting, used by the UI DPI hook (resolution.c __wrap_f_7002d7a41c, ui_scale), the host unit test
-// (tests/hud_plan_test.c) and the offline render (tools/hud_plan_render.py through tests/hud_plan_cli.c). Spike: the
-// game lever that moves pieces to the window's edges is not found yet; NS2_HUD_POSITION=edges has no effect in game.
+// setting, used by the UI DPI hook (resolution.c __wrap_f_7002d7a41c, ui_scale), the canvas paint hook
+// (hud_dock.c, hud_is_area_16x9 and hud_dock_offset), the host unit test (tests/hud_plan_test.c) and the offline
+// render (tools/hud_plan_render.py through tests/hud_plan_cli.c).
 #pragma once
 
 typedef struct { float x, y, w, h; } HudRect;
@@ -18,7 +18,7 @@ typedef struct {
     float ui_scale;       // UI size against the game's 1080p scale: min(w / 1920, h / 1080), 1 at 1920x1080
     HudRect area_16x9;    // the centred 16:9 area of that scale, in window pixels
     HudRect hud_area;     // what edge-anchored HUD pieces lay out against: the window (edges) or area_16x9
-    int full_window_hud;  // HUD pieces dock to the window (no game lever yet: proof/2026-12-14-hud/README.md)
+    int full_window_hud;  // HUD pieces dock to the window's edges and corners
 } HudPlan;
 
 // A HUD piece as the game places it at 1920x1080 (design pixels), from a probe of the real game.
@@ -33,6 +33,13 @@ typedef struct {
 // HUD position row: NS2_HUD_POSITION = 16:9 (pieces stay in the centred 16:9 area) | edges (pieces go to the window's
 // edges and corners).
 HudPlan hud_plan(int window_w, int window_h, int edges);
+
+// The offset, in window pixels, that moves a point anchored at (anchor_x, anchor_y) of area_16x9 (0 left or top,
+// 0.5 centre, 1 right or bottom) to the same anchor of hud_area. Zero at the centre, at 16:9 and with the 16:9 setting.
+void hud_dock_offset(const HudPlan *plan, float anchor_x, float anchor_y, float *dx, float *dy);
+
+// r (window pixels) is the plan's 16:9 area, within a pixel: the game's centred 1280x720 design canvas.
+int hud_is_area_16x9(const HudPlan *plan, HudRect r);
 
 // Where piece p lands under plan, in window pixels, and its offset against the 16:9-area placement.
 HudRect hud_place(const HudPlan *plan, const HudPiece *p, float *dx, float *dy);
