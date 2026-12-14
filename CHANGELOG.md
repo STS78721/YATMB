@@ -1,5 +1,22 @@
 # Changelog
 
+## SteelTemple YATMB 0.5.1 — Direct-`.nup` Zstd Shader Prewarming Fix (#36), Cutscene Decode & Runtime Hardening
+
+Targeted stability & tooling patch fixing direct-`.nup` shader prewarming and hardening runtime memory/sampler/video paths across Windows, Linux, and Steam Deck.
+
+### Fixes
+
+- **Fixed Direct-`.nup` Shader Prewarming Error (`with_region requires uncompressed RAW entry (got zstd)`) (fixes [#36](https://github.com/STS78721/YATMB/issues/36)):**
+  - Updated `st-recomp prewarm-shaders` (`crates/st-shaders/src/containers/romfs.rs`) to stream-decompress zstd-compressed containers (such as `PJ045/Content/Paks/PJ045-Sage.pak`) inside `TOTKRFS2` direct-`.nup` dumps into an auto-cleaned temporary file for lock-free random-access scanning with constant memory usage (~512 KB), and added `TOTKRFS3` loose-folder index support.
+- **Hardened Memory-Readability Range Checks (`runtime/platform/win32.c`, `runtime/platform/linux.c`):**
+  - Guarded `plat_mem_readable(addr, n)` against 64-bit address wraparound past `2^64` on both Windows and Linux.
+- **Vulkan Sampler Compare-Mode Compliance (`runtime/vk_texture.c`):**
+  - Cached non-compare (`compareEnable = VK_FALSE`) sampler variants for ordinary color lookups and guarded `NVN_COMPARE_FUNC_NEVER` fallbacks on auto-compare shadow samplers.
+- **Optimized Host VP9 Cutscene Decoding (`runtime/ov_codec.c`):**
+  - Added SSE2-vectorized NV12 UV interleaving (`x86-64-v2` safe), `O(1)` frame buffer swaps, non-blocking decode overlap off the consumer mutex, and capped `libvpx` tile threads so audio and render threads stay unstarved.
+
+---
+
 ## SteelTemple YATMB 0.5.0 — Tier 1 UE5 Hybrid Frame Generation, All-Vendor FG/Low-Latency Parity, FSR 3.1 Crash Fix & 4–6 GB VRAM Guard
 
 Major graphics, stability, and hardware-compatibility release fixing all reported `0.4.0` gameplay issues (`#27`, `#28`, `#29`) and bringing *Yoshi and the Mysterious Book* to complete all-vendor Tier 1 Hybrid Frame Generation parity.

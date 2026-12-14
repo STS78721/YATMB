@@ -201,7 +201,7 @@ def read_version() -> str:
         txt = vfile.read_text(encoding="utf-8-sig").strip()
         if txt:
             return txt.splitlines()[0].strip()
-    return "0.5.0"
+    return "0.5.1"
 
 
 def version_slug(ver: str) -> str:
