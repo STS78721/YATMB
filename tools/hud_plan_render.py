@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LADDER = [(1920, 1080), (2688, 1216), (1600, 1200), (1240, 1080), (2560, 1080), (5120, 1440), (640, 480), (1080, 1920)]
-COLOURS = {'play': '#4caf50', 'dialog': '#2196f3', 'book': '#ff9800'}
+COLOURS = {'play': '#4caf50', 'dialog': '#2196f3', 'pause': '#ff9800'}
 
 
 def svg(plan):
@@ -32,7 +32,7 @@ def svg(plan):
         out.append(f'<text x="{12 + s(x):.1f}" y="{22 + s(y):.1f}" font-family="DejaVu Sans" font-size="10" '
                    f'fill="#ffffff">{p["name"]} {p["offset"][0]:+.0f},{p["offset"][1]:+.0f}</text>')
     label = (f'{w}x{h} {"edges" if plan["edges"] else "16:9 area"}  ui_scale {plan["ui_scale"]:.3f}'
-             f'{"  (16:9: identity)" if plan["is_16x9"] else ""}  dashed = 16:9 area; green play, blue dialog, orange book (layers)')
+             f'{"  (16:9: identity)" if plan["is_16x9"] else ""}  dashed = 16:9 area; green play, blue dialog, orange pause (layers)')
     out.append(f'<text x="10" y="{s(h) + 40:.0f}" font-family="DejaVu Sans" font-size="16" fill="#ffffff">{label}</text>')
     out.append('</svg>')
     return '\n'.join(out)

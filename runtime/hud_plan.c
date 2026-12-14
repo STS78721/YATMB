@@ -57,13 +57,16 @@ HudRect hud_place(const HudPlan *plan, const HudPiece *p, float *dx, float *dy) 
 }
 
 // Probed from 1920x1080 shots of the 1.0.2 build (proof/2026-12-14-hud/README.md has the table and the shots). In game
-// the anchors come from the game's own canvas slots (hud_dock.c); this table is the test and render input.
+// the anchors come from the game's own canvas slots (ui_canvas.c); this table is the test and render input.
 const HudPiece hud_pieces[] = {
 // The habitat portrait hides while a dialog shows (walk clip, 2026-12-14), so "play" and "dialog" are separate layers.
     {"portrait (L + Mr. Book)", "portrait", "play", HUD_BOTTOM_LEFT, {28, 880, 162, 135}, 0},
     {"capture frame", "capture frame", "play", HUD_TOP_RIGHT, {1685, 35, 80, 73}, 0},
     {"dialog band", "dialog", "dialog", HUD_BOTTOM_CENTRE, {100, 880, 1720, 170}, 0},
-    {"star counter", "book counters", "book", HUD_TOP_LEFT, {75, 60, 115, 115}, 1},
-    {"medal counter", "book counters", "book", HUD_TOP_LEFT, {80, 240, 110, 100}, 1},
+// The star and medal counters show with the pause menu. On the book page the game hides them with a render translation
+// of -200 units (ui_canvas.c); in a wide window with the 16:9 setting the hidden counters show in the left margin,
+// which the first probe took for the game docking them to the window.
+    {"star counter", "counters", "pause", HUD_TOP_LEFT, {75, 60, 115, 115}, 0},
+    {"medal counter", "counters", "pause", HUD_TOP_LEFT, {80, 240, 110, 100}, 0},
 };
 const int hud_piece_count = sizeof hud_pieces / sizeof hud_pieces[0];

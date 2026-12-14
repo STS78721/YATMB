@@ -1,6 +1,6 @@
 // HUD placement for NS2_ASPECT=window (baseline A5): one pure decision from the window size and the HUD position
 // setting, used by the UI DPI hook (resolution.c __wrap_f_7002d7a41c, ui_scale), the canvas paint hook
-// (hud_dock.c, hud_is_area_16x9 and hud_dock_offset), the host unit test (tests/hud_plan_test.c) and the offline
+// (ui_canvas.c, hud_is_area_16x9 and hud_dock_offset), the host unit test (tests/hud_plan_test.c) and the offline
 // render (tools/hud_plan_render.py through tests/hud_plan_cli.c).
 #pragma once
 

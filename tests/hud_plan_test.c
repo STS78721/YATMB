@@ -79,7 +79,7 @@ int main(void) {
     float dx, dy;
     HudRect bl = hud_place(&wide, &hud_pieces[0], &dx, &dy);
     CHECK(NEAR(bl.x, 28) && NEAR(dx, -320));
-    // the in-game rule (hud_dock.c): a child anchored to a point of the centred design canvas moves by its anchor
+    // the in-game rule (ui_canvas.c): a child anchored to a point of the centred design canvas moves by its anchor
     hud_dock_offset(&wide, 0, 1, &dx, &dy);
     CHECK(NEAR(dx, -320) && NEAR(dy, 0));
     hud_dock_offset(&wide, 1, 0, &dx, &dy);
