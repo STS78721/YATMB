@@ -11,7 +11,8 @@ romfs = ./romfs_packed
 window_size = 1920x1080
 output_res = 1920x1080
 fullscreen = 0
-# aspect = fit (also supports 16:9, 21:9 ultrawide, 16:10, or stretch)
+# aspect = fit (also supports 16:9, 21:9 ultrawide, 32:9 super ultrawide, 16:10, stretch, or auto: the monitor's
+# shape). The resolution setting counts lines: 2160 at 32:9 is 7680x2160.
 aspect = fit
 # gpu_name =
 # upscaler = fsr (options: fsr, fsr4 [AMD FSR 4.1.2 ML], fsr3 [AMD FSR 3.1], dlss [RTX], xess [Intel XeSS 2], nis, mako, bilinear, off)

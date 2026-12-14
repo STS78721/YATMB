@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **6K (`6144x3456`) and 8K (`7680x4320`) internal resolutions.** The game's memory pool grows from 9 GiB to 22 GiB for them, and to 26 GiB on GPUs with 32 GB of VRAM or more; Yoshi's first level uses 18.7 GiB at 8K.
+- **32:9 super ultrawide, and levels that fill wide screens.** `aspect = 32:9`, or `auto` on such a monitor, renders 2160p as `7680x2160`, 1440p as `5120x1440` and 1080p as `3840x1080`. At 21:9 and 32:9 the level cameras no longer stop at a 16:9 picture between black bars: they keep their vertical field of view and show more of the world at the sides. `auto` follows the monitor in fullscreen, where it used the window size setting before. 6K and 8K keep to the pixel count of `7680x4320` in wide shapes.
 
 ---
 

@@ -481,9 +481,10 @@ static void list_gpus(VkInstance inst) {
     g_gpu_n = (int)n;
 }
 
-// Window sizes: the common 16:9 sizes that fit the monitor, the 1920x1080 default and the current size.
-static const int kSizes[][2] = {{1280, 720}, {1366, 768}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3200, 1800},
-                                {3840, 2160}, {6144, 3456}, {7680, 4320}};
+// Window sizes, by area: the common 16:9 and ultrawide sizes that fit the monitor, the 1920x1080 default and the current size.
+static const int kSizes[][2] = {{1280, 720}, {1366, 768}, {1600, 900}, {1920, 1080}, {2560, 1080}, {2560, 1440},
+                                {3840, 1080}, {3440, 1440}, {3200, 1800}, {5120, 1440}, {3840, 2160}, {5120, 2160},
+                                {7680, 2160}, {6144, 3456}, {7680, 4320}};
 enum { MAX_SIZES = sizeof kSizes / sizeof *kSizes + 1 };
 
 static void row_window_size(void) {
@@ -709,9 +710,10 @@ static void tab_graphics(float scale) {
         opt_choice_list("NS2_RESOLUTION", UI_MENU_RESOLUTION, vals, names, n, UI_MENU_RESOLUTION_DESC);
     }
     {
-        static const char *const asp_vals[] = {"fit", "auto", "16:9", "21:9", "16:10", "stretch"};
-        static const char *const asp_names[] = {"16:9 (Fit)", "Auto (Display)", "16:9", "21:9 Ultrawide", "16:10", "Stretch"};
-        opt_choice_list("NS2_ASPECT", UI_MENU_ASPECT, asp_vals, asp_names, 6, UI_MENU_ASPECT_DESC);
+        static const char *const asp_vals[] = {"fit", "auto", "16:9", "21:9", "32:9", "16:10", "stretch"};
+        static const char *const asp_names[] = {"16:9 (Fit)", "Auto (Display)", "16:9", "21:9 Ultrawide", "32:9 Super Ultrawide",
+                                                "16:10", "Stretch"};
+        opt_choice_list("NS2_ASPECT", UI_MENU_ASPECT, asp_vals, asp_names, 7, UI_MENU_ASPECT_DESC);
     }
     {
         static const char *const rs_vals[] = {"game", "33", "50", "58", "67", "75", "85", "100", "125", "150"};

@@ -39,6 +39,7 @@
 #include "gfx_wsys.h"
 #include "host.h"
 #include "platform/platform.h"
+#include "ui/menu.h"
 #include "vk_dlss.h"
 #include "vk_fsr4.h"
 #include "vk_xess.h"
@@ -144,16 +145,21 @@ uint64_t res_heap_extra_kib(void) {
 }
 
 static int parse_mtf_lines_cfg(void);
+static void ue5_frame_size(uint32_t lines, uint32_t *w, uint32_t *h);
 
 // Unreal Engine 5 takes its render targets from the application pool. The console's 9 GiB, and 16 GiB too, run out at
 // 7680x4320 when a level loads (the engine aborts on a 255 MiB allocation; Yoshi's first level was seen to use 18.7
-// GiB), so frames above 2160 lines get a pool of 22 GiB, and 26 GiB on a GPU with 32 GB or more (such a GPU reports a
+// GiB), so frames of more pixels than
+// 3840x2160 (7680x2160 on a 32:9 monitor is one) get a pool of 22 GiB, and 26 GiB on a GPU with 32 GB or more (such a GPU reports a
 // little under 32 GiB). Only what the game allocates is committed on the host.
 #define UE5_HIRES_EXTRA (13ull << 30)
 #define UE5_HIRES_EXTRA_32GB (17ull << 30)
 uint64_t res_heap_extra_bytes(void) {
     uint64_t extra = ((res_heap_extra_kib() << 10) + 0x1fffff) & ~0x1fffffull;
-    if (game_profile_has(GAME_QUIRK_UE5_CVAR_RES) && parse_mtf_lines_cfg() > 2160) {
+    uint32_t w = 0, h = 0;
+    int lines = game_profile_has(GAME_QUIRK_UE5_CVAR_RES) ? parse_mtf_lines_cfg() : 0;
+    if (lines > 0) ue5_frame_size((uint32_t)lines, &w, &h);
+    if ((uint64_t)w * h > 3840ull * 2160) {
         uint64_t vram = vk_vram_bytes_early();
         extra += vram >= 31ull << 30 ? UE5_HIRES_EXTRA_32GB : UE5_HIRES_EXTRA;
         rt_log("resolution: %llu MiB of video memory; the game's memory pool grows by %llu MiB",
@@ -809,41 +815,44 @@ static void ue5_cvar_set_ascii(Cpu *c, uint64_t mgr, const char *name, const cha
     rt_dispatch(c);
 }
 
-static uint32_t ue5_width_for_aspect(uint32_t th, const char *asp) {
-    if (asp && !strcmp(asp, "21:9")) {
-        if (th == 1440) return 3440u;
-        if (th == 1080) return 2560u;
-        if (th == 2160) return 5120u;
-        return ((th * 64u / 27u) & ~1u);
-    }
-    if (asp && !strcmp(asp, "16:10")) {
-        return ((th * 16u / 10u) & ~1u);
-    }
-    if (asp && !strcmp(asp, "auto")) {
-        int ww = 0, wh = 0;
-        gfx_cfg_window_size(&ww, &wh);
-        if (ww > 0 && wh > 0) {
-            double r = (double)ww / (double)wh;
-            if (r >= 2.15) return ue5_width_for_aspect(th, "21:9");
-            if (r >= 1.55 && r <= 1.65) return ue5_width_for_aspect(th, "16:10");
-        }
-    }
-    return ((th * 16u / 9u) & ~1u);
-}
-
-static int ue5_non16x9_active(void) {
+// The frame's shape under NS2_ASPECT, as width over height. auto takes the monitor's shape in fullscreen and the
+// window's otherwise; a shape between the ones below counts as the nearest smaller one, and bars fill the rest.
+static double ue5_frame_aspect(void) {
     const char *asp = cfg_value("NS2_ASPECT");
-    if (!asp) return 0;
-    if (!strcmp(asp, "21:9") || !strcmp(asp, "16:10")) return 1;
+    if (!asp) return 16.0 / 9.0;
+    if (!strcmp(asp, "32:9")) return 32.0 / 9.0;
+    if (!strcmp(asp, "21:9")) return 64.0 / 27.0;
+    if (!strcmp(asp, "16:10")) return 16.0 / 10.0;
     if (!strcmp(asp, "auto")) {
         int ww = 0, wh = 0;
-        gfx_cfg_window_size(&ww, &wh);
+        if (!gfx_cfg_fullscreen() || !gfx_window_monitor_size(&ww, &wh)) gfx_cfg_window_size(&ww, &wh);
         if (ww > 0 && wh > 0) {
             double r = (double)ww / (double)wh;
-            if (r >= 2.15 || (r >= 1.55 && r <= 1.65)) return 1;
+            if (r >= 3.5) return 32.0 / 9.0;
+            if (r >= 2.15) return 64.0 / 27.0;
+            if (r >= 1.55 && r <= 1.65) return 16.0 / 10.0;
         }
     }
-    return 0;
+    return 16.0 / 9.0;
+}
+
+static int ue5_non16x9_active(void) { return fabs(ue5_frame_aspect() - 16.0 / 9.0) > 0.01; }
+
+// The frame NS2_RESOLUTION and NS2_ASPECT ask for: that many lines, as wide as the shape makes them. A wide frame has no
+// more pixels than 7680x4320, the largest size the game's memory pool is made for; above that both sides shrink.
+#define UE5_PIXELS_MAX (7680.0 * 4320.0)
+static void ue5_frame_size(uint32_t lines, uint32_t *w, uint32_t *h) {
+    double asp = ue5_frame_aspect();
+    uint32_t th = lines & ~1u;
+    if (th * asp * th > UE5_PIXELS_MAX + 1.0) th = (uint32_t)sqrt(UE5_PIXELS_MAX / asp) & ~1u;
+    uint32_t tw = (uint32_t)(th * asp + 0.01) & ~1u;
+    if (asp > 2.3 && asp < 2.4) {   // the sizes 21:9 monitors have
+        if (th == 1440) tw = 3440;
+        else if (th == 1080) tw = 2560;
+        else if (th == 2160) tw = 5120;
+    }
+    *w = tw;
+    *h = th;
 }
 
 void __wrap_f_700049829c(Cpu *c) {
@@ -899,8 +908,8 @@ void __wrap_f_700049829c(Cpu *c) {
     }
 
     const char *asp = cfg_value("NS2_ASPECT");
-    uint32_t th = (lines > 0 ? (uint32_t)lines : 1080u) & ~1u;
-    uint32_t tw = ue5_width_for_aspect(th, asp);
+    uint32_t tw, th;
+    ue5_frame_size(lines > 0 ? (uint32_t)lines : 1080u, &tw, &th);
     int pct = 100;
     if (custom_rs) {
         int v = atoi(rs);
@@ -940,6 +949,46 @@ void __wrap_f_700049829c(Cpu *c) {
     c->pc = saved_pc;
     rt_log("resolution: UE5 CVar target %ux%u (NS2_RESOLUTION=%d, NS2_ASPECT=%s, ScreenPercentage=%d%%, DLSS=%d, DynamicRes=off)",
            tw, th, lines, asp ? asp : "fit", pct, want_dlss);
+}
+
+// FMinimalViewInfo::CalculateProjectionMatrixGivenView(const FMinimalViewInfo &, EAspectRatioAxisConstraint, FViewport *,
+// FSceneViewProjectionData &). The game's level cameras constrain the picture to 16:9, and a camera that does not keeps its
+// horizontal field of view, which crops a wide picture at the top and bottom. On a view wider than the camera's shape both
+// keep their vertical field of view instead and show more of the world at the sides. The view info is the caller's; its
+// three fields are put back afterwards.
+extern void __real_f_7002425138(Cpu *c) __attribute__((weak));
+void __wrap_f_7002425138(Cpu *c) {
+    enum { ASPECT = 0x54, AXIS = 0x58, AXIS_SET = 0x5c, FLAGS = 0x60, PROJECTION = 0x61 };   // in FMinimalViewInfo
+    enum { VIEW_RECT = 0x120 };                                                               // in FSceneViewProjectionData
+    uint64_t info = c->x[0], proj = c->x[3];
+    uint32_t axis = 0, axis_set = 0, flags = 0;
+    int wide = 0;
+    if (game_profile_has(GAME_QUIRK_UE5_CVAR_RES) && ue5_frame_aspect() > 1.8 && LD8(info + PROJECTION) == 0) {
+        int32_t w = (int32_t)LD32(proj + VIEW_RECT + 8) - (int32_t)LD32(proj + VIEW_RECT);
+        int32_t h = (int32_t)LD32(proj + VIEW_RECT + 12) - (int32_t)LD32(proj + VIEW_RECT + 4);
+        uint32_t bits = LD32(info + ASPECT);
+        float asp;
+        memcpy(&asp, &bits, sizeof asp);
+        wide = h > 0 && asp > 1.0f && (float)w > 1.8f * (float)h && (float)w > 1.01f * asp * (float)h;
+    }
+    if (wide) {
+        axis = LD8(info + AXIS), axis_set = LD8(info + AXIS_SET), flags = LD8(info + FLAGS);
+        ST8(info + AXIS, 0u);   // AspectRatio_MaintainYFOV
+        ST8(info + AXIS_SET, 1u);
+        ST8(info + FLAGS, flags & ~1u);   // bConstrainAspectRatio
+        static int logged;
+        if (!logged++) rt_log("resolution: UE5 cameras keep their vertical field of view and fill the wide frame");
+    }
+    if (__real_f_7002425138) __real_f_7002425138(c);
+    else {
+        GuestFn orig = rt_dispatch_lookup(0x7002425138ull);
+        if (orig) orig(c);
+    }
+    if (wide) {
+        ST8(info + AXIS, axis);
+        ST8(info + AXIS_SET, axis_set);
+        ST8(info + FLAGS, flags);
+    }
 }
 
 void __wrap_f_700582d83c(Cpu *c) {
