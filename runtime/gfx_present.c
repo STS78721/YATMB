@@ -23,6 +23,7 @@
 #include "fs.h"
 #include "gfx.h"
 #include "gfx_wsys.h"
+#include "hdr.h"
 #include "nvn_api.h"
 #include "ui/menu.h"
 #include "vk.h"
@@ -108,6 +109,8 @@ static PlatRMutex g_pl;
 static VkSwapchainKHR g_sc;
 static VkFormat g_sc_fmt;
 static VkExtent2D g_sc_ext;
+static int g_sc_hdr;                        // the swapchain is HDR10 (ST 2084, Rec. 2020), see hdr.h
+static int g_src_hdr;                       // the presented images hold ST 2084 values
 static int g_scaler;                        // the last present: 0 the game image 1:1, 1 scaled by the blit, 2 by upscaler
 static uint32_t g_sc_n;
 static VkImage g_sc_img[MAX_IMAGES];
@@ -281,6 +284,7 @@ void vk_upscaler_log(const char *fmt, ...) {
 static void reflex_apply_locked(void);
 static void antilag_apply_locked(void);
 static void xell_apply_locked(void);
+static void hdr_metadata_locked(void);
 static void fg_apply_locked(void);
 
 // Present path (g_pl held): a settings change (cfg_version) reaches the window thread, which applies a changed size or
@@ -300,6 +304,7 @@ static void window_settings_live(void) {
         if (started) plat_xchg32(&g_dirty, 1);
     }
     if (started) gfx_window_apply_settings();
+    if (started) hdr_metadata_locked();
     reflex_apply_locked();
     antilag_apply_locked();
     fg_apply_locked();
@@ -817,6 +822,22 @@ static void free_capture(void) {
     g_cap_valid = 0;
 }
 
+// What the display is told about an HDR10 swapchain's content: Rec. 2020 primaries, D65, the player's peak and paper
+// white (SMPTE ST 2086 and CTA-861.3 values).
+static void hdr_metadata_locked(void) {
+    VkCtx *c = vk_ctx();
+    static PFN_vkSetHdrMetadataEXT set;
+    if (!g_sc_hdr || !g_sc || g_sc_is_fsr_fg || !c->has_hdr_metadata) return;   // FSR FG's handle is not Vulkan's
+    if (!set && !(set = (PFN_vkSetHdrMetadataEXT)vkGetDeviceProcAddr(c->device, "vkSetHdrMetadataEXT"))) return;
+    HdrSettings s;
+    hdr_settings(&s);
+    VkHdrMetadataEXT m = {.sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT, .displayPrimaryRed = {0.708f, 0.292f},
+                          .displayPrimaryGreen = {0.170f, 0.797f}, .displayPrimaryBlue = {0.131f, 0.046f},
+                          .whitePoint = {0.3127f, 0.3290f}, .maxLuminance = (float)s.peak, .minLuminance = 0.0001f,
+                          .maxContentLightLevel = (float)s.peak, .maxFrameAverageLightLevel = (float)s.paper};
+    set(c->device, 1, &g_sc, &m);
+}
+
 // Returns 1 with a usable swapchain (Streamline DLSS-G, AMD FSR FG, Intel XeSS-FG DXGI bridge, or normal Vulkan),
 // 0 when the window has no area (minimised). Called with g_pl held.
 static int create_swapchain(void) {
@@ -831,6 +852,25 @@ static int create_swapchain(void) {
     int want_fsr_fg = !dlssg && vk_fsr_fg_wanted() && vk_fsr_fg_available();
     int want_xefg = !dlssg && !want_fsr_fg && vk_xefg_wanted();
 
+    uint32_t nf = 0;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(c->phys, g_surface, &nf, NULL);
+    VkSurfaceFormatKHR fmts[64];
+    if (nf > 64) nf = 64;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(c->phys, g_surface, &nf, fmts);
+    // HDR10, when the engine presents ST 2084 values: its back buffer goes to the display as it is, 10-bit UNORM.
+    int pq = -1;
+    for (uint32_t i = 0; i < nf; i++)
+        if (fmts[i].colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT &&
+            (fmts[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+             (pq < 0 && fmts[i].format == VK_FORMAT_A2R10G10B10_UNORM_PACK32))) pq = (int)i;
+    hdr_set_display(pq >= 0);
+    int hdr = pq >= 0 && g_src_hdr;
+    if (want_xefg && hdr) {   // its DXGI swapchain has 8 bits a channel and no HDR10 colour space (vk_xefg.cpp)
+        static int said;
+        if (!said++) rt_log("gfx: XeSS Frame Generation shows SDR only: off while HDR is on");
+        want_xefg = 0;
+    }
+
     // Mutually exclusive swapchain owner #3: Intel XeSS-FG Vulkan->DX12 bridge (DXGI owns HWND cleanly).
     if (want_xefg) {
         if (cw <= 0 || ch <= 0) return 0;
@@ -842,6 +882,7 @@ static int create_swapchain(void) {
         int vsync_fifo = !strcmp(pe, "fifo") ? 1 : 0;
         if (hwnd && vk_xefg_ensure(c, hwnd, (uint32_t)cw, (uint32_t)ch, want_mult, vsync_fifo)) {
             g_xefg_mode = 1;
+            g_sc_hdr = 0;
             g_sc_fmt = vk_xefg_format();
             g_sc_ext = (VkExtent2D){(uint32_t)cw, (uint32_t)ch};
             free_capture();
@@ -869,11 +910,6 @@ static int create_swapchain(void) {
     VkExtent2D ext = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent
                                                             : (VkExtent2D){(uint32_t)cw, (uint32_t)ch};
     if (!ext.width || !ext.height) return 0;
-    uint32_t nf = 0;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(c->phys, g_surface, &nf, NULL);
-    VkSurfaceFormatKHR fmts[64];
-    if (nf > 64) nf = 64;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(c->phys, g_surface, &nf, fmts);
     if (!nf) return 0;
     // UNORM: the blit writes the bytes the game wrote (no sRGB encode).
     VkSurfaceFormatKHR sf = fmts[0];
@@ -882,6 +918,7 @@ static int create_swapchain(void) {
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
     for (uint32_t i = 0; i < nf && !found; i++)
         if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
+    if (hdr) sf = fmts[pq];
     uint32_t count = caps.minImageCount + 1;
     if (count < 5) count = 5;   // headroom for DWM + decoupled real frames + interpolated FrameGen + spare
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
@@ -1008,6 +1045,11 @@ static int create_swapchain(void) {
         g_sc_gen++;
         vk_queue_unlock();
     }
+    if (hdr != g_sc_hdr)
+        rt_log("gfx: swapchain %s, format %d, colour space %d", hdr ? "HDR10 (ST 2084, Rec. 2020)" : "SDR", (int)sf.format,
+               (int)sf.colorSpace);
+    g_sc_hdr = hdr;
+    hdr_metadata_locked();
     g_reflex_mode = -1;
     g_antilag_mode = -1;
     g_fg_logged[0] = 0;
@@ -1142,6 +1184,11 @@ int vk_thumbs_read(uint64_t frame, uint8_t *rgba) {
             VkCtx *c = vk_ctx();
             vmaInvalidateAllocation(c->vma, g_th_alloc, TH_BYTES * ring, TH_BYTES);
             memcpy(rgba, g_th_ptr + TH_BYTES * ring, TH_BYTES);
+            if (hdr_is_pq_format(g_th_fmt)) {
+                HdrSettings s;
+                hdr_settings(&s);
+                hdr_to_srgb8((const uint32_t *)(g_th_ptr + TH_BYTES * ring), g_th_fmt, rgba, TH_BYTES / 4, (float)s.paper);
+            }
             ok = g_th_fmt == VK_FORMAT_B8G8R8A8_UNORM || g_th_fmt == VK_FORMAT_B8G8R8A8_SRGB ? 2 : 1;
         }
     }
@@ -1175,7 +1222,13 @@ static void save_capture(const char *path) {
     uint8_t *px = malloc(n);
     if (!px) return;
     int bgra = g_sc_fmt == VK_FORMAT_B8G8R8A8_UNORM || g_sc_fmt == VK_FORMAT_B8G8R8A8_SRGB;
-    for (size_t i = 0; i < n; i += 4) {
+    if (g_sc_hdr) {
+        HdrSettings s;
+        hdr_settings(&s);
+        float peak = hdr_to_srgb8((const uint32_t *)g_cap_ptr, g_sc_fmt, px, n / 4, (float)s.paper);
+        rt_log("hdr: captured swapchain image peaks at %.0f cd/m2 (PNG: SDR, white at %d)", peak, s.paper);
+    }
+    for (size_t i = 0; i < n && !g_sc_hdr; i += 4) {
         px[i] = g_cap_ptr[i + (bgra ? 2 : 0)];
         px[i + 1] = g_cap_ptr[i + 1];
         px[i + 2] = g_cap_ptr[i + (bgra ? 0 : 2)];
@@ -1207,6 +1260,9 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     plat_rmutex_lock(&g_pl);
     if (!defer || !out) flip_all_locked();
     else if (g_pending_flip_n >= (g_xefg_mode ? 2 : (int)(g_sc_n > 2 ? g_sc_n - 2 : 1))) flip_all_locked();
+    g_src_hdr = hdr_is_pq_format(fmt);
+    hdr_set_frame(g_src_hdr);
+    if ((g_sc || g_xefg_mode) && (g_src_hdr && hdr_display() > 0) != g_sc_hdr) plat_xchg32(&g_dirty, 1);
     if (!wsys_minimized() && (g_sc || g_xefg_mode) && !plat_cas32(&g_dirty, 0, 0)) {
         int cur_w = 0, cur_h = 0;
         wsys_client_size(&cur_w, &cur_h);
@@ -1277,7 +1333,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     // The menu overlay: laid out before recording (its first frame starts the ImGui back end and uploads the font)
     const char *menu_shot = NULL;
     MenuTarget mt = {c->instance, c->phys, c->device, c->gfx_family, c->gfx_queue, g_sc_fmt, g_sc_ext.width,
-                     g_sc_ext.height, cw, ch, g_scaler};
+                     g_sc_ext.height, cw, ch, g_scaler, g_sc_hdr};
     int overlay = dst_view &&
                   menu_overlay_frame(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), &mt, &menu_shot);
     int cap = (g_capture || menu_shot) && ensure_capture_buffer();
@@ -1325,7 +1381,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
                      VK_ACCESS_2_TRANSFER_WRITE_BIT);
     }
     // Colour adjustment (NS2_COLOR_*, vk_color.c): an adjusted copy of the crop takes the game image's place below
-    VkImage graded = general ? vk_color_record(cb, slot, src, fmt, rect) : VK_NULL_HANDLE;
+    VkImage graded = general ? vk_color_record(cb, slot, src, fmt, rect, g_src_hdr) : VK_NULL_HANDLE;
     const int grect[4] = {0, 0, cw, ch};
     VkImage psrc = graded ? graded : src;
     VkFormat pfmt = graded ? VK_FORMAT_R16G16B16A16_SFLOAT : fmt;
@@ -1386,7 +1442,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     } else if (!g_sc_dlssg && vk_fg_active_multiplier() > 1) {
         sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, last_stage, last_write,
                      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-        fg_ready = vk_fg_capture_record(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        fg_ready = vk_fg_capture_record(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_sc_fmt,
                                         g_sc_ext.width, g_sc_ext.height, &fg_prev, &fg_cur);
         __atomic_store_n(&g_fg_hist_ready, fg_ready, __ATOMIC_RELAXED);
         last = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;

@@ -88,6 +88,9 @@ static int create_instance(void) {
         if (enum_ver && enum_ver(&loader_ver) == VK_SUCCESS && loader_ver >= VK_API_VERSION_1_4)
             inst_ver = VK_API_VERSION_1_4;
     }
+    // HDR10 surface formats are only listed with this one (gfx_present.c)
+    if (ip && has_ext(ip, ni, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))
+        ext[n_ext++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
     vk_dlss_pre_instance(ip, ni, ext, &n_ext, 46);
     vk_xess_pre_instance(ip, ni, ext, &n_ext, 46, inst_ver);
 #ifdef _WIN32
@@ -385,6 +388,7 @@ static int create_device(void) {
         }
     }
     if (has_ext(ep, ne, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) { g_vk.has_memory_budget = 1; ext[n_ext++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME; }
+    if (has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME)) { g_vk.has_hdr_metadata = 1; ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME; }
     // GPU breadcrumbs for a lost device (vk_crumbs.c): AMD's drivers and RADV report it.
     if (has_ext(ep, ne, VK_AMD_BUFFER_MARKER_EXTENSION_NAME)) { g_vk.has_buffer_marker = 1; ext[n_ext++] = VK_AMD_BUFFER_MARKER_EXTENSION_NAME; }
     if (has_ext(ep, ne, VK_KHR_PRESENT_ID_EXTENSION_NAME) && has_ext(ep, ne, "VK_NV_low_latency2")) {

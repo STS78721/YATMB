@@ -17,6 +17,7 @@
 
 extern "C" {
 #include "cfg.h"
+#include "hdr.h"
 #include "host.h"
 #include "nvn_api.h"
 #include "vk.h"
@@ -829,9 +830,12 @@ ffxReturnCode_t fsr_fg_dispatch_cb(ffxDispatchDescFrameGeneration *params, void 
 
     if (params->header.type == 0) params->header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
     params->reset = s->last_reset.load(std::memory_order_relaxed);
-    params->backbufferTransferFunction = FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+    const bool pq = hdr_is_pq_format(s->sc_fmt);   // an HDR10 swapchain: ST 2084 values up to the player's peak
+    HdrSettings hs;
+    hdr_settings(&hs);
+    params->backbufferTransferFunction = pq ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
     params->minMaxLuminance[0] = 0.0f;
-    params->minMaxLuminance[1] = 1000.0f;
+    params->minMaxLuminance[1] = pq ? (float)hs.peak : 1000.0f;
     if (params->generationRect.width <= 0 || params->generationRect.height <= 0) {
         params->generationRect = {0, 0, (int32_t)s->sc_w, (int32_t)s->sc_h};
     }
@@ -878,6 +882,7 @@ bool create_fg_ctx_locked(FsrFgState &s, const VkCtx *c, uint32_t w, uint32_t h,
     // Omit ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS so PrepareV2 accepts both render-res Tier 1 NVN2 engine MVs/depth
     // (<= displaySize) AND display-res Tier 3 optical-flow MVs/depth (renderSize == displaySize) without context rebuilds.
     fg_desc.flags = depth_inverted ? (uint32_t)FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED : 0u;
+    if (hdr_is_pq_format(fmt)) fg_desc.flags |= FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE;
     if (std::getenv("NS2_FSR_FG_DEBUG")) fg_desc.flags |= FFX_FRAMEGENERATION_ENABLE_DEBUG_CHECKING;
     fg_desc.displaySize = {w, h};
     fg_desc.maxRenderSize = {w, h};

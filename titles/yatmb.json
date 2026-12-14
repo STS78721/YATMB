@@ -99,6 +99,7 @@
     "nis_mako": true,
     "upscaler_preset": true,
     "dlss_model": true,
+    "hdr": true,
     "render_scale": true,
     "frame_gen": true,
     "fg_mult": true,

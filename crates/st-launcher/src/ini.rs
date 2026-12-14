@@ -20,6 +20,8 @@ const INI_SECTIONS: &[(&str, &[&str])] = &[
             "upscaler_preset",
             "dlss_preset",
             "dlss_model",
+            "hdr",
+            "hdr_peak",
             "fsr4_model",
             "sharpness",
             "smaa",

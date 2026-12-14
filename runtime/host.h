@@ -267,6 +267,8 @@ int res_wants_wide_overlay(const unsigned out[2]);         // not 16:9 on a game
 void res_wanted(unsigned out[2]);                          // the output size TOTK_OUTPUT_RES asks for
 void res_display_size(unsigned out[2]);                    // size reported to oe/vi (crop / RESOLUTION / docked)
 void res_fov_live(void);                                   // TOTK_FOV to the camera (set fov); on a settings change
+void ue5_cvar_set(Cpu *c, const char *name, const char *val);   // an Unreal Engine 5 console variable, on a guest
+                                                           // thread; the guest registers are kept
 void res_apply_live(void);                                 // universal NS2 live resolution / mode sync on present
 void res_record_game_surface(uint32_t win_w, uint32_t win_h, int cx, int cy, int cw, int ch);
 void res_live_snapshot(unsigned win_sz[2], unsigned crop_sz[2], unsigned out_tgt[2], int *handheld);

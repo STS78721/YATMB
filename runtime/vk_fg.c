@@ -7,6 +7,7 @@
 
 #include "cfg.h"
 #include "fg_interp_spv.h"
+#include "hdr.h"
 #include "host.h"
 #include "vk.h"
 #include "vk_fg.h"
@@ -24,6 +25,7 @@ static struct {
     // concurrently while flip_main interpolates (N-1, N); out: compute interpolation output (RGBA8_UNORM)
     VkImage hist[FG_HIST_SLOTS], out;
     VmaAllocation hist_alloc[FG_HIST_SLOTS], out_alloc;
+    VkFormat fmt;                  // of the images
     VkImageView hist_view[FG_HIST_SLOTS], out_view;
     uint32_t w, h;
     uint64_t hist_seq;   // monotonic capture counter; slot = hist_seq & (FG_HIST_SLOTS - 1)
@@ -116,22 +118,24 @@ static void free_images(VkCtx *c) {
     __atomic_store_n(&FG.hist_count, 0, __ATOMIC_RELEASE);
 }
 
-static int make_rgba8(VkCtx *c, uint32_t w, uint32_t h, VkImageUsageFlags usage,
+static int make_image(VkCtx *c, VkFormat fmt, uint32_t w, uint32_t h, VkImageUsageFlags usage,
                       VkImage *img, VmaAllocation *alloc, VkImageView *view) {
     VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
-                            .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
+                            .format = fmt, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
                             .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                             .usage = usage, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     if (vmaCreateImage(c->vma, &ci, &ai, img, alloc, NULL) != VK_SUCCESS) return 0;
     VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = *img,
-                                .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt,
                                 .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     return vkCreateImageView(c->device, &vi, NULL, view) == VK_SUCCESS;
 }
 
-static int ensure_images(VkCtx *c, uint32_t w, uint32_t h) {
-    if (FG.out && FG.w == w && FG.h == h) return 1;
+// The history and the interpolated frame, with 10 bits a channel for an HDR10 swapchain.
+static int ensure_images(VkCtx *c, VkFormat sc_fmt, uint32_t w, uint32_t h) {
+    VkFormat fmt = hdr_is_pq_format(sc_fmt) ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM;
+    if (FG.out && FG.w == w && FG.h == h && FG.fmt == fmt) return 1;
     if (FG.out) {
         vk_queue_lock();
         vkDeviceWaitIdle(c->device);
@@ -141,15 +145,16 @@ static int ensure_images(VkCtx *c, uint32_t w, uint32_t h) {
     VkImageUsageFlags hu = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     VkImageUsageFlags ou = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     for (int i = 0; i < FG_HIST_SLOTS; i++) {
-        if (!make_rgba8(c, w, h, hu, &FG.hist[i], &FG.hist_alloc[i], &FG.hist_view[i])) {
+        if (!make_image(c, fmt, w, h, hu, &FG.hist[i], &FG.hist_alloc[i], &FG.hist_view[i])) {
             free_images(c);
             return 0;
         }
     }
-    if (!make_rgba8(c, w, h, ou, &FG.out, &FG.out_alloc, &FG.out_view)) {
+    if (!make_image(c, fmt, w, h, ou, &FG.out, &FG.out_alloc, &FG.out_view)) {
         free_images(c);
         return 0;
     }
+    FG.fmt = fmt;
     FG.w = w;
     FG.h = h;
     FG.hist_seq = 0;
@@ -158,14 +163,14 @@ static int ensure_images(VkCtx *c, uint32_t w, uint32_t h) {
     return 1;
 }
 
-int vk_fg_capture_record(VkCommandBuffer cb, VkImage src_swap_img, VkImageLayout src_layout, uint32_t w, uint32_t h,
+int vk_fg_capture_record(VkCommandBuffer cb, VkImage src_swap_img, VkImageLayout src_layout, VkFormat sc_fmt, uint32_t w, uint32_t h,
                          int *out_prev, int *out_cur) {
     if (out_prev) *out_prev = -1;
     if (out_cur) *out_cur = -1;
     VkCtx *c = vk_ctx();
     if (!c || !w || !h) return 0;
     if (!FG.tried) fg_init(c);
-    if (!FG.ok || !ensure_images(c, w, h)) return 0;
+    if (!FG.ok || !ensure_images(c, sc_fmt, w, h)) return 0;
 
     // Advance 4-slot ring so cur receives frame N while previous frames stay intact for flip_main interpolation.
     uint64_t seq = FG.hist_seq++;

@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "hdr.h"
 #include "host.h"
 #include "mako_scale_spv.h"
 #include "nis_scale_spv.h"
@@ -19,7 +20,7 @@ typedef struct {
     int32_t src_size[2];
     int32_t dst_size[2];
     float sharpness;
-    float pad0;
+    float limit;
 } UpscalePC;
 
 static struct {
@@ -191,6 +192,7 @@ int vk_upscale_record(int mode, VkCommandBuffer cb, unsigned slot, VkImage src, 
         .src_size = {cw, ch},
         .dst_size = {(int32_t)dw, (int32_t)dh},
         .sharpness = (float)sharp / 100.0f,
+        .limit = hdr_frame_limit(),
     };
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, mode == VK_UPSCALE_NIS ? U.nis : U.mako);
     rec_push(U.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, U.layout, 0, 2, w);

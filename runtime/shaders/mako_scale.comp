@@ -12,7 +12,7 @@ layout(push_constant) uniform P {
     ivec2 src_size;
     ivec2 dst_size;
     float sharpness;   // 0..1
-    float pad0;
+    float limit;       // largest value a channel may end at: 1, or the peak of an HDR picture
 } pc;
 
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
@@ -102,5 +102,5 @@ void main() {
         reconstructed = mix(mix(c00, c10, frac.x), mix(c01, c11, frac.x), frac.y);
 
     vec3 outc = mako_resolve(reconstructed, c00, c10, c01, c11, frac.x, frac.y, pc.sharpness);
-    imageStore(dst, g, vec4(outc, 1.0));
+    imageStore(dst, g, vec4(min(outc, vec3(pc.limit)), 1.0));
 }

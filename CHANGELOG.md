@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Native HDR10 output:** Unreal Engine's own ST 2084 output renders into 10-bit window textures and an HDR10 swapchain, so nothing is expanded from SDR. Peak brightness, paper white and interface brightness are sliders in F1 → Display and apply at once.
+
+---
+
 ## SteelTemple YATMB 0.5.0 — Tier 1 UE5 Hybrid Frame Generation, All-Vendor FG/Low-Latency Parity, FSR 3.1 Crash Fix & 4–6 GB VRAM Guard
 
 Major graphics, stability, and hardware-compatibility release fixing all reported `0.4.0` gameplay issues (`#27`, `#28`, `#29`) and bringing *Yoshi and the Mysterious Book* to complete all-vendor Tier 1 Hybrid Frame Generation parity.

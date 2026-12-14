@@ -150,6 +150,18 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_SMRS_SHARPNESS_DESC] = "Spatial reconstruction and edge enhancement filter; 0 turns it off.",
     [UI_MENU_FG_FLOW] = "Optical flow sensitivity",
     [UI_MENU_FG_FLOW_DESC] = "Motion-vector interpolation blend sensitivity for GPU Optical-Flow Frame Generation.",
+    [UI_MENU_HDR_GROUP] = "HDR",
+    [UI_MENU_HDR] = "HDR output",
+    [UI_MENU_HDR_DESC] = "Native HDR10: the game's own HDR renderer writes a 10-bit picture for your display's range. "
+                         "HDR must be on in the system's display settings.",
+    [UI_MENU_HDR_NO_DISPLAY] = "the display is not in HDR mode",
+    [UI_MENU_HDR_PEAK] = "Peak brightness",
+    [UI_MENU_HDR_PEAK_DESC] = "The brightest the display can show. Highlights are tone mapped to end here.",
+    [UI_MENU_HDR_PAPER] = "Paper white",
+    [UI_MENU_HDR_PAPER_DESC] = "Brightness of plain white surfaces in the 3D scene, and with it of the whole picture. "
+                               "203 is the HDR reference white.",
+    [UI_MENU_HDR_UI] = "Interface brightness",
+    [UI_MENU_HDR_UI_DESC] = "Brightness of white in the game's interface and in this menu.",
     [UI_MENU_COLOR] = "Colour",
     [UI_MENU_COLOR_PRESET] = "Colour profile",
     [UI_MENU_COLOR_PRESET_DESC] = "Sets the four values below. Vivid: more contrast and saturation, shadows opened a "
@@ -472,6 +484,17 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_SMRS_SHARPNESS_DESC] = "Фильтр резкости и пространственной реконструкции Nodix SMRS; 0 выключает его.",
     [UI_MENU_FG_FLOW] = "Чувствительность оптического потока",
     [UI_MENU_FG_FLOW_DESC] = "Плавность интерполяции векторов движения для Super Motion и MFG.",
+    [UI_MENU_HDR_GROUP] = "HDR",
+    [UI_MENU_HDR] = "Вывод HDR",
+    [UI_MENU_HDR_DESC] = "Настоящий HDR10: собственный HDR-рендер игры выводит 10-битную картинку под диапазон экрана. "
+                         "HDR должен быть включён в настройках экрана системы.",
+    [UI_MENU_HDR_NO_DISPLAY] = "экран не в режиме HDR",
+    [UI_MENU_HDR_PEAK] = "Пиковая яркость",
+    [UI_MENU_HDR_PEAK_DESC] = "Наибольшая яркость экрана. Блики сжимаются до этого значения.",
+    [UI_MENU_HDR_PAPER] = "Яркость белого",
+    [UI_MENU_HDR_PAPER_DESC] = "Яркость белых поверхностей в 3D-сцене, а с ней и всей картинки. 203 — эталонный белый HDR.",
+    [UI_MENU_HDR_UI] = "Яркость интерфейса",
+    [UI_MENU_HDR_UI_DESC] = "Яркость белого в интерфейсе игры и в этом меню.",
     [UI_MENU_COLOR] = "Цвет",
     [UI_MENU_COLOR_PRESET] = "Цветовой профиль",
     [UI_MENU_COLOR_PRESET_DESC] = "Задаёт четыре значения ниже. «Яркий»: больше контраста и насыщенности, тени немного "

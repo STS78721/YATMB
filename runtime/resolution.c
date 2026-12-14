@@ -790,6 +790,15 @@ static void ue5_cvar_set_ascii(Cpu *c, uint64_t mgr, const char *name, const cha
     rt_dispatch(c);
 }
 
+void ue5_cvar_set(Cpu *c, const char *name, const char *val) {
+    if (!plat_mem_readable(0x7009635d70ull, 8)) return;
+    uint64_t saved_x[sizeof c->x / sizeof c->x[0]], saved_pc = c->pc;
+    memcpy(saved_x, c->x, sizeof saved_x);
+    ue5_cvar_set_ascii(c, LD64(0x7009635d70ull), name, val);
+    memcpy(c->x, saved_x, sizeof saved_x);
+    c->pc = saved_pc;
+}
+
 static uint32_t ue5_width_for_aspect(uint32_t th, const char *asp) {
     if (asp && !strcmp(asp, "21:9")) {
         if (th == 1440) return 3440u;

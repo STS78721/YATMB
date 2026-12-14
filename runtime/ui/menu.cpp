@@ -39,6 +39,7 @@ static int g_font_bad;
 extern "C" {
 #include "cfg.h"
 #include "game_profile.h"
+#include "hdr.h"
 #include "input.h"
 #include "input_map.h"
 #include "perfmon.h"
@@ -642,6 +643,18 @@ static void row_rumble(void) {
     opt_choice_list("NS2_RUMBLE_STRENGTH", UI_MENU_RUMBLE, vals, names, 4, UI_MENU_RUMBLE_DESC, cur);
 }
 
+// HDR10 output (hdr.h): the engine tone maps the scene for the display's peak itself.
+static void rows_hdr(void) {
+    if (!hdr_supported()) return;
+    opt_group(UI_MENU_HDR_GROUP);
+    static const UiTextId onoff[] = {UI_MENU_OFF, UI_MENU_ON};
+    opt_choice("NS2_HDR", UI_MENU_HDR, onoff, 2, UI_MENU_HDR_DESC,
+               hdr_display() == 0 && !strcmp(cfg_value("NS2_HDR"), "on") ? menu_text(UI_MENU_HDR_NO_DISPLAY) : nullptr);
+    opt_slider("NS2_HDR_PEAK", UI_MENU_HDR_PEAK, 400, 4000, UI_MENU_HDR_PEAK_DESC, 50, "%.0f nits");
+    opt_slider("NS2_HDR_PAPER_WHITE", UI_MENU_HDR_PAPER, 80, 500, UI_MENU_HDR_PAPER_DESC, 5, "%.0f nits");
+    opt_slider("NS2_HDR_UI_BRIGHTNESS", UI_MENU_HDR_UI, 80, 500, UI_MENU_HDR_UI_DESC, 5, "%.0f nits");
+}
+
 static void tab_display(float scale) {
     opt_begin("##display", scale);
     static const UiTextId mode[] = {UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD};
@@ -656,6 +669,7 @@ static void tab_display(float scale) {
     row_fps_limit();
     static const UiTextId perf[] = {UI_MENU_PERF_OFF, UI_MENU_PERF_FPS, UI_MENU_PERF_FULL};
     opt_choice("NS2_PERF_OVERLAY", UI_MENU_PERF_OVERLAY, perf, 3, UI_MENU_PERF_OVERLAY_DESC);
+    rows_hdr();
     rows_color();
     opt_end();
 }
@@ -1978,6 +1992,16 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     if (open) layout_menu(t->width, t->height, scale);
     perf_draw(t, scale);
     ImGui::Render();
+    if (t->hdr) {   // the vertex colours as ST 2084 values, white at the interface brightness; the font is coverage only
+        HdrSettings hs;
+        hdr_settings(&hs);
+        ImU32 in = 0, out = hdr_encode_ui(0, (float)hs.ui);
+        for (ImDrawList *l : ImGui::GetDrawData()->CmdLists)
+            for (ImDrawVert &v : l->VtxBuffer) {
+                if (v.col != in) in = v.col, out = hdr_encode_ui(in, (float)hs.ui);
+                v.col = out;
+            }
+    }
     if (open) g_save_pending = opt_save_tick(0);
     g_cost_ns += plat_now_ns() - t0;
     if (g_test.page >= 0 && frame >= g_test.opened + g_test.per_page * (uint64_t)(g_test.page + 1)) {

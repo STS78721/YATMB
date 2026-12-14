@@ -1142,6 +1142,30 @@ impl LauncherApp {
                         "fullscreen",
                         &[("0", "Windowed"), ("2", "Borderless"), ("1", "Fullscreen")],
                     );
+                    if self.manifest.features.hdr {
+                        self.draw_combo_setting(
+                            ui,
+                            "set_hdr",
+                            "HDR Output",
+                            "hdr",
+                            &[("off", "Off"), ("on", "On (HDR10)")],
+                        );
+                        self.draw_combo_setting(
+                            ui,
+                            "set_hdr_peak",
+                            "HDR Peak Brightness",
+                            "hdr_peak",
+                            &[
+                                ("400", "400 nits"),
+                                ("600", "600 nits"),
+                                ("800", "800 nits"),
+                                ("1000", "1000 nits"),
+                                ("1500", "1500 nits"),
+                                ("2000", "2000 nits"),
+                                ("4000", "4000 nits"),
+                            ],
+                        );
+                    }
                     if self.manifest.features.dlss {
                         let up_opts: &[(&str, &str)] = if self.manifest.features.fsr4 {
                             #[cfg(windows)]
