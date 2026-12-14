@@ -22,9 +22,18 @@ typedef struct VkCtx {
     VkPhysicalDeviceMemoryProperties mem_props;
     uint32_t gfx_family;                    // graphics + compute + presentation on win32
     uint32_t xfer_family;                   // a transfer-only family when the GPU has one, else gfx_family
+    uint32_t compute_family;                // dedicated compute family when available, else gfx_family
+    uint32_t present_family;                // dedicated present queue family for AMD FSR-FG, else gfx_family
+    uint32_t acquire_family;                // dedicated acquire queue family for AMD FSR-FG, else gfx_family
     VkQueue gfx_queue;                      // graphics + present
     VkQueue xfer_queue;                     // equals gfx_queue when xfer_shared
+    VkQueue compute_queue;                  // async compute queue (equals gfx_queue when shared)
+    VkQueue present_queue;                  // dedicated present queue (equals gfx_queue when shared)
+    VkQueue acquire_queue;                  // dedicated acquire queue (equals gfx_queue when shared)
     int xfer_shared;                        // 1: no separate queue; serialise with gfx_queue
+    uint8_t device_luid[VK_LUID_SIZE];      // Windows DXGI adapter LUID for Vulkan->DX12 interop (XeSS-FG / XeLL)
+    int device_luid_valid;
+    uint64_t device_local_mib;              // largest real DEVICE_LOCAL heap in MiB (low-VRAM safety guards)
     VmaAllocator vma;
     VkSemaphore timeline;                   // one timeline semaphore; values are issued by vk_sync.c
     VkDebugUtilsMessengerEXT messenger;
@@ -52,7 +61,12 @@ typedef struct VkCtx {
         has_maintenance6,                   // Vulkan 1.4 core: maintenance6
         has_host_image_copy,                // Vulkan 1.4 core: hostImageCopy (direct CPU->VRAM tiled uploads & host transitions)
         has_host_image_copy_src,            // Vulkan 1.4 core: hostImageCopy direct readbacks (VRAM->CPU from GENERAL)
-        has_index_type_uint8;               // Vulkan 1.4 core: indexTypeUint8 (zero-copy byte index buffers)
+        has_index_type_uint8,               // Vulkan 1.4 core: indexTypeUint8 (zero-copy byte index buffers)
+        has_ext_mem_win32,                  // VK_KHR_external_memory_win32 (Vulkan->DX12 XeSS-FG interop)
+        has_ext_sem_win32,                  // VK_KHR_external_semaphore_win32 (Vulkan->DX12 XeSS-FG interop)
+        has_get_surface_caps2,              // VK_KHR_get_surface_capabilities2
+        has_full_screen_exclusive,          // VK_EXT_full_screen_exclusive
+        has_depth_bounds;                   // VkPhysicalDeviceFeatures.depthBounds
     uint32_t api_version;                   // negotiated Vulkan API version (VK_API_VERSION_1_4 when supported, else 1_3)
     PFN_vkCmdSetDepthBias2EXT cmd_set_depth_bias2;  // set when has_depth_bias_control
     PFN_vkCopyMemoryToImage copy_memory_to_image;
@@ -98,11 +112,16 @@ int vk_gpu_is_intel_arc(void);
 int vk_has_amd_antilag(void);
 int vk_has_reflex(void);
 uint64_t vk_reflex_begin_frame(void);
+uint64_t vk_reflex_frame_reserve(void);
+void vk_reflex_frame_publish(uint64_t pid);
 uint64_t vk_reflex_current_present_id(void);
 void vk_reflex_sleep(void);
+void vk_reflex_sleep_id(uint64_t fid);
 void vk_reflex_marker(int marker);
+void vk_reflex_marker_id(int marker, uint64_t pid);
 void vk_antilag_sleep(void);
 void vk_antilag_present(void);
+void vk_upscaler_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 VkCtx *vk_ctx(void);                        // NULL until vk_init() succeeded
 int vk_init(void);                          // idempotent; 1 on success, 0 on failure (reason logged with rt_log)
@@ -159,18 +178,24 @@ typedef struct {
     int fg_ready;
     int fg_prev;
     int fg_cur;
+    int xefg_mode;
+    uint32_t xefg_slot;
+    uint64_t xefg_sig_val;
+    int xefg_reset;
+    float xefg_dt_ms;
 } VkPresentTicket;
 void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]);
 void vk_present_blit_ticket(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4],
-                            uint64_t pid, VkPresentTicket *out);
+                            uint64_t pid, uint64_t frame, VkPresentTicket *out);
 void vk_present_flip_ticket(const VkPresentTicket *t);
+uint64_t vk_present_fg_gpu_ns(void);
 // FSR 1 on the present (vk_fsr.c): records EASU (+ RCAS) of src's crop rectangle {x, y, w, h} into the rectangle out
 // {x, y, w, h} of dst, a swapchain image in TRANSFER_DST; src is in GENERAL and fmt its format. 0 = nothing recorded
 // (the setting says bilinear, no upscale is needed, or FSR is not available): the caller blits.
 int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, int sw, int sh, const int crop[4],
                   VkImage dst, const int out[4]);
 void vk_fsr_release(void);   // before the device goes away
-enum { VK_UPSCALE_NIS = 1, VK_UPSCALE_MAKO = 2 };
+enum { VK_UPSCALE_NONE = 0, VK_UPSCALE_NIS = 1, VK_UPSCALE_MAKO = 2 };
 int vk_upscale_record(int mode, VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, const int crop[4],
                       VkImage dst, const int out[4]);
 void vk_upscale_release(void);
@@ -678,5 +703,7 @@ void vk_clear_stencil_masked(VkCommandBuffer cb, VkFormat format, uint32_t sampl
                              VkImageView view, uint32_t width, uint32_t height, VkRect2D scissor,
                              uint32_t mask, uint32_t value);
 void vk_clear_shutdown(VkDevice device);   // after device idle, before destroying the device
+void vk_exec_note_depth_clear(VkImage img, float depth);
+int vk_exec_depth_is_inverted(VkImage img);
 
 #include "vk_rec.h"   // last: its macros route the vkCmd* calls of every file that includes vk.h

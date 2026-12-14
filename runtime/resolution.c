@@ -862,11 +862,22 @@ void __wrap_f_700049829c(Cpu *c) {
     int custom_rs = rs && strcmp(rs, "game");
     const char *up = cfg_value("NS2_UPSCALER");
     int want_temporal_sr = up && (!strcmp(up, "dlss") || !strcmp(up, "fsr4") || !strcmp(up, "fsr3") || !strcmp(up, "xess"));
-    int want_dlss = want_temporal_sr || vk_dlssg_wanted();
-    if (lines <= 0 && !non16x9 && !custom_rs && !want_dlss) return;
+    int want_dlss = want_temporal_sr;
     if (!plat_mem_readable(0x7009635d70ull, 8)) return;
     uint64_t mgr = LD64(0x7009635d70ull);
     if (!mgr) return;
+    if (lines <= 0 && !non16x9 && !custom_rs && !want_dlss) {
+        // Stock original resolution: clamp UE5 DynamicRes minimum so a shader stall or level load on a 4 GB GPU
+        // never collapses the 3D scene to blurry 640x360 (50%), while leaving stock resolution tiers intact.
+        uint64_t saved_x[31];
+        uint64_t saved_pc = c->pc;
+        memcpy(saved_x, c->x, sizeof saved_x);
+        ue5_cvar_set_ascii(c, mgr, "r.DynamicRes.MinScreenPercentage", "75");
+        memcpy(c->x, saved_x, sizeof saved_x);
+        c->pc = saved_pc;
+        rt_log("resolution: UE5 original tier active (DynamicRes min clamped to 75%%)");
+        return;
+    }
 
     const char *asp = cfg_value("NS2_ASPECT");
     uint32_t th = (lines > 0 ? (uint32_t)lines : 1080u) & ~1u;
@@ -894,6 +905,8 @@ void __wrap_f_700049829c(Cpu *c) {
 
     ue5_cvar_set_ascii(c, mgr, "r.SetRes", res_buf);
     ue5_cvar_set_ascii(c, mgr, "r.DynamicRes.OperationMode", "0");
+    ue5_cvar_set_ascii(c, mgr, "r.DynamicRes.MinScreenPercentage", pct_buf);
+    ue5_cvar_set_ascii(c, mgr, "r.DynamicRes.MaxScreenPercentage", pct_buf);
     ue5_cvar_set_ascii(c, mgr, "r.ScreenPercentage", pct_buf);
     ue5_cvar_set_ascii(c, mgr, "r.SecondaryScreenPercentage.GameViewport", "100");
     if (want_dlss) {
@@ -913,7 +926,7 @@ void __wrap_f_700049829c(Cpu *c) {
 void __wrap_f_700582d83c(Cpu *c) {
     if (game_profile_has(GAME_QUIRK_UE5_CVAR_RES) &&
         (res_mtf_lines() > 0 || ue5_non16x9_active() || strcmp(cfg_value("NS2_RENDER_SCALE"), "game") ||
-         vk_dlss_wanted() || vk_fsr4_wanted() || vk_xess_wanted())) {
+         !strcmp(cfg_value("NS2_UPSCALER"), "dlss") || vk_fsr4_wanted() || vk_xess_wanted())) {
         if (c->x[0] && plat_mem_readable(c->x[0] + 0x39ull, 1))
             ST8(c->x[0] + 0x39ull, (uint32_t)c->x[1]);
         static int logged;

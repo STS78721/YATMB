@@ -1,5 +1,28 @@
 # Changelog
 
+## SteelTemple YATMB 0.5.0 — Tier 1 UE5 Hybrid Frame Generation, All-Vendor FG/Low-Latency Parity, FSR 3.1 Crash Fix & 4–6 GB VRAM Guard
+
+Major graphics, stability, and hardware-compatibility release fixing all reported `0.4.0` gameplay issues (`#27`, `#28`, `#29`) and bringing *Yoshi and the Mysterious Book* to complete all-vendor Tier 1 Hybrid Frame Generation parity.
+
+### Highlights
+
+- **Fixed Wobbly / Distorted Frame Generation & Added Complete All-Vendor FG / Low-Latency Stack (fixes [#27](https://github.com/STS78721/YATMB/issues/27)):**
+  - **Tier 1 UE5 Hybrid Depth + Motion Vectors:** Routes *Yoshi and the Mysterious Book*'s native UE5 NVN2 `EvaluateDlss` depth and motion vectors directly into **NVIDIA DLSS-G 2×–6× MFG** and **AMD Native Vulkan FSR Frame Generation**, eliminating optical-flow wobble across storybook pages and fast motion.
+  - **AMD Native Vulkan FSR Frame Generation (`vk_fsr_fg.cpp` + `fsr_fg_hud_gate.comp`):** Added FidelityFX SDK 2.4.0 native Vulkan FSR FG (`FSR 4.0.2 ML / 3.1.6`) with 4-slot committed Tier 1 frame ring, exact viewport `generationRect`, F1 menu pause, pre-ImGui `HUDLessColor` overlay snapshot, and a render-res 2D HUD gate shader (`~0.04 ms`).
+  - **Intel XeSS-FG 3.0 & Intel XeLL (`vk_xefg.cpp`):** Added Intel XeSS Frame Generation and Xe Low Latency via zero-dependency Windows Vulkan→DX12 shared timeline-fence interop.
+  - **Upgraded Universal Present-Stage Optical Flow (`temporal_mv.comp` v2) & GPU-Timestamp Pacing:** Upgraded fallback optical flow to 4×4 tile search (`±32 px`), 5-tap median smoothing, periodic-grid ambiguity detection, and DLSS 4 Secondary AI OFA `65504.0` handoff, plus GPU-timestamp-compensated `8.333 ms` half-frame pacing for Optical-Flow FG.
+  - **OLED VRR Flicker Guards & Cross-Vendor Swapchain Safety:** Disabled NGX `useAutoExposure` on SDR frames, gated the Reflex VRR-ceiling cap cleanly under `FIFO`, eliminated Streamline `presentCommon()` conflicts when pairing `DLSS` with `AMD FSR-FG` / `Intel XeSS-FG`, added fullscreen startup swapchain guards, and hardened clean Windows exit (`TerminateProcess` preventing `0xc0000005` Streamline teardown crashes).
+- **Fixed FSR 3.1 Instant / Mid-Cutscene Crashes (fixes [#28](https://github.com/STS78721/YATMB/issues/28)):**
+  - Added atomic `nvn2_ever` + `vk_present_drain()` permanent replay-thread ownership handoff across `vk_fsr4.cpp`, `vk_xess.cpp`, and `vk_dlss.c` so H.264 cutscenes pausing UE5 `EvaluateDlss` never let the present thread destroy/recreate the active upscaler context out from under the replay thread.
+  - Moved `rec_drain()` directly before native upscaler dispatch, guarded `vkDeviceWaitIdle` with `vk_queue_lock()`, copied `VkTexImage` descriptors by value with format/handle validation, and auto-recreated the FSR context whenever dynamic render resolution exceeds `maxRenderSize`.
+- **Fixed Half-FPS Drops & Low-Res Blur on 4–6 GB VRAM GPUs After Level Transitions (fixes [#29](https://github.com/STS78721/YATMB/issues/29)):**
+  - Automatically disables `256 MiB` background VMA headroom pre-allocation on `<= 4.5 GiB` discrete GPUs (and shrinks large VMA blocks to `64 MiB` on `<= 6 GiB` GPUs) so 4 GB cards like the GTX 1650 stay below Windows DWM's ~3.2 GiB VRAM ceiling instead of spilling permanently to PCIe System RAM.
+  - Excluded `<= 256 MiB` BAR heaps from main VRAM accounting, lowered released-texture & cold-mirror eviction thresholds to `75%` of real `VK_EXT_memory_budget` `heapBudget` on `<= 6 GiB` GPUs (`mirror_evict_cold()` + 180-submit cooldown), and locked/clamped UE5 `r.DynamicRes.MinScreenPercentage` (`75%` stock floor, exact lock when user sets explicit resolution) to eliminate `640×360` blurriness.
+- **Universal `x86-64-v2` Runtime & Full Cross-Platform Parity:**
+  - Verified `0` unguarded AVX/AVX2/BMI/FMA instructions in `libyatmbrt.a`, clean `fifo`/`fsr`/`fg=off`/`framewarp=0` fresh-install defaults, updated **YATMBLauncher** with Intel XeLL and all 4 FG modes, and full **Linux / Steam Deck `x86_64` AppImage** parity.
+
+---
+
 ## SteelTemple YATMB 0.4.0 — Multi-Vendor Upscaling, Frame Generation, Low-Latency Parity, Ultrawide & Direct `.nup` RomFS
 
 Major feature, graphics, and performance milestone delivering full multi-vendor upscaling, frame generation, low-latency, ultrawide, and direct in-place `.nup` storage alongside proven runtime stability and discrete-GPU fixes.

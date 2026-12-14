@@ -343,7 +343,8 @@ extern "C" int sl_shim_evaluate(VkCommandBuffer cb, const SlShimFrame *f) {
     o.outputWidth = f->out_w, o.outputHeight = f->out_h;
     o.colorBuffersHDR = f->hdr ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     o.preExposure = f->pre_exposure > 0.0f ? f->pre_exposure : 1.0f;
-    o.useAutoExposure = sl::Boolean::eTrue;
+    // Notebook §8.4.4: disable NGX auto-exposure on SDR frames (prevents gamma pumping / OLED VRR flicker).
+    o.useAutoExposure = f->hdr ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     // 0 = CNN (F), 1 = Transformer (K), 2 = Transformer 2nd gen (M; L for ultra), 3 = Auto (default)
     sl::DLSSPreset p = f->model == 0   ? sl::DLSSPreset::ePresetF
                        : f->model == 1 ? sl::DLSSPreset::ePresetK
@@ -386,7 +387,7 @@ extern "C" int sl_shim_evaluate(VkCommandBuffer cb, const SlShimFrame *f) {
     c.cameraFwd = {f->cam_fwd[0], f->cam_fwd[1], f->cam_fwd[2]};
     c.cameraNear = f->near_plane, c.cameraFar = f->far_plane;
     c.cameraFOV = f->fov, c.cameraAspectRatio = f->aspect;
-    c.motionVectorsInvalidValue = 0;
+    c.motionVectorsInvalidValue = f->mv_invalid;
     c.depthInverted = f->depth_inverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     c.cameraMotionIncluded = sl::Boolean::eTrue;
     c.motionVectors3D = sl::Boolean::eFalse;
@@ -467,7 +468,7 @@ extern "C" int sl_shim_tag_fg_nvn2(VkCommandBuffer cb, const SlShimFrame *f) {
     c.cameraFwd = {f->cam_fwd[0], f->cam_fwd[1], f->cam_fwd[2]};
     c.cameraNear = f->near_plane, c.cameraFar = f->far_plane;
     c.cameraFOV = f->fov, c.cameraAspectRatio = f->aspect;
-    c.motionVectorsInvalidValue = 0;
+    c.motionVectorsInvalidValue = f->mv_invalid;
     c.depthInverted = f->depth_inverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     c.cameraMotionIncluded = sl::Boolean::eTrue;
     c.motionVectors3D = sl::Boolean::eFalse;
@@ -479,11 +480,14 @@ extern "C" int sl_shim_tag_fg_nvn2(VkCommandBuffer cb, const SlShimFrame *f) {
 
     sl::Resource depth = to_sl_res(f->depth), mvec = to_sl_res(f->mvec);
     sl::Extent ein{0, 0, f->in_w, f->in_h};
+    sl::Extent ebb{};
+    int have_ebb = (f->bb_rect[2] > 0 && f->bb_rect[3] > 0) ? to_sl_ebb(f->bb_rect, 0, 0, &ebb) : 0;
     sl::ResourceTag tags[3];
     uint32_t nt = 0;
     tags[nt++] = sl::ResourceTag(&depth, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &ein);
     tags[nt++] = sl::ResourceTag(&mvec, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &ein);
-    tags[nt++] = sl::ResourceTag(nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle{}, nullptr);
+    tags[nt++] = sl::ResourceTag(nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle{},
+                                 have_ebb ? &ebb : nullptr);
     return p_tag(*tok, vp, tags, nt, reinterpret_cast<sl::CommandBuffer *>(cb)) == sl::Result::eOk ? 1 : 0;
 }
 
@@ -731,14 +735,14 @@ void wcopy(uint16_t *dst, const wchar_t *src) {
     dst[i] = 0;
 }
 
-// this executable's file name ("mkw.exe"): the profile's application
+// this executable's file name ("yatmb.exe"): the profile's application
 void exe_name(uint16_t *out) {
     wchar_t p[MAX_PATH];
     DWORD n = GetModuleFileNameW(nullptr, p, MAX_PATH);
     const wchar_t *s = p;
     for (DWORD i = 0; i < n; i++)
         if (p[i] == L'\\' || p[i] == L'/') s = p + i + 1;
-    wcopy(out, n ? s : L"mkw.exe");
+    wcopy(out, n ? s : L"yatmb.exe");
 }
 
 volatile int g_preset_cache = -2, g_preset_own, g_preset_last = -1;   // cache -2: not read yet

@@ -48,6 +48,7 @@
 #include "vk_dlss.h"
 #include "vk_exec.h"
 #include "vk_fsr4.h"
+#include "vk_fsr_fg.h"
 #include "vk_xess.h"
 
 enum { W_FORMAT, W_REGION, W_BUFFER, W_OVERLAP, W_COPY, W_CLEAR, W_QUERY, W_COUNT };
@@ -842,8 +843,10 @@ static void clear_tex(VkExec *ex, const p_clear_tex *p) {
         vk_exec_pass_end(ex);
         vk_exec_barrier(ex);
         vkCmdClearDepthStencilImage(ex->cb, img->image, VK_IMAGE_LAYOUT_GENERAL, &dv, 1, &rng);
-        if (img->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)
+        if (img->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) {
+            vk_exec_note_depth_clear(img->image, dv.depth);
             vk_exec_mark_depth_cleared(img, rng.baseArrayLayer, rng.layerCount);
+        }
     }
     ex->recorded++;
     vk_texture_gpu_written_level(t, s.level);
@@ -852,6 +855,13 @@ static void clear_tex(VkExec *ex, const p_clear_tex *p) {
 static void eval_dlss(VkExec *ex, const p_eval_dlss *p) {
     if (!p || !p->in_color || !p->out_color) return;
     vk_exec_pass_end(ex);
+    // Tier 1 Hybrid AMD FSR Frame Generation: capture UE5's pre-HUD deterministic depth + motion vectors.
+    if (vk_fsr_fg_active() && p->depth && p->mv) {
+        const VkTexImage *dep_i = vk_texture_get(p->depth);
+        int inv_z = dep_i ? vk_exec_depth_is_inverted(dep_i->image) : 1;
+        vk_fsr_fg_capture_nvn2(ex->cb, p, inv_z);
+        ex->recorded++;
+    }
     int ran = 0;
     if (vk_fsr4_wanted()) {
         ran = vk_fsr4_eval_nvn2(ex->cb, p, ex->fence);
@@ -859,8 +869,10 @@ static void eval_dlss(VkExec *ex, const p_eval_dlss *p) {
     } else if (vk_xess_wanted()) {
         ran = vk_xess_eval_nvn2(ex->cb, p, ex->fence);
         if (ran && vk_dlssg_frames() > 0) vk_dlss_tag_fg_nvn2(ex->cb, p, ex->fence);
-    } else {
+    } else if (vk_dlss_sr_wanted()) {
         ran = vk_dlss_eval_nvn2(ex->cb, p, ex->fence);
+    } else if (vk_dlssg_frames() > 0) {
+        vk_dlss_tag_fg_nvn2(ex->cb, p, ex->fence);
     }
     if (ran) {
         ex->dirty = VK_EXEC_DIRTY_ALL;

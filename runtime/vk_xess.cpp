@@ -8,6 +8,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +25,8 @@ extern "C" {
 #include "host.h"
 #include "nvn_api.h"
 #include "vk.h"
+#include "vk_dlss.h"
+#include "vk_xefg.h"
 }
 
 namespace {
@@ -59,6 +62,7 @@ struct XessState {
     uint32_t ctx_ow = 0, ctx_oh = 0;
     xess_quality_settings_t ctx_qual = XESS_QUALITY_SETTING_QUALITY;
     bool ctx_hdr = false;
+    bool ctx_inv_z = true;
     char ver_str[32] = {};
 
     VkImage scratch_out = VK_NULL_HANDLE;
@@ -69,6 +73,8 @@ struct XessState {
 
     uint64_t eval_frames = 0;
     uint64_t last_eval_frame = 0;
+    uint64_t nvn2_last_frame = 0;
+    std::atomic<bool> nvn2_ever{false};
 };
 
 XessState &X() {
@@ -93,7 +99,7 @@ const char *xess_err(xess_result_t r) {
 void on_xess_log(const char *msg, xess_logging_level_t lvl) {
     if (lvl >= XESS_LOGGING_LEVEL_ERROR)
         rt_log("xess: Intel error: %s", msg ? msg : "");
-    else if (std::getenv("YATMB_XESS_DEBUG"))
+    else if (std::getenv("YATMB_XESS_DEBUG") || std::getenv("NS2_XESS_DEBUG"))
         rt_log("xess: Intel warn: %s", msg ? msg : "");
 }
 
@@ -111,6 +117,7 @@ bool load_locked(XessState &x) {
 
     std::vector<std::string> dirs;
     if (const char *e = std::getenv("YATMB_XESS_DIR"); e && *e) dirs.emplace_back(e);
+    if (const char *e = std::getenv("NS2_XESS_DIR"); e && *e) dirs.emplace_back(e);
     if (const char *e = std::getenv("TOTK_XESS_DIR"); e && *e) dirs.emplace_back(e);
     const std::string ex = exe_dir_str();
     if (!ex.empty()) {
@@ -203,21 +210,13 @@ int promoted_to(VkStructureType t) {
     }
 }
 
-xess_quality_settings_t xess_quality_from_cfg() {
-    const char *pre = cfg_value("NS2_UPSCALER_PRESET");
-    if (!pre || !*pre) return XESS_QUALITY_SETTING_QUALITY;
-    if (!std::strcmp(pre, "native")) return XESS_QUALITY_SETTING_AA;
-    if (!std::strcmp(pre, "ultra_quality")) return XESS_QUALITY_SETTING_ULTRA_QUALITY;
-    if (!std::strcmp(pre, "quality")) return XESS_QUALITY_SETTING_QUALITY;
-    if (!std::strcmp(pre, "balanced")) return XESS_QUALITY_SETTING_BALANCED;
-    if (!std::strcmp(pre, "performance")) return XESS_QUALITY_SETTING_PERFORMANCE;
-    if (!std::strcmp(pre, "ultra_performance")) return XESS_QUALITY_SETTING_ULTRA_PERFORMANCE;
-    return XESS_QUALITY_SETTING_QUALITY;
-}
-
 void destroy_ctx_locked(XessState &x) {
     if (!x.ctx) return;
-    if (x.dev) vkDeviceWaitIdle(x.dev);
+    if (x.dev) {
+        vk_queue_lock();
+        vkDeviceWaitIdle(x.dev);
+        vk_queue_unlock();
+    }
     x.fn_destroy(x.ctx);
     x.ctx = nullptr;
     x.ctx_ow = x.ctx_oh = 0;
@@ -225,6 +224,11 @@ void destroy_ctx_locked(XessState &x) {
 
 void free_scratch_locked(XessState &x, VkCtx *c) {
     if (!c || !c->device) return;
+    if (x.scratch_view || x.scratch_out) {
+        vk_queue_lock();
+        vkDeviceWaitIdle(c->device);
+        vk_queue_unlock();
+    }
     if (x.scratch_view) {
         vkDestroyImageView(c->device, x.scratch_view, nullptr);
         x.scratch_view = VK_NULL_HANDLE;
@@ -318,9 +322,9 @@ VkImageMemoryBarrier2 img_barrier(VkImage img, VkImageAspectFlags asp, VkAccessF
     return b;
 }
 
-bool ensure_ctx_locked(XessState &x, uint32_t ow, uint32_t oh, bool hdr) {
-    xess_quality_settings_t qual = xess_quality_from_cfg();
-    if (x.ctx && x.ctx_ow == ow && x.ctx_oh == oh && x.ctx_qual == qual && x.ctx_hdr == hdr) return true;
+bool ensure_ctx_locked_qual(XessState &x, uint32_t ow, uint32_t oh, bool hdr, bool inv_z, xess_quality_settings_t qual) {
+    if (x.ctx && x.ctx_ow == ow && x.ctx_oh == oh && x.ctx_qual == qual && x.ctx_hdr == hdr && x.ctx_inv_z == inv_z)
+        return true;
     destroy_ctx_locked(x);
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -336,13 +340,13 @@ bool ensure_ctx_locked(XessState &x, uint32_t ow, uint32_t oh, bool hdr) {
     xess_vk_init_params_t ip{};
     ip.outputResolution = {ow, oh};
     ip.qualitySetting = qual;
-    ip.initFlags = (uint32_t)XESS_INIT_FLAG_INVERTED_DEPTH |
+    ip.initFlags = (inv_z ? (uint32_t)XESS_INIT_FLAG_INVERTED_DEPTH : 0u) |
                    (uint32_t)(hdr ? XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE : XESS_INIT_FLAG_LDR_INPUT_COLOR);
     r = x.fn_init(x.ctx, &ip);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (r != XESS_RESULT_SUCCESS) {
-        rt_log("xess: xessVKInit failed (%d: %s, %ux%u, qual=%d, hdr=%d)", (int)r, xess_err(r), ow, oh, (int)qual,
-               (int)hdr);
+        rt_log("xess: xessVKInit failed (%d: %s, %ux%u, qual=%d, hdr=%d, invZ=%d)", (int)r, xess_err(r), ow, oh,
+               (int)qual, (int)hdr, (int)inv_z);
         x.fn_destroy(x.ctx);
         x.ctx = nullptr;
         x.failed = true;
@@ -354,15 +358,27 @@ bool ensure_ctx_locked(XessState &x, uint32_t ow, uint32_t oh, bool hdr) {
     x.ctx_oh = oh;
     x.ctx_qual = qual;
     x.ctx_hdr = hdr;
+    x.ctx_inv_z = inv_z;
 
     if (x.fn_xefx) {
         xess_version_t fx{};
         if (x.fn_xefx(x.ctx, &fx) == XESS_RESULT_SUCCESS && (fx.major || fx.minor || fx.patch))
             rt_log("xess: Intel XeFX %u.%u.%u (XMX hardware path)", fx.major, fx.minor, fx.patch);
     }
-    rt_log("xess: Intel XeSS %s context ready (%ux%u, qual=%d, hdr=%d, %.1f ms)", x.ver_str, ow, oh, (int)qual,
-           (int)hdr, ms);
+    rt_log("xess: Intel XeSS %s context ready (%ux%u, qual=%d, hdr=%d, invZ=%d, %.1f ms)", x.ver_str, ow, oh, (int)qual,
+           (int)hdr, (int)inv_z, ms);
     return true;
+}
+
+xess_quality_settings_t xess_quality_for_ratio(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h) {
+    if (in_w >= out_w && in_h >= out_h) return XESS_QUALITY_SETTING_AA;
+    double r = (double)out_w / (double)in_w;
+    if (r <= 1.05) return XESS_QUALITY_SETTING_AA;
+    if (r <= 1.38) return XESS_QUALITY_SETTING_ULTRA_QUALITY;
+    if (r <= 1.60) return XESS_QUALITY_SETTING_QUALITY;
+    if (r <= 1.85) return XESS_QUALITY_SETTING_BALANCED;
+    if (r <= 2.25) return XESS_QUALITY_SETTING_PERFORMANCE;
+    return XESS_QUALITY_SETTING_ULTRA_PERFORMANCE;
 }
 
 }  // namespace
@@ -371,7 +387,12 @@ extern "C" {
 
 int vk_xess_wanted(void) {
     const char *up = cfg_value("NS2_UPSCALER");
-    return up && !std::strcmp(up, "xess");
+    if (!up) return 0;
+    if (!std::strcmp(up, "xess")) return 1;
+    // When DLSS SR is paired with Intel XeSS-FG, Streamline yields DXGI ownership cleanly;
+    // run native UE5 Intel XeSS 2 temporal SR automatically alongside Intel XeSS-FG.
+    if (!std::strcmp(up, "dlss") && !vk_dlss_interposing() && vk_xefg_wanted()) return 1;
+    return 0;
 }
 
 int vk_xess_available(void) {
@@ -523,54 +544,63 @@ int vk_xess_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     if (!c || !c->device) return 0;
 
     XessState &x = X();
+    if (!x.nvn2_ever.exchange(true, std::memory_order_acq_rel)) {
+        // Hand permanent context ownership to the replay thread after draining any in-flight present_main CB.
+        vk_present_drain();
+    }
     std::lock_guard<std::mutex> lk(x.mu);
     if (!x.ok || !x.inst_ok || !x.dev_ext_ok || !x.dev_feat_ok || x.failed) return 0;
 
-    const VkTexImage *in_i = vk_texture_get(p->in_color);
-    const VkTexImage *out_i = vk_texture_get(p->out_color);
-    const VkTexImage *dep_i = vk_texture_get(p->depth);
-    const VkTexImage *mv_i = vk_texture_get(p->mv);
-    if (!in_i || !out_i || !dep_i || !mv_i) return 0;
+    const VkTexImage *in_p = vk_texture_get(p->in_color);
+    const VkTexImage *out_p = vk_texture_get(p->out_color);
+    const VkTexImage *dep_p = vk_texture_get(p->depth);
+    const VkTexImage *mv_p = vk_texture_get(p->mv);
+    if (!in_p || !out_p || !dep_p || !mv_p) return 0;
+    VkTexImage in_i = *in_p, out_i = *out_p, dep_i = *dep_p, mv_i = *mv_p;
+    if (!in_i.image || !out_i.image || !dep_i.image || !mv_i.image) return 0;
 
-    uint32_t in_w = p->in_w ? p->in_w : in_i->width;
-    uint32_t in_h = p->in_h ? p->in_h : in_i->height;
-    uint32_t out_w = p->out_w ? p->out_w : out_i->width;
-    uint32_t out_h = p->out_h ? p->out_h : out_i->height;
-    if (in_w > in_i->width) in_w = in_i->width;
-    if (in_h > in_i->height) in_h = in_i->height;
-    if (out_w > out_i->width) out_w = out_i->width;
-    if (out_h > out_i->height) out_h = out_i->height;
+    uint32_t in_w = p->in_w ? p->in_w : in_i.width;
+    uint32_t in_h = p->in_h ? p->in_h : in_i.height;
+    uint32_t out_w = p->out_w ? p->out_w : out_i.width;
+    uint32_t out_h = p->out_h ? p->out_h : out_i.height;
+    if (in_w > in_i.width) in_w = in_i.width;
+    if (in_h > in_i.height) in_h = in_i.height;
+    if (out_w > out_i.width) out_w = out_i.width;
+    if (out_h > out_i.height) out_h = out_i.height;
     if (in_w < 32 || in_h < 32 || out_w < 32 || out_h < 32) return 0;
 
     uint64_t fidx = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
     if (fidx <= x.last_eval_frame) return 0;
 
-    bool hdr = ((p->flags & 0x08u) != 0) || in_i->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
-               in_i->format == VK_FORMAT_R16G16B16A16_SFLOAT;
-    if (!ensure_ctx_locked(x, out_w, out_h, hdr)) return 0;
+    bool hdr = in_i.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+               in_i.format == VK_FORMAT_R16G16B16A16_SFLOAT ||
+               in_i.format == VK_FORMAT_R32G32B32A32_SFLOAT;
+    bool inv_z = vk_exec_depth_is_inverted(dep_i.image) != 0;
+    xess_quality_settings_t qual = xess_quality_for_ratio(in_w, in_h, out_w, out_h);
+    if (!ensure_ctx_locked_qual(x, out_w, out_h, hdr, inv_z, qual)) return 0;
 
     auto *ev = static_cast<XessViews *>(std::calloc(1, sizeof(XessViews)));
     if (!ev) return 0;
     ev->dev = c->device;
-    VkImageView in_v = make_2d_view(c->device, in_i, false);
-    VkImageView dep_v = make_2d_view(c->device, dep_i, true);
-    VkImageView mv_v = make_2d_view(c->device, mv_i, false);
+    VkImageView in_v = make_2d_view(c->device, &in_i, false);
+    VkImageView dep_v = make_2d_view(c->device, &dep_i, true);
+    VkImageView mv_v = make_2d_view(c->device, &mv_i, false);
     if (in_v) ev->views[ev->n++] = in_v;
     if (dep_v) ev->views[ev->n++] = dep_v;
     if (mv_v) ev->views[ev->n++] = mv_v;
 
-    bool use_scratch = !(out_i->usage & VK_IMAGE_USAGE_STORAGE_BIT);
-    VkImage dst_img = out_i->image;
+    bool use_scratch = !(out_i.usage & VK_IMAGE_USAGE_STORAGE_BIT);
+    VkImage dst_img = out_i.image;
     VkImageView dst_v = VK_NULL_HANDLE;
     if (use_scratch) {
-        if (!ensure_scratch_locked(x, c, out_w, out_h, out_i->format)) {
+        if (!ensure_scratch_locked(x, c, out_w, out_h, out_i.format)) {
             free_xess_views(ev);
             return 0;
         }
         dst_img = x.scratch_out;
         dst_v = x.scratch_view;
     } else {
-        dst_v = make_2d_view(c->device, out_i, false);
+        dst_v = make_2d_view(c->device, &out_i, false);
         if (dst_v) ev->views[ev->n++] = dst_v;
     }
     if (!in_v || !dep_v || !mv_v || !dst_v) {
@@ -582,17 +612,14 @@ int vk_xess_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     float mvy = p->mv_scale_y != 0.0f ? p->mv_scale_y : 1.0f;
     x.fn_vel_scale(x.ctx, mvx, mvy);
 
-    // Drain async command recorder BEFORE Intel XeSS records directly into cb.
-    rec_drain();
-
-    VkImageAspectFlags dep_asp = dep_i->aspect ? dep_i->aspect : VK_IMAGE_ASPECT_DEPTH_BIT;
+    VkImageAspectFlags dep_asp = dep_i.aspect ? dep_i.aspect : VK_IMAGE_ASPECT_DEPTH_BIT;
     constexpr VkAccessFlags2 kAny = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
     VkImageMemoryBarrier2 pre[4] = {
-        img_barrier(in_i->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+        img_barrier(in_i.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
                     VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-        img_barrier(dep_i->image, dep_asp, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+        img_barrier(dep_i.image, dep_asp, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
                     VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-        img_barrier(mv_i->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+        img_barrier(mv_i.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
                     VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
         img_barrier(dst_img, VK_IMAGE_ASPECT_COLOR_BIT, kAny, kAny,
                     use_scratch ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL),
@@ -603,11 +630,11 @@ int vk_xess_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     vkCmdPipelineBarrier2(cb, &pre_dep);
 
     xess_vk_execute_params_t ep{};
-    ep.colorTexture = {in_v, in_i->image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, in_i->format, in_i->width, in_i->height};
-    ep.velocityTexture = {mv_v, mv_i->image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, mv_i->format, mv_i->width, mv_i->height};
-    ep.depthTexture = {dep_v, dep_i->image, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}, dep_i->format, dep_i->width, dep_i->height};
-    ep.outputTexture = {dst_v, dst_img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, out_i->format,
-                        use_scratch ? out_w : out_i->width, use_scratch ? out_h : out_i->height};
+    ep.colorTexture = {in_v, in_i.image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, in_i.format, in_i.width, in_i.height};
+    ep.velocityTexture = {mv_v, mv_i.image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, mv_i.format, mv_i.width, mv_i.height};
+    ep.depthTexture = {dep_v, dep_i.image, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}, dep_i.format, dep_i.width, dep_i.height};
+    ep.outputTexture = {dst_v, dst_img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, out_i.format,
+                        use_scratch ? out_w : out_i.width, use_scratch ? out_h : out_i.height};
     ep.jitterOffsetX = p->jitter_x;
     ep.jitterOffsetY = p->jitter_y;
     ep.exposureScale = p->pre_exposure > 0.0f ? p->pre_exposure : 1.0f;
@@ -615,14 +642,17 @@ int vk_xess_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     ep.inputWidth = in_w;
     ep.inputHeight = in_h;
 
+    // Drain async command recorder IMMEDIATELY before Intel XeSS records directly into cb (after pre_dep which
+    // vk_rec.h queues onto the recorder thread — two threads must NEVER record into cb concurrently).
+    rec_drain();
     xess_result_t r = x.fn_exec(x.ctx, cb, &ep);
 
     VkImageMemoryBarrier2 post[4] = {
-        img_barrier(in_i->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_SHADER_READ_BIT, kAny,
+        img_barrier(in_i.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_SHADER_READ_BIT, kAny,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
-        img_barrier(dep_i->image, dep_asp, VK_ACCESS_2_SHADER_READ_BIT, kAny,
+        img_barrier(dep_i.image, dep_asp, VK_ACCESS_2_SHADER_READ_BIT, kAny,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
-        img_barrier(mv_i->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_SHADER_READ_BIT, kAny,
+        img_barrier(mv_i.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_SHADER_READ_BIT, kAny,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
         img_barrier(dst_img, VK_IMAGE_ASPECT_COLOR_BIT, kAny, kAny,
                     VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL),
@@ -646,7 +676,7 @@ int vk_xess_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
         cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         cp.dstOffset = {(int32_t)p->out_x, (int32_t)p->out_y, 0};
         cp.extent = {out_w, out_h, 1};
-        vkCmdCopyImage(cb, x.scratch_out, VK_IMAGE_LAYOUT_GENERAL, out_i->image, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+        vkCmdCopyImage(cb, x.scratch_out, VK_IMAGE_LAYOUT_GENERAL, out_i.image, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
         VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
         mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -661,9 +691,101 @@ int vk_xess_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     vk_texture_gpu_written_level(p->out_color, 0);
     x.eval_frames++;
     x.last_eval_frame = fidx;
+    x.nvn2_last_frame = fidx;
     if (x.eval_frames == 1 || (x.eval_frames % 600) == 0) {
-        rt_log("xess: Intel XeSS %s active (%ux%u -> %ux%u, fmt=%d, dep_fmt=%d, frames=%llu)", x.ver_str,
-               in_w, in_h, out_w, out_h, (int)in_i->format, (int)dep_i->format, (unsigned long long)x.eval_frames);
+        rt_log("xess: Intel XeSS %s active (%ux%u -> %ux%u, fmt=%d, dep_fmt=%d, invZ=%d, frames=%llu)", x.ver_str,
+               in_w, in_h, out_w, out_h, (int)in_i.format, (int)dep_i.format, (int)inv_z,
+               (unsigned long long)x.eval_frames);
+    }
+    return 1;
+}
+
+int vk_xess_nvn2_recent(void) {
+    XessState &x = X();
+    uint64_t cur = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
+    return x.nvn2_last_frame > 0 && cur >= x.nvn2_last_frame && (cur - x.nvn2_last_frame) <= 2;
+}
+
+int vk_xess_eval_present(VkCommandBuffer cb, VkImage in_img, VkImageView in_v, VkFormat in_fmt, uint32_t in_w,
+                         uint32_t in_h, VkImage out_img, VkImageView out_v, VkFormat out_fmt, uint32_t out_w,
+                         uint32_t out_h, VkImage dep_img, VkImageView dep_v, VkImage mv_img, VkImageView mv_v,
+                         int reset, uint32_t frame_id) {
+    if (!vk_xess_wanted() || !cb || !in_img || !in_v || !out_img || !out_v || !dep_img || !dep_v || !mv_img || !mv_v)
+        return 0;
+    if (in_w < 32 || in_h < 32 || out_w < 32 || out_h < 32) return 0;
+    VkCtx *c = vk_ctx();
+    if (!c || !c->device) return 0;
+
+    XessState &x = X();
+    if (x.nvn2_ever.load(std::memory_order_acquire)) return 0;
+    std::lock_guard<std::mutex> lk(x.mu);
+    if (!x.ok || !x.inst_ok || !x.dev_ext_ok || !x.dev_feat_ok || x.failed) return 0;
+
+    uint64_t fidx = frame_id ? (uint64_t)frame_id : (__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1);
+    if (fidx <= x.last_eval_frame) fidx = x.last_eval_frame + 1;
+
+    bool hdr = (in_fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || in_fmt == VK_FORMAT_R16G16B16A16_SFLOAT);
+    xess_quality_settings_t qual = xess_quality_for_ratio(in_w, in_h, out_w, out_h);
+    if (!ensure_ctx_locked_qual(x, out_w, out_h, hdr, true, qual)) return 0;
+
+    x.fn_vel_scale(x.ctx, 1.0f, 1.0f);
+
+    constexpr VkAccessFlags2 kAny = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkImageMemoryBarrier2 pre[4] = {
+        img_barrier(in_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+        img_barrier(dep_img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+        img_barrier(mv_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+        img_barrier(out_img, VK_IMAGE_ASPECT_COLOR_BIT, kAny, kAny,
+                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL),
+    };
+    VkDependencyInfo pre_dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    pre_dep.imageMemoryBarrierCount = 4;
+    pre_dep.pImageMemoryBarriers = pre;
+    vkCmdPipelineBarrier2(cb, &pre_dep);
+
+    xess_vk_execute_params_t ep{};
+    ep.colorTexture = {in_v, in_img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, in_fmt, in_w, in_h};
+    ep.velocityTexture = {mv_v, mv_img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, VK_FORMAT_R16G16_SFLOAT, in_w, in_h};
+    ep.depthTexture = {dep_v, dep_img, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}, VK_FORMAT_D32_SFLOAT, in_w, in_h};
+    ep.outputTexture = {out_v, out_img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, out_fmt, out_w, out_h};
+    ep.jitterOffsetX = 0.0f;
+    ep.jitterOffsetY = 0.0f;
+    ep.exposureScale = 1.0f;
+    ep.resetHistory = (reset || x.eval_frames == 0) ? 1u : 0u;
+    ep.inputWidth = in_w;
+    ep.inputHeight = in_h;
+
+    xess_result_t r = x.fn_exec(x.ctx, cb, &ep);
+
+    VkImageMemoryBarrier2 post[4] = {
+        img_barrier(in_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_SHADER_READ_BIT, kAny,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
+        img_barrier(dep_img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_ACCESS_2_SHADER_READ_BIT, kAny,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
+        img_barrier(mv_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_SHADER_READ_BIT, kAny,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
+        img_barrier(out_img, VK_IMAGE_ASPECT_COLOR_BIT, kAny, kAny,
+                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL),
+    };
+    VkDependencyInfo post_dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    post_dep.imageMemoryBarrierCount = 4;
+    post_dep.pImageMemoryBarriers = post;
+    vkCmdPipelineBarrier2(cb, &post_dep);
+
+    if (r != XESS_RESULT_SUCCESS) {
+        static int errs = 0;
+        if (errs++ < 5) rt_log("xess: present xessVKExecute failed (%d: %s)", (int)r, xess_err(r));
+        return 0;
+    }
+
+    x.eval_frames++;
+    x.last_eval_frame = fidx;
+    if (x.eval_frames == 1 || (x.eval_frames % 600) == 0) {
+        rt_log("xess: Intel XeSS %s active (present-stage %ux%u -> %ux%u, frames=%llu)", x.ver_str,
+               in_w, in_h, out_w, out_h, (unsigned long long)x.eval_frames);
     }
     return 1;
 }
@@ -687,6 +809,14 @@ void vk_xess_device_features(VkInstance i, VkPhysicalDevice p, void **f) { (void
 void vk_xess_post_device(VkInstance i, VkPhysicalDevice p, VkDevice d) { (void)i; (void)p; (void)d; }
 void vk_xess_shutdown(VkCtx *c) { (void)c; }
 int vk_xess_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t f) { (void)cb; (void)p; (void)f; return 0; }
+int vk_xess_nvn2_recent(void) { return 0; }
+int vk_xess_eval_present(VkCommandBuffer cb, VkImage ii, VkImageView iv, VkFormat ifmt, uint32_t iw, uint32_t ih,
+                         VkImage oi, VkImageView ov, VkFormat ofmt, uint32_t ow, uint32_t oh, VkImage di,
+                         VkImageView dv, VkImage mi, VkImageView mv, int r, uint32_t fid) {
+    (void)cb; (void)ii; (void)iv; (void)ifmt; (void)iw; (void)ih; (void)oi; (void)ov; (void)ofmt; (void)ow; (void)oh;
+    (void)di; (void)dv; (void)mi; (void)mv; (void)r; (void)fid;
+    return 0;
+}
 }
 
 #endif

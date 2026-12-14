@@ -13,7 +13,7 @@ pub mod patches;
 pub mod regs;
 
 pub use emit::{GENERATED_MARKER, LiftConfig, LiftReport, ModuleReport, run_lift};
-pub use layout::ModuleLayout;
+pub use layout::{ModuleLayout, NroLayout};
 pub use nso::{Module, Nso};
 
 #[cfg(test)]

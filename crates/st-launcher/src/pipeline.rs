@@ -234,12 +234,18 @@ pub fn sync_runtime_assets(
                 }
                 let sc_dir = root.join("shader-cache");
                 if sc_dir.is_dir() && !want_short.is_empty() {
+                    // Remove stale packed shader cache built with an older translator ID
+                    if fs::remove_file(sc_dir.join("shader-cache.pack")).is_ok() {
+                        rep.stale_caches_cleared += 1;
+                    }
                     if let Ok(entries) = fs::read_dir(&sc_dir) {
                         for entry in entries.flatten() {
                             let path = entry.path();
                             if path.is_file() {
                                 let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                                if fname.ends_with(".spv") && !fname.contains(&want_short) {
+                                if (fname.ends_with(".spv") || fname.ends_with(".res.json"))
+                                    && !fname.contains(&want_short)
+                                {
                                     if fs::remove_file(&path).is_ok() {
                                         rep.stale_caches_cleared += 1;
                                     }
@@ -267,8 +273,11 @@ pub fn sync_runtime_assets(
         "sl.pcl.dll",
         "amd_fidelityfx_loader_vk.dll",
         "amd_fidelityfx_upscaler_vk.dll",
+        "amd_fidelityfx_framegeneration_vk.dll",
         "LICENSE-AMD-FSR-SDK.md",
         "libxess.dll",
+        "libxess_fg.dll",
+        "libxell.dll",
         "LICENSE-INTEL-XESS-SDK.txt",
         "THIRD-PARTY-INTEL-XESS-SDK.txt",
         "libSDL3.so.0",
@@ -1000,8 +1009,11 @@ fn run_setup_pipeline_inner(
         "sl.pcl.dll",
         "amd_fidelityfx_loader_vk.dll",
         "amd_fidelityfx_upscaler_vk.dll",
+        "amd_fidelityfx_framegeneration_vk.dll",
         "LICENSE-AMD-FSR-SDK.md",
         "libxess.dll",
+        "libxess_fg.dll",
+        "libxell.dll",
         "LICENSE-INTEL-XESS-SDK.txt",
         "THIRD-PARTY-INTEL-XESS-SDK.txt",
         "libSDL3.so.0",
@@ -1164,6 +1176,24 @@ fn run_prewarm_inner(
                 prog,
                 sh.idle_timeout_secs.max(60),
             )?;
+            let sc_dir = root.join("shader-cache");
+            if sc_dir.is_dir()
+                && let Some(st_recomp) = find_st_recomp(root, bundle_dir)
+            {
+                set_stage(prog, "Packing shader-cache into single shader-cache.pack...", 0.92);
+                let _ = run_streaming_command_watched(
+                    &st_recomp,
+                    &[
+                        "pack-shader-cache".to_owned(),
+                        "--dir".to_owned(),
+                        sc_dir.display().to_string(),
+                    ],
+                    root,
+                    &[],
+                    prog,
+                    120,
+                );
+            }
             return Ok(());
         }
     }
@@ -1192,6 +1222,35 @@ fn run_prewarm_inner(
             "--batch-timeout".to_owned(),
             sh.batch_timeout_secs.to_string(),
         ];
+        if let Ok(rd) = fs::read_dir(root) {
+            let mut aocs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.to_ascii_lowercase().starts_with("aoc-"))
+                        && p.join("romfs.bin").is_file()
+                        && (p.join("aoc-index.bin").is_file() || p.join("index.json").is_file())
+                })
+                .collect();
+            aocs.sort();
+            for aoc in aocs {
+                args.push("--extra-romfs".to_owned());
+                args.push(aoc.display().to_string());
+            }
+        }
+        let existing_prg = root.join("shader-programs.bin");
+        if existing_prg.is_file() {
+            args.push("--merge-programs".to_owned());
+            args.push(existing_prg.display().to_string());
+        }
+        let existing_ans = root.join("shader-answers.bin");
+        if existing_ans.is_file() {
+            args.push("--merge-answers".to_owned());
+            args.push(existing_ans.display().to_string());
+        }
         if sh.separate_samplers {
             args.push("--separate-samplers".to_owned());
         }

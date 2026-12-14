@@ -1199,6 +1199,10 @@ pub struct LiftConfig {
     pub out: PathBuf,
     /// `None` or empty means all modules present in layout.
     pub modules: Option<Vec<String>>,
+    /// Optional directory containing dynamic `.nro` modules to pre-lift alongside static modules.
+    pub nro_dir: Option<PathBuf>,
+    /// Optional subset of `.nro` module stems to lift (empty / `None` = all `.nro` files in `nro_dir`).
+    pub nro_filter: Option<Vec<String>>,
     pub jobs: Option<usize>,
     pub limit: usize,
     pub chunk_fns: usize,
@@ -1217,6 +1221,8 @@ impl LiftConfig {
             exefs: exefs.into(),
             out: out.into(),
             modules: None,
+            nro_dir: None,
+            nro_filter: None,
             jobs: None,
             limit: 0,
             chunk_fns: 3000,
@@ -1291,15 +1297,26 @@ struct ChunkResult {
 
 pub fn run_lift(cfg: &LiftConfig) -> Result<LiftReport> {
     let t0 = Instant::now();
-    let mods = layout::layout(&cfg.exefs)?;
-    layout::write(&mods, &cfg.out)?;
+    let mods = layout::layout_filtered(&cfg.exefs, cfg.modules.as_deref())?;
+    let nro_start = mods
+        .last()
+        .map(|m| m.base + m.size)
+        .unwrap_or(layout::FIRST_BASE);
+    let nros = match &cfg.nro_dir {
+        Some(dir) => layout::layout_nros(nro_start, dir, cfg.nro_filter.as_deref())?,
+        None => Vec::new(),
+    };
+    layout::write_with_nros(&mods, &nros, &cfg.out)?;
 
     let mut table = if let Some(ref p) = cfg.patches {
         patches::load(p, &mods)?
     } else {
         PatchTable::default()
     };
-    let bases: HashMap<String, u64> = mods.iter().map(|m| (m.name.clone(), m.base)).collect();
+    let mut bases: HashMap<String, u64> = mods.iter().map(|m| (m.name.clone(), m.base)).collect();
+    for n in &nros {
+        bases.insert(n.name.clone(), n.base);
+    }
     if let Some(ref mdir) = cfg.mods_dir {
         patches::load_mods(&mut table, mdir, &bases)?;
     } else if let Some(parent) = cfg.exefs.parent() {
@@ -1328,17 +1345,23 @@ pub fn run_lift(cfg: &LiftConfig) -> Result<LiftReport> {
     }
     let want_set: HashSet<&str> = want.iter().map(|s| s.as_str()).collect();
 
+    let mut to_lift: Vec<(String, u64, PathBuf)> = Vec::with_capacity(mods.len() + nros.len());
+    for m in &mods {
+        if want_set.contains(m.name.as_str()) {
+            to_lift.push((m.name.clone(), m.base, cfg.exefs.join(&m.name)));
+        }
+    }
+    for n in &nros {
+        to_lift.push((n.name.clone(), n.base, n.path.clone()));
+    }
+
     let mut prepared: Vec<PreparedModule> = Vec::new();
     let mut tasks: Vec<ChunkTask> = Vec::new();
 
-    for m in &mods {
-        if !want_set.contains(m.name.as_str()) {
-            continue;
-        }
+    for (m_name, m_base, path) in &to_lift {
         let t = Instant::now();
-        let path = cfg.exefs.join(&m.name);
-        let module = Module::load(&m.name, &path, m.base, &[])?;
-        patches::check(&table, &module, &m.name)?;
+        let module = Module::load(m_name, path, *m_base, &[])?;
+        patches::check(&table, &module, m_name)?;
         let (starts_idx, dstats) = discover(&module)?;
         let est = estimate_sizes(&module, &starts_idx);
         let abs_starts: Vec<u64> = starts_idx
@@ -1358,14 +1381,14 @@ pub fn run_lift(cfg: &LiftConfig) -> Result<LiftReport> {
             ends.push(module.hi);
         }
         let chunks = partition(&est[..n], cfg.chunk_fns, cfg.chunk_bytes, cfg.big_fn);
-        let moddir = cfg.out.join(&m.name);
+        let moddir = cfg.out.join(m_name);
         fs::create_dir_all(&moddir).with_context(|| format!("create {}", moddir.display()))?;
 
         let mod_idx = prepared.len();
         for (number, &(i0, i1)) in chunks.iter().enumerate() {
             let est_bytes: i64 = est[i0..i1].iter().sum();
             let fns: Vec<(u64, u64)> = (i0..i1).map(|i| (abs_starts[i], ends[i])).collect();
-            let file_path = moddir.join(format!("{}_{number:04}.c", m.name));
+            let file_path = moddir.join(format!("{m_name}_{number:04}.c"));
             tasks.push(ChunkTask {
                 est_bytes,
                 mod_idx,
@@ -1377,22 +1400,22 @@ pub fn run_lift(cfg: &LiftConfig) -> Result<LiftReport> {
 
         let sj_owners = setjmp_owners(&module, &abs_starts);
         let starts_set: HashSet<u64> = abs_starts.iter().copied().collect();
-        let patched = table.for_module(&m.name, m.base)?;
-        let spins = table.spins_for(&m.name, m.base);
-        let spanned = table.spans_for(&m.name, m.base);
-        let guards = table.guards_for(&m.name, m.base);
+        let patched = table.for_module(m_name, *m_base)?;
+        let spins = table.spins_for(m_name, *m_base);
+        let spanned = table.spans_for(m_name, *m_base);
+        let guards = table.guards_for(m_name, *m_base);
         let discover_s = t.elapsed().as_secs_f64();
 
         if !cfg.quiet {
             eprintln!(
                 "{}: {} functions ({} seeds, {} rounds), {} chunks, discovery {:.1}s",
-                m.name, dstats.functions, dstats.seeds, dstats.rounds, chunks.len(), discover_s
+                m_name, dstats.functions, dstats.seeds, dstats.rounds, chunks.len(), discover_s
             );
         }
 
         prepared.push(PreparedModule {
-            name: m.name.clone(),
-            base: m.base,
+            name: m_name.clone(),
+            base: *m_base,
             module,
             starts_set,
             emitted: abs_starts[..n].to_vec(),

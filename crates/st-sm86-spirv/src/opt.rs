@@ -1005,6 +1005,11 @@ fn optimize_function(ctx: &mut ModuleCtx, func: &mut Function) {
     if rewrite_nv_iabs_patterns(ctx, func) {
         let _ = eliminate_dead_code(func);
     }
+
+    // Pass 5: Never leave OpKill directly as the terminator of a SelectionMerge/LoopMerge target block;
+    // NVIDIA nvoglv64 (621.47+) SIGSEGVs during GPL vkCreateGraphicsPipelines when a merge block
+    // inside a loop/switch terminates directly with OpKill.
+    split_merge_block_kill(ctx, func);
 }
 
 /// Build label -> block index, reachability, RPO, predecessors, dominators, and dominance frontiers.
@@ -1998,6 +2003,7 @@ fn merge_linear_blocks(func: &mut Function) -> bool {
             if bi == ai
                 || absorbed[bi]
                 || protected.contains(&target_lbl)
+                || (protected.contains(&func.blocks[ai].label) && func.blocks[bi].term.op == OP_KILL)
                 || cfg.preds[bi].len() != 1
                 || !func.blocks[bi].phis.is_empty()
                 || !func.blocks[bi].vars.is_empty()
@@ -2340,4 +2346,50 @@ fn rewrite_nv_iabs_patterns(ctx: &mut ModuleCtx, func: &mut Function) -> bool {
     }
 
     changed
+}
+
+/// Pass 5: Split `OpKill` out of any `OpSelectionMerge`/`OpLoopMerge` merge or continue target block
+/// into an immediate single-instruction successor block (`OpBranch %kill_lbl` -> `%kill_lbl: OpKill`).
+/// Prevents NVIDIA `nvoglv64.dll` access violations (`0xc0000005`) during Graphics Pipeline Library
+/// compilation (`vkCreateGraphicsPipelines`) on fragment shaders with discard inside structured loops.
+fn split_merge_block_kill(ctx: &mut ModuleCtx, func: &mut Function) {
+    let mut protected: HashSet<u32> = HashSet::new();
+    for b in &func.blocks {
+        if let Some(m) = b.merge_label() {
+            protected.insert(m);
+        }
+        if let Some(c) = b.continue_label() {
+            protected.insert(c);
+        }
+    }
+    if protected.is_empty() {
+        return;
+    }
+    let needs_split = func
+        .blocks
+        .iter()
+        .any(|b| protected.contains(&b.label) && b.term.op == OP_KILL);
+    if !needs_split {
+        return;
+    }
+    let old_blocks = std::mem::take(&mut func.blocks);
+    let mut new_blocks = Vec::with_capacity(old_blocks.len() + 4);
+    for mut b in old_blocks {
+        if protected.contains(&b.label) && b.term.op == OP_KILL {
+            let kill_lbl = ctx.alloc_id();
+            b.term = Inst::new(OP_BRANCH, &[kill_lbl]);
+            new_blocks.push(b);
+            new_blocks.push(Block {
+                label: kill_lbl,
+                phis: Vec::new(),
+                vars: Vec::new(),
+                insts: Vec::new(),
+                merge: None,
+                term: Inst::new(OP_KILL, &[]),
+            });
+        } else {
+            new_blocks.push(b);
+        }
+    }
+    func.blocks = new_blocks;
 }

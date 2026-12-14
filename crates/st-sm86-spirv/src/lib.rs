@@ -456,9 +456,16 @@ mod tests {
         let out = compile_shader(&code, &cfg).unwrap();
         let words = spv_words(&out.spirv);
 
-        // Must declare BuiltIn SubgroupLtMask (4420), and MUST NOT declare unused Eq/Ge/Gt/Le masks (4416..4419)
+        // Must declare BuiltIn SubgroupLtMask (4420), and MUST NOT declare unused Eq/Ge/Gt/Le masks (4416..4419).
+        // Must also expand ViewportMask passthrough GS to 16 multicast invocations with MultiViewport,
+        // BuiltIn InvocationId (8), BuiltIn Layer (9), and BuiltIn ViewportIndex (10).
         let mut has_lt = false;
         let mut has_forbidden_mask = false;
+        let mut has_multi_vp = false;
+        let mut has_inv_16 = false;
+        let mut has_inv_id = false;
+        let mut has_layer = false;
+        let mut has_vp_idx = false;
         let mut i = 5;
         while i < words.len() {
             let wc = (words[i] >> 16) as usize;
@@ -466,8 +473,21 @@ mod tests {
             if wc == 0 || i + wc > words.len() {
                 break;
             }
+            if op == spirv_writer::OP_CAPABILITY && wc >= 2 && words[i + 1] == spirv_writer::CAP_MULTI_VIEWPORT {
+                has_multi_vp = true;
+            }
+            if op == spirv_writer::OP_EXECUTION_MODE
+                && wc >= 4
+                && words[i + 2] == spirv_writer::EXEC_MODE_INVOCATIONS
+                && words[i + 3] == 16
+            {
+                has_inv_16 = true;
+            }
             if op == spirv_writer::OP_DECORATE && wc >= 4 && words[i + 2] == spirv_writer::DEC_BUILTIN {
                 match words[i + 3] {
+                    8 => has_inv_id = true,
+                    9 => has_layer = true,
+                    10 => has_vp_idx = true,
                     4420 => has_lt = true,
                     4416..=4419 => has_forbidden_mask = true,
                     _ => {}
@@ -480,10 +500,91 @@ mod tests {
             !has_forbidden_mask,
             "GS must not declare unused SubgroupEq/Ge/Gt/LeMask builtins rejected by runtime geometry_interface"
         );
+        assert!(has_multi_vp, "GS ViewportMask multicast must declare OpCapability MultiViewport");
+        assert!(has_inv_16, "GS ViewportMask multicast must emit OpExecutionMode Invocations 16");
+        assert!(
+            has_inv_id && has_layer && has_vp_idx,
+            "GS ViewportMask multicast must declare BuiltIn InvocationId, Layer, and ViewportIndex"
+        );
+        assert_eq!(
+            out.res_json.geometry.as_ref().map(|g| g.invocations),
+            Some(16),
+            "res.json geometry.invocations must be 16 for ViewportMask passthrough GS"
+        );
         assert!(
             spv_has_op(&words, spirv_writer::OP_SELECT) && spv_has_op(&words, spirv_writer::OP_EMIT_VERTEX),
             "GS ViewportMask passthrough must emit OpSelect clip-cull + OpEmitVertex"
         );
+    }
+
+    #[test]
+    fn test_gs_passthrough_explicit_layer_stored_per_emitted_vertex() {
+        // Minimal kind-1 v3 passthrough GS SPH (0x50 bytes): stage=4 (GS), passthrough bit 24 set,
+        // invocations=1, output=triangle_strip (7), max_output_vertices=1.
+        let mut code = vec![0u8; 0x50];
+        let w0: u32 = 1 | (3 << 5) | (4 << 10) | (1 << 24);
+        let w2: u32 = 1 << 24;
+        let w3: u32 = 7 << 24;
+        let w4: u32 = 1;
+        code[0..4].copy_from_slice(&w0.to_le_bytes());
+        code[8..12].copy_from_slice(&w2.to_le_bytes());
+        code[12..16].copy_from_slice(&w3.to_le_bytes());
+        code[16..20].copy_from_slice(&w4.to_le_bytes());
+
+        // Instructions: MOV32I R1, 5; AST [0x064], R1 (Layer); EXIT
+        let mov_r1_5: u64 = (0b00000001000000u64 << 50) | (5u64 << 20) | (7u64 << 16) | 1;
+        let ast_layer: u64 = (0b11101111111100u64 << 50) | (0x064u64 << 20) | (7u64 << 16) | (255u64 << 8) | 1;
+        let exit_i: u64 = (0b11100011000000u64 << 50) | (7u64 << 16) | 15;
+        code.extend_from_slice(&pack_cs_insts(&[mov_r1_5, ast_layer, exit_i]));
+
+        let job_val: Map<String, Value> = serde_json::from_str(
+            r#"{"key":"test_gs_layer","stage":"gs","geometry_version":2,"gs_input":"triangles","gs_passthrough_skip":[268435455,4294967295,4294967295,4294967295,4294967295,4294967295,4294967295,4294967295]}"#,
+        )
+        .unwrap();
+        let cfg = JobConfig::parse(&job_val, &code).unwrap();
+        let out = compile_shader(&code, &cfg).expect("passthrough GS writing AST [0x064] Layer must translate");
+        let words = spv_words(&out.spirv);
+        let mut layer_var_id: Option<u32> = None;
+        let mut has_inv_1 = false;
+        let mut has_inv_16 = false;
+        let mut i = 5usize;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let op = (words[i] & 0xffff) as u16;
+            if wc == 0 || i + wc > words.len() {
+                break;
+            }
+            if op == spirv_writer::OP_EXECUTION_MODE && wc >= 4 && words[i + 2] == spirv_writer::EXEC_MODE_INVOCATIONS {
+                if words[i + 3] == 1 { has_inv_1 = true; }
+                if words[i + 3] == 16 { has_inv_16 = true; }
+            }
+            if op == spirv_writer::OP_DECORATE && wc >= 4 && words[i + 2] == spirv_writer::DEC_BUILTIN && words[i + 3] == 9 {
+                layer_var_id = Some(words[i + 1]);
+            }
+            i += wc;
+        }
+        let lvid = layer_var_id.expect("passthrough GS writing AST [0x064] must declare BuiltIn Layer");
+        assert!(has_inv_1 && !has_inv_16, "Layer-only passthrough GS must stay Invocations 1 (not 16)");
+        assert_eq!(out.res_json.geometry.as_ref().map(|g| g.invocations), Some(1));
+        // Count OpStore to BuiltIn Layer — must happen once before EACH of the 3 OpEmitVertex instructions
+        // (SPIR-V invalidates all Output variables after OpEmitVertex).
+        let mut layer_stores = 0usize;
+        let mut emit_verts = 0usize;
+        i = 5;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let op = (words[i] & 0xffff) as u16;
+            if wc == 0 || i + wc > words.len() { break; }
+            if op == spirv_writer::OP_STORE && wc >= 3 && words[i + 1] == lvid {
+                layer_stores += 1;
+            }
+            if op == spirv_writer::OP_EMIT_VERTEX {
+                emit_verts += 1;
+            }
+            i += wc;
+        }
+        assert_eq!(emit_verts, 3, "passthrough GS must emit 3 vertices");
+        assert_eq!(layer_stores, 3, "passthrough GS must store BuiltIn Layer before EVERY OpEmitVertex");
     }
 
     #[test]

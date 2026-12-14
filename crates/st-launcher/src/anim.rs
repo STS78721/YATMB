@@ -172,6 +172,19 @@ pub fn paint_backdrop(painter: &Painter, rect: Rect, style: &str, pal: &Palette,
                 painter.circle_filled(pos2(x, y), 1.5 + (i % 2) as f32 * 0.5, with_alpha(col, (60.0 * tw) as u8));
             }
         }
+        "court" => {
+            // Championship Tennis Court: subtle baseline energy streaks & rising lime/emerald sparks
+            for i in 0..14 {
+                let fi = i as f32;
+                let phase = (time * (0.28 + (i % 3) as f32 * 0.11) + fi * 0.73).fract();
+                let x = rect.left() + ((fi * 97.3).rem_euclid(w)) + (time * 0.9 + fi).sin() * 14.0;
+                let y = rect.bottom() - phase * (h + 24.0) + 12.0;
+                let r = 1.6 + (i % 3) as f32 * 0.9;
+                let alpha = (phase * std::f32::consts::PI).sin().clamp(0.0, 1.0);
+                let col = if i % 2 == 0 { pal.accent } else { pal.accent_secondary };
+                painter.circle_filled(pos2(x, y), r, with_alpha(col, (alpha * 55.0) as u8));
+            }
+        }
         "fusion" => {
             // Anti-gravity neon slipstream streaks (cyan & plasma-orange speed lanes)
             for i in 0..16 {
@@ -762,6 +775,38 @@ pub fn paint_hero_banner(painter: &Painter, rect: Rect, style: &str, pal: &Palet
                     with_alpha(col, (200.0 * tw) as u8),
                 );
             }
+        }
+        "court" => {
+            // Championship Tennis Court: perspective court lines + sweeping lime/emerald ball-arc halo
+            let glow_cx = rect.right() - 115.0 + (time * 0.8).sin() * 10.0;
+            let glow_cy = rect.top() + h * 0.48;
+            for ring in 0..4 {
+                let rr = 44.0 + ring as f32 * 26.0 + (time * 1.4).sin() * 4.0;
+                let a = (38u8).saturating_sub(ring as u8 * 8);
+                painter.circle_filled(pos2(glow_cx, glow_cy), rr, with_alpha(pal.accent, a));
+            }
+            for i in 0..6 {
+                let fi = i as f32;
+                let y = rect.top() + h * (0.52 + fi * 0.09);
+                painter.line_segment(
+                    [pos2(rect.left(), y), pos2(rect.right(), y)],
+                    Stroke::new(1.0_f32, with_alpha(pal.accent_secondary, 22 + i as u8 * 4)),
+                );
+            }
+            for i in 0..8 {
+                let t = i as f32 / 7.0;
+                let top_x = rect.left() + w * (0.18 + t * 0.64);
+                let bot_x = rect.left() + w * (-0.05 + t * 1.10);
+                painter.line_segment(
+                    [pos2(top_x, rect.top() + h * 0.52), pos2(bot_x, rect.bottom())],
+                    Stroke::new(1.0_f32, with_alpha(pal.accent, 22)),
+                );
+            }
+            let sweep_x = rect.left() + ((time * 140.0).rem_euclid(w + 220.0)) - 110.0;
+            painter.line_segment(
+                [pos2(sweep_x, rect.top()), pos2(sweep_x - 85.0, rect.bottom())],
+                Stroke::new(26.0_f32, with_alpha(pal.accent, 20)),
+            );
         }
         "fusion" => {
             // Hypersonic anti-grav magnetic speed rails + dual phase-shift plasma pulses

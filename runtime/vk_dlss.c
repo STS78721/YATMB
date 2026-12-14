@@ -17,6 +17,8 @@
 #include "ui/menu.h"
 #include "vk.h"
 #include "vk_dlss.h"
+#include "vk_fsr_fg.h"
+#include "vk_xefg.h"
 
 static struct {
     int wanted_sr, wanted_fg, started, ok;
@@ -26,7 +28,9 @@ static struct {
     uint32_t fg_max;          // numFramesToGenerateMax (1=2x, 3=4x, 5=6x)
     uint32_t fg_set;          // last frames sent to sl_shim_fg_set (~0u = never)
     uint32_t last_in_w, last_in_h, last_out_w, last_out_h;
-    uint64_t eval_frames, last_eval_frame;
+    uint64_t eval_frames, last_eval_frame, nvn2_last_frame;
+    volatile int nvn2_ever;
+    volatile uint32_t nvn2_last_fid;
     volatile uint64_t fg_tagged_fid;
     volatile uint32_t fg_overlay_pres;
     volatile uint32_t fg_last_status;
@@ -41,10 +45,23 @@ static struct {
     VkFormat scratch_fmt;
 } D = {.fg_set = ~0u, .sl_reflex_mode = -1, .sl_reflex_limit_us = ~0u};
 
-int vk_dlss_wanted(void) {
+static int dlss_third_party_fg_conflict(void) {
+    // Streamline DLSS SR requires sl.common's vkQueuePresentKHR hook (presentCommon()) for per-frame tag GC.
+    // AMD Native Vulkan FSR-FG (FGSWAPCHAIN_VK) and Intel XeSS-FG (DXGI) own presentation and bypass Streamline's
+    // vkQueuePresentKHR; disable Streamline cleanly when those swapchain owners are selected at boot so AMD FSR /
+    // Intel XeSS can handle native UE5 temporal SR with zero presentCommon() errors or leaks.
+    return !vk_dlssg_wanted() && (vk_fsr_fg_wanted() || vk_xefg_wanted());
+}
+
+int vk_dlss_sr_wanted(void) {
     const char *up = cfg_value("NS2_UPSCALER");
-    const char *fg = cfg_value("TOTK_FG_MODE");
-    return (up && !strcmp(up, "dlss")) || (fg && !strcmp(fg, "dlss_fg"));
+    if (!up || strcmp(up, "dlss") != 0) return 0;
+    if (dlss_third_party_fg_conflict()) return 0;
+    return 1;
+}
+
+int vk_dlss_wanted(void) {
+    return vk_dlss_sr_wanted() || vk_dlssg_wanted();
 }
 
 int vk_dlssg_wanted(void) {
@@ -73,7 +90,14 @@ static int start_shim(void) {
 
 void vk_dlss_pre_instance(const VkExtensionProperties *avail, uint32_t n_avail, const char **ext, uint32_t *n_ext,
                           uint32_t cap) {
-    D.wanted_sr = !strcmp(cfg_value("NS2_UPSCALER"), "dlss");
+    const char *up = cfg_value("NS2_UPSCALER");
+    if (up && !strcmp(up, "dlss") && dlss_third_party_fg_conflict()) {
+        rt_log("dlss: Streamline DLSS SR disabled while %s owns the swapchain (bypasses Streamline presentCommon()); "
+               "falling back temporal SR cleanly to %s",
+               vk_fsr_fg_wanted() ? "AMD FSR-FG" : "Intel XeSS-FG",
+               vk_fsr_fg_wanted() ? "AMD FSR 4/3.1" : "Intel XeSS 2");
+    }
+    D.wanted_sr = vk_dlss_sr_wanted();
     D.wanted_fg = vk_dlssg_wanted();
     if (!D.wanted_sr && !D.wanted_fg) return;
     if (!start_shim()) return;
@@ -160,9 +184,15 @@ void vk_dlss_post_device(VkInstance inst, VkPhysicalDevice phys, VkDevice dev, u
 
 static void free_scratch(VkCtx *c) {
     if (!c || !c->device) return;
+    if (D.scratch_view || D.scratch_out) {
+        vk_queue_lock();
+        vkDeviceWaitIdle(c->device);
+        vk_queue_unlock();
+    }
     if (D.scratch_view) { vkDestroyImageView(c->device, D.scratch_view, NULL); D.scratch_view = VK_NULL_HANDLE; }
     if (D.scratch_out && c->vma) { vmaDestroyImage(c->vma, D.scratch_out, D.scratch_alloc); D.scratch_out = VK_NULL_HANDLE; D.scratch_alloc = NULL; }
     D.scratch_w = D.scratch_h = 0;
+    D.scratch_fmt = VK_FORMAT_UNDEFINED;
 }
 
 void vk_dlss_shutdown(VkCtx *c) {
@@ -174,6 +204,8 @@ void vk_dlss_shutdown(VkCtx *c) {
     D.sl_reflex_limit_us = ~0u;
 }
 
+// Route swapchain device calls (especially vkQueuePresentKHR -> sl.common presentCommon()) through Streamline
+// whenever Streamline is interposing, while keeping surface creation native unless DLSS-G is active.
 PFN_vkVoidFunction vk_dlss_proc(const char *name) {
     return (D.started && D.dev) ? sl_shim_device_proc(D.dev, name) : NULL;
 }
@@ -217,11 +249,14 @@ void vk_dlss_reflex_frame_start(uint32_t frame_id) {
     uint32_t limit_us = 0;
     uint32_t dg_run = vk_dlssg_running();
     const char *pm = cfg_value("NS2_VK_PRESENT");
+    int is_fifo = (!pm || !*pm || !strcmp(pm, "fifo"));
     if (dg_run > 1 && (!pm || strcmp(pm, "immediate") != 0)) {
         double hz = gfx_window_refresh_hz();
-        if (hz >= 30.0) {
-            // NVIDIA G-SYNC / VRR ceiling cap (hz - hz^2/3600: 116.0 fps at 120 Hz, 138.2 at 144 Hz, 224.0 at 240 Hz).
-            // Keeps Streamline DLSS-G presented frames strictly inside the VRR range so output never crosses refresh and tears.
+        double base_lim = frame_step_limit_hz();
+        // Notebook §8.4.4: Under FIFO V-Sync when base_fps * dg_run <= display_hz (e.g. 60 * 2 = 120 on 120 Hz WOLED),
+        // keep frameLimitUs = 0 so FIFO locks tear-free at 120.0 Hz without 58/60 Hz Reflex beat spikes (OLED flicker).
+        int needs_vrr_cap = (!is_fifo) || (base_lim <= 0.0) || (base_lim * (double)dg_run > hz + 0.5);
+        if (needs_vrr_cap && hz >= 30.0) {
             double out_fps = hz - (hz * hz) / 3600.0;
             if (out_fps >= 24.0) limit_us = (uint32_t)(1000000.0 / out_fps + 0.5);
         }
@@ -375,15 +410,14 @@ static int ensure_scratch(VkCtx *c, uint32_t w, uint32_t h, VkFormat fmt) {
     return 1;
 }
 
-static int dlss_mode_from_cfg(void) {
-    const char *pre = cfg_value("NS2_UPSCALER_PRESET");
-    if (!pre || !*pre) return 1;
-    if (!strcmp(pre, "native")) return 0;             // DLAA
-    if (!strcmp(pre, "quality") || !strcmp(pre, "ultra_quality")) return 1;
-    if (!strcmp(pre, "balanced")) return 2;
-    if (!strcmp(pre, "performance")) return 3;
-    if (!strcmp(pre, "ultra_performance")) return 4;
-    return 1;
+static int dlss_mode_for_ratio(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h) {
+    if (in_w >= out_w && in_h >= out_h) return 0;   // DLAA
+    double r = (double)out_w / (double)in_w;
+    if (r <= 1.05) return 0;   // DLAA
+    if (r <= 1.60) return 1;   // Quality (~1.5x)
+    if (r <= 1.85) return 2;   // Balanced (~1.7x)
+    if (r <= 2.50) return 3;   // Performance (~2.0x)
+    return 4;                  // Ultra Performance (~3.0x)
 }
 
 static int dlss_model_from_cfg(void) {
@@ -404,42 +438,50 @@ int vk_dlss_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     if (!D.ok || !cb || !p || !p->in_color || !p->out_color || !p->depth || !p->mv) return 0;
     VkCtx *c = vk_ctx();
     if (!c) return 0;
-    const VkTexImage *in_i = vk_texture_get(p->in_color);
-    const VkTexImage *out_i = vk_texture_get(p->out_color);
-    const VkTexImage *dep_i = vk_texture_get(p->depth);
-    const VkTexImage *mv_i = vk_texture_get(p->mv);
-    if (!in_i || !out_i || !dep_i || !mv_i) return 0;
+    const VkTexImage *in_p = vk_texture_get(p->in_color);
+    const VkTexImage *out_p = vk_texture_get(p->out_color);
+    const VkTexImage *dep_p = vk_texture_get(p->depth);
+    const VkTexImage *mv_p = vk_texture_get(p->mv);
+    if (!in_p || !out_p || !dep_p || !mv_p) return 0;
+    VkTexImage in_i = *in_p, out_i = *out_p, dep_i = *dep_p, mv_i = *mv_p;
+    if (!in_i.image || !out_i.image || !dep_i.image || !mv_i.image) return 0;
 
-    uint32_t in_w = p->in_w ? p->in_w : in_i->width;
-    uint32_t in_h = p->in_h ? p->in_h : in_i->height;
-    uint32_t out_w = p->out_w ? p->out_w : out_i->width;
-    uint32_t out_h = p->out_h ? p->out_h : out_i->height;
-    if (in_w > in_i->width) in_w = in_i->width;
-    if (in_h > in_i->height) in_h = in_i->height;
-    if (out_w > out_i->width) out_w = out_i->width;
-    if (out_h > out_i->height) out_h = out_i->height;
+    uint32_t in_w = p->in_w ? p->in_w : in_i.width;
+    uint32_t in_h = p->in_h ? p->in_h : in_i.height;
+    uint32_t out_w = p->out_w ? p->out_w : out_i.width;
+    uint32_t out_h = p->out_h ? p->out_h : out_i.height;
+    if (in_w > in_i.width) in_w = in_i.width;
+    if (in_h > in_i.height) in_h = in_i.height;
+    if (out_w > out_i.width) out_w = out_i.width;
+    if (out_h > out_i.height) out_h = out_i.height;
     if (in_w < 32 || in_h < 32 || out_w < 32 || out_h < 32) return 0;
-    uint32_t fidx = vk_dlssg_reflex() ? (uint32_t)vk_reflex_current_present_id()
-                                      : (uint32_t)(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1);
+    if (!__atomic_exchange_n(&D.nvn2_ever, 1, __ATOMIC_ACQ_REL)) {
+        // Hand permanent Streamline ownership to the replay thread after draining any in-flight boot present CB.
+        vk_present_drain();
+    }
+    uint64_t cur_frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
+    if (D.nvn2_last_frame == cur_frame) return 0;   // secondary pass in same game frame: blit fallback keeps common consts clean
+    uint32_t fidx = (uint32_t)vk_reflex_current_present_id();
+    if (!fidx) fidx = (uint32_t)cur_frame;
     if (!fidx) fidx = 1;
-    if (fidx <= (uint32_t)D.last_eval_frame) return 0;   // secondary pass in same frame: blit fallback keeps common consts clean
+    if (fidx <= (uint32_t)D.last_eval_frame) fidx = (uint32_t)D.last_eval_frame + 1;
 
     EvalViews *ev = calloc(1, sizeof *ev);
     if (!ev) return 0;
     ev->dev = c->device;
-    VkImageView in_v = make_2d_view(c->device, in_i, 0);
-    VkImageView dep_v = make_2d_view(c->device, dep_i, 1);
-    VkImageView mv_v = make_2d_view(c->device, mv_i, 0);
+    VkImageView in_v = make_2d_view(c->device, &in_i, 0);
+    VkImageView dep_v = make_2d_view(c->device, &dep_i, 1);
+    VkImageView mv_v = make_2d_view(c->device, &mv_i, 0);
     if (in_v) ev->views[ev->n++] = in_v;
     if (dep_v) ev->views[ev->n++] = dep_v;
     if (mv_v) ev->views[ev->n++] = mv_v;
 
-    int use_scratch = !(out_i->usage & VK_IMAGE_USAGE_STORAGE_BIT);
-    VkImage dst_img = out_i->image;
+    int use_scratch = !(out_i.usage & VK_IMAGE_USAGE_STORAGE_BIT);
+    VkImage dst_img = out_i.image;
     VkImageView dst_v = VK_NULL_HANDLE;
-    uint32_t dst_usage = out_i->usage;
+    uint32_t dst_usage = out_i.usage;
     if (use_scratch) {
-        if (!ensure_scratch(c, out_w, out_h, out_i->format)) { free_eval_views(ev); return 0; }
+        if (!ensure_scratch(c, out_w, out_h, out_i.format)) { free_eval_views(ev); return 0; }
         dst_img = D.scratch_out;
         dst_v = D.scratch_view;
         dst_usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -454,7 +496,7 @@ int vk_dlss_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
         VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib};
         vkCmdPipelineBarrier2(cb, &dep);
     } else {
-        dst_v = make_2d_view(c->device, out_i, 0);
+        dst_v = make_2d_view(c->device, &out_i, 0);
         if (dst_v) ev->views[ev->n++] = dst_v;
     }
 
@@ -476,13 +518,14 @@ int vk_dlss_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     memset(&f, 0, sizeof f);
     f.frame_index = fidx;
     f.reset = p->history_reset ? 1 : 0;
-    f.mode = dlss_mode_from_cfg();
+    f.mode = dlss_mode_for_ratio(in_w, in_h, out_w, out_h);
     f.model = dlss_model_from_cfg();
     f.in_w = in_w; f.in_h = in_h;
     f.out_w = out_w; f.out_h = out_h;
-    f.hdr = ((p->flags & 0x08u) != 0) || in_i->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
-            in_i->format == VK_FORMAT_R16G16B16A16_SFLOAT;
-    f.depth_inverted = 1;   // UE5 always uses reverse-Z (1=near, 0=far)
+    f.hdr = in_i.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+            in_i.format == VK_FORMAT_R16G16B16A16_SFLOAT ||
+            in_i.format == VK_FORMAT_R32G32B32A32_SFLOAT;
+    f.depth_inverted = vk_exec_depth_is_inverted(dep_i.image);
     f.mv_dilated = 0;
     f.mv_scale[0] = (p->mv_scale_x != 0.0f ? p->mv_scale_x : 1.0f) / (float)in_w;
     f.mv_scale[1] = (p->mv_scale_y != 0.0f ? p->mv_scale_y : 1.0f) / (float)in_h;
@@ -497,14 +540,14 @@ int vk_dlss_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     f.cam_up[1] = 1.0f; f.cam_right[0] = 1.0f; f.cam_fwd[2] = 1.0f;
     f.near_plane = 0.1f; f.far_plane = 10000.0f;
     f.fov = 1.0471975f; f.aspect = (float)out_w / (float)out_h;
-    f.color_in = (SlShimImage){in_i->image, in_v, in_i->format, in_i->width, in_i->height, in_i->usage};
-    f.color_out = (SlShimImage){dst_img, dst_v, out_i->format, out_w, out_h, dst_usage};
-    f.depth = (SlShimImage){dep_i->image, dep_v, dep_i->format, dep_i->width, dep_i->height, dep_i->usage};
-    f.mvec = (SlShimImage){mv_i->image, mv_v, mv_i->format, mv_i->width, mv_i->height, mv_i->usage};
+    f.color_in = (SlShimImage){in_i.image, in_v, in_i.format, in_i.width, in_i.height, in_i.usage};
+    f.color_out = (SlShimImage){dst_img, dst_v, out_i.format, out_w, out_h, dst_usage};
+    f.depth = (SlShimImage){dep_i.image, dep_v, dep_i.format, dep_i.width, dep_i.height, dep_i.usage};
+    f.mvec = (SlShimImage){mv_i.image, mv_v, mv_i.format, mv_i.width, mv_i.height, mv_i.usage};
     f.fg = (vk_dlssg_frames() > 0 && !menu_is_open()) ? 1 : 0;
 
-    // Drain the async command recorder thread before Streamline records directly into `cb` (two threads must never
-    // record into the same VkCommandBuffer concurrently).
+    // Drain the async command recorder thread IMMEDIATELY before Streamline records directly into `cb` (two threads
+    // must never record into the same VkCommandBuffer concurrently).
     rec_drain();
     int ok = sl_shim_evaluate(cb, &f);
     vkCmdPipelineBarrier2(cb, &dep);
@@ -516,7 +559,7 @@ int vk_dlss_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
             .dstOffset = {(int32_t)p->out_x, (int32_t)p->out_y, 0},
             .extent = {out_w, out_h, 1},
         };
-        vkCmdCopyImage(cb, D.scratch_out, VK_IMAGE_LAYOUT_GENERAL, out_i->image, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+        vkCmdCopyImage(cb, D.scratch_out, VK_IMAGE_LAYOUT_GENERAL, out_i.image, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
         vkCmdPipelineBarrier2(cb, &dep);
     }
 
@@ -528,10 +571,12 @@ int vk_dlss_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
         D.last_out_w = out_w; D.last_out_h = out_h;
         D.eval_frames++;
         D.last_eval_frame = fidx;
+        D.nvn2_last_frame = cur_frame;
+        __atomic_store_n(&D.nvn2_last_fid, fidx, __ATOMIC_RELEASE);
         if (f.fg) __atomic_store_n(&D.fg_tagged_fid, fidx, __ATOMIC_RELEASE);
         if (D.eval_frames == 1 || (D.eval_frames % 600) == 0) {
-            rt_log("dlss: NVIDIA Streamline DLSS active (%ux%u -> %ux%u, fmt=%d, frames=%llu)",
-                   in_w, in_h, out_w, out_h, (int)in_i->format, (unsigned long long)D.eval_frames);
+            rt_log("dlss: NVIDIA Streamline DLSS active (%ux%u -> %ux%u, fmt=%d, invZ=%d, frames=%llu)",
+                   in_w, in_h, out_w, out_h, (int)in_i.format, f.depth_inverted, (unsigned long long)D.eval_frames);
         }
     }
     return ok;
@@ -541,24 +586,32 @@ int vk_dlss_tag_fg_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence
     if (!(D.have & SL_SHIM_FG) || !vk_dlssg_frames() || menu_is_open() || !cb || !p || !p->depth || !p->mv) return 0;
     VkCtx *c = vk_ctx();
     if (!c) return 0;
-    const VkTexImage *dep_i = vk_texture_get(p->depth);
-    const VkTexImage *mv_i = vk_texture_get(p->mv);
-    const VkTexImage *out_i = p->out_color ? vk_texture_get(p->out_color) : NULL;
-    if (!dep_i || !mv_i) return 0;
-    uint32_t in_w = p->in_w ? p->in_w : dep_i->width;
-    uint32_t in_h = p->in_h ? p->in_h : dep_i->height;
-    uint32_t out_w = p->out_w ? p->out_w : (out_i ? out_i->width : in_w);
-    uint32_t out_h = p->out_h ? p->out_h : (out_i ? out_i->height : in_h);
+    const VkTexImage *dep_p = vk_texture_get(p->depth);
+    const VkTexImage *mv_p = vk_texture_get(p->mv);
+    const VkTexImage *out_p = p->out_color ? vk_texture_get(p->out_color) : NULL;
+    if (!dep_p || !mv_p) return 0;
+    VkTexImage dep_i = *dep_p, mv_i = *mv_p;
+    if (!dep_i.image || !mv_i.image) return 0;
+    uint32_t in_w = p->in_w ? p->in_w : dep_i.width;
+    uint32_t in_h = p->in_h ? p->in_h : dep_i.height;
+    uint32_t out_w = p->out_w ? p->out_w : (out_p ? out_p->width : in_w);
+    uint32_t out_h = p->out_h ? p->out_h : (out_p ? out_p->height : in_h);
     if (in_w < 32 || in_h < 32 || out_w < 32 || out_h < 32) return 0;
+    if (!__atomic_exchange_n(&D.nvn2_ever, 1, __ATOMIC_ACQ_REL)) {
+        vk_present_drain();
+    }
+    uint64_t cur_frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
+    if (D.nvn2_last_frame == cur_frame) return 0;
     uint32_t fidx = (uint32_t)vk_reflex_current_present_id();
+    if (!fidx) fidx = (uint32_t)cur_frame;
     if (!fidx) fidx = 1;
-    if (fidx <= (uint32_t)D.last_eval_frame) return 0;
+    if (fidx <= (uint32_t)D.last_eval_frame) fidx = (uint32_t)D.last_eval_frame + 1;
 
     EvalViews *ev = calloc(1, sizeof *ev);
     if (!ev) return 0;
     ev->dev = c->device;
-    VkImageView dep_v = make_2d_view(c->device, dep_i, 1);
-    VkImageView mv_v = make_2d_view(c->device, mv_i, 0);
+    VkImageView dep_v = make_2d_view(c->device, &dep_i, 1);
+    VkImageView mv_v = make_2d_view(c->device, &mv_i, 0);
     if (dep_v) ev->views[ev->n++] = dep_v;
     if (mv_v) ev->views[ev->n++] = mv_v;
     if (!dep_v || !mv_v) { free_eval_views(ev); return 0; }
@@ -568,7 +621,7 @@ int vk_dlss_tag_fg_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence
     f.frame_index = fidx;
     f.reset = p->history_reset ? 1 : 0;
     f.in_w = in_w; f.in_h = in_h; f.out_w = out_w; f.out_h = out_h;
-    f.depth_inverted = 1;
+    f.depth_inverted = vk_exec_depth_is_inverted(dep_i.image);
     f.mv_scale[0] = (p->mv_scale_x != 0.0f ? p->mv_scale_x : 1.0f) / (float)in_w;
     f.mv_scale[1] = (p->mv_scale_y != 0.0f ? p->mv_scale_y : 1.0f) / (float)in_h;
     f.jitter[0] = p->jitter_x; f.jitter[1] = p->jitter_y;
@@ -577,12 +630,133 @@ int vk_dlss_tag_fg_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence
     f.cam_up[1] = 1.0f; f.cam_right[0] = 1.0f; f.cam_fwd[2] = 1.0f;
     f.near_plane = 0.1f; f.far_plane = 10000.0f;
     f.fov = 1.0471975f; f.aspect = (float)out_w / (float)out_h;
-    f.depth = (SlShimImage){dep_i->image, dep_v, dep_i->format, dep_i->width, dep_i->height, dep_i->usage};
-    f.mvec = (SlShimImage){mv_i->image, mv_v, mv_i->format, mv_i->width, mv_i->height, mv_i->usage};
+    f.depth = (SlShimImage){dep_i.image, dep_v, dep_i.format, dep_i.width, dep_i.height, dep_i.usage};
+    f.mvec = (SlShimImage){mv_i.image, mv_v, mv_i.format, mv_i.width, mv_i.height, mv_i.usage};
     f.fg = 1;
     rec_drain();
     int ok = sl_shim_tag_fg_nvn2(cb, &f);
     vk_completion_add(fence, free_eval_views, ev);
+    if (ok) {
+        D.last_in_w = in_w; D.last_in_h = in_h;
+        D.last_out_w = out_w; D.last_out_h = out_h;
+        D.last_eval_frame = fidx;
+        D.nvn2_last_frame = cur_frame;
+        __atomic_store_n(&D.nvn2_last_fid, fidx, __ATOMIC_RELEASE);
+        __atomic_store_n(&D.fg_tagged_fid, fidx, __ATOMIC_RELEASE);
+    }
+    return ok;
+}
+
+int vk_dlss_nvn2_recent(void) {
+    uint64_t cur = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
+    return D.nvn2_last_frame > 0 && cur >= D.nvn2_last_frame && (cur - D.nvn2_last_frame) <= 2;
+}
+
+int vk_dlss_nvn2_for_frame(uint32_t frame_id) {
+    if (frame_id > 0) {
+        uint32_t last_fid = __atomic_load_n(&D.nvn2_last_fid, __ATOMIC_ACQUIRE);
+        if (last_fid > 0) return last_fid == frame_id;
+    }
+    return vk_dlss_nvn2_recent();
+}
+
+int vk_dlss_eval_present(VkCommandBuffer cb, VkImage in_img, VkImageView in_v, VkFormat in_fmt, uint32_t in_w,
+                         uint32_t in_h, VkImage out_img, VkImageView out_v, VkFormat out_fmt, uint32_t out_w,
+                         uint32_t out_h, VkImage dep_img, VkImageView dep_v, VkImage mv_img, VkImageView mv_v,
+                         int reset, int tag_fg, uint32_t frame_id) {
+    if (__atomic_load_n(&D.nvn2_ever, __ATOMIC_ACQUIRE)) return 0;
+    if (!D.ok || !cb || !in_img || !in_v || !out_img || !out_v || !dep_img || !dep_v || !mv_img || !mv_v) return 0;
+    if (in_w < 32 || in_h < 32 || out_w < 32 || out_h < 32) return 0;
+    uint32_t fidx = frame_id ? frame_id : (uint32_t)vk_reflex_current_present_id();
+    if (!fidx) fidx = 1;
+    if (fidx <= (uint32_t)D.last_eval_frame) fidx = (uint32_t)D.last_eval_frame + 1;
+
+    VkMemoryBarrier2 mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+    };
+    VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(cb, &dep);
+
+    SlShimFrame f;
+    memset(&f, 0, sizeof f);
+    f.frame_index = fidx;
+    f.reset = (reset || D.eval_frames == 0) ? 1 : 0;
+    f.mode = dlss_mode_for_ratio(in_w, in_h, out_w, out_h);
+    f.model = dlss_model_from_cfg();
+    f.in_w = in_w; f.in_h = in_h;
+    f.out_w = out_w; f.out_h = out_h;
+    f.hdr = (in_fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || in_fmt == VK_FORMAT_R16G16B16A16_SFLOAT) ? 1 : 0;
+    f.depth_inverted = 1;
+    f.mv_dilated = 0;
+    f.mv_scale[0] = 1.0f / (float)in_w;
+    f.mv_scale[1] = 1.0f / (float)in_h;
+    f.mv_invalid = 65504.0f;
+    f.pre_exposure = 1.0f;
+    f.bb_rect[0] = 0; f.bb_rect[1] = 0; f.bb_rect[2] = (int32_t)out_w; f.bb_rect[3] = (int32_t)out_h;
+    set_identity4(f.view_to_clip); set_identity4(f.clip_to_view);
+    set_identity4(f.clip_to_prev_clip); set_identity4(f.prev_clip_to_clip); set_identity4(f.identity);
+    f.cam_up[1] = 1.0f; f.cam_right[0] = 1.0f; f.cam_fwd[2] = 1.0f;
+    f.near_plane = 0.1f; f.far_plane = 10000.0f;
+    f.fov = 1.0471975f; f.aspect = (float)out_w / (float)out_h;
+    uint32_t iu = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    uint32_t ou = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    uint32_t du = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    uint32_t mu = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    f.color_in = (SlShimImage){in_img, in_v, in_fmt, in_w, in_h, iu};
+    f.color_out = (SlShimImage){out_img, out_v, out_fmt, out_w, out_h, ou};
+    f.depth = (SlShimImage){dep_img, dep_v, VK_FORMAT_D32_SFLOAT, in_w, in_h, du};
+    f.mvec = (SlShimImage){mv_img, mv_v, VK_FORMAT_R16G16_SFLOAT, in_w, in_h, mu};
+    f.fg = (tag_fg && vk_dlssg_frames() > 0 && !menu_is_open()) ? 1 : 0;
+
+    int ok = sl_shim_evaluate(cb, &f);
+    vkCmdPipelineBarrier2(cb, &dep);
+    if (ok) {
+        D.last_in_w = in_w; D.last_in_h = in_h;
+        D.last_out_w = out_w; D.last_out_h = out_h;
+        D.eval_frames++;
+        D.last_eval_frame = fidx;
+        if (f.fg) __atomic_store_n(&D.fg_tagged_fid, fidx, __ATOMIC_RELEASE);
+        if (D.eval_frames == 1 || (D.eval_frames % 600) == 0) {
+            rt_log("dlss: NVIDIA Streamline DLSS active (present-stage %ux%u -> %ux%u, mode=%d, frames=%llu)",
+                   in_w, in_h, out_w, out_h, f.mode, (unsigned long long)D.eval_frames);
+        }
+    }
+    return ok;
+}
+
+int vk_dlss_tag_fg_present(VkCommandBuffer cb, VkImage dep_img, VkImageView dep_v, VkImage mv_img, VkImageView mv_v,
+                           uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, int reset, uint32_t frame_id) {
+    if (__atomic_load_n(&D.nvn2_ever, __ATOMIC_ACQUIRE)) return 0;
+    if (!(D.have & SL_SHIM_FG) || !vk_dlssg_frames() || menu_is_open() || !cb || !dep_img || !dep_v || !mv_img || !mv_v)
+        return 0;
+    if (in_w < 32 || in_h < 32 || out_w < 32 || out_h < 32) return 0;
+    uint32_t fidx = frame_id ? frame_id : (uint32_t)vk_reflex_current_present_id();
+    if (!fidx) fidx = 1;
+    if (fidx <= (uint32_t)D.last_eval_frame) fidx = (uint32_t)D.last_eval_frame + 1;
+
+    SlShimFrame f;
+    memset(&f, 0, sizeof f);
+    f.frame_index = fidx;
+    f.reset = reset ? 1 : 0;
+    f.in_w = in_w; f.in_h = in_h; f.out_w = out_w; f.out_h = out_h;
+    f.depth_inverted = 1;
+    f.mv_scale[0] = 1.0f / (float)in_w;
+    f.mv_scale[1] = 1.0f / (float)in_h;
+    f.mv_invalid = 65504.0f;
+    f.bb_rect[0] = 0; f.bb_rect[1] = 0; f.bb_rect[2] = (int32_t)out_w; f.bb_rect[3] = (int32_t)out_h;
+    set_identity4(f.view_to_clip); set_identity4(f.clip_to_view);
+    set_identity4(f.clip_to_prev_clip); set_identity4(f.prev_clip_to_clip); set_identity4(f.identity);
+    f.cam_up[1] = 1.0f; f.cam_right[0] = 1.0f; f.cam_fwd[2] = 1.0f;
+    f.near_plane = 0.1f; f.far_plane = 10000.0f;
+    f.fov = 1.0471975f; f.aspect = (float)out_w / (float)out_h;
+    uint32_t du = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    uint32_t mu = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    f.depth = (SlShimImage){dep_img, dep_v, VK_FORMAT_D32_SFLOAT, in_w, in_h, du};
+    f.mvec = (SlShimImage){mv_img, mv_v, VK_FORMAT_R16G16_SFLOAT, in_w, in_h, mu};
+    f.fg = 1;
+    int ok = sl_shim_tag_fg_nvn2(cb, &f);
     if (ok) {
         D.last_in_w = in_w; D.last_in_h = in_h;
         D.last_out_w = out_w; D.last_out_h = out_h;

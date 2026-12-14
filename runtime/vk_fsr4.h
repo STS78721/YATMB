@@ -29,6 +29,12 @@ const char *vk_fsr4_version_str(void); // e.g. "4.1.2", "4.1.2 Lite", "3.1.6", o
 // Engine-native NVN2 EvaluateDlss execution inside vk_exec_xfer.c (returns 1 if FSR 4/3.1 ran, 0 to fallback blit).
 int vk_fsr4_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence);
 
+// Universal present-stage hook (vk_temporal.c) for non-UE5 / non-NVN2-DLSS titles.
+int vk_fsr4_nvn2_recent(void);
+int vk_fsr4_eval_present(VkCommandBuffer cb, VkImage in_img, VkFormat in_fmt, uint32_t in_w, uint32_t in_h,
+                         VkImage out_img, VkFormat out_fmt, uint32_t out_w, uint32_t out_h, VkImage dep_img,
+                         VkImage mv_img, int reset, uint32_t frame_id);
+
 #ifdef __cplusplus
 }
 #endif

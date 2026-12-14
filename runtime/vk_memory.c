@@ -66,6 +66,7 @@ typedef struct PoolRec {
     uint32_t guarded_sub;              // replay: last submission that bound an unbounded guarded write into this pool
     uint32_t acc_sub;                  // replay: the last submission that synced the mirror (mirror_sync)
     uint32_t wb_sub;                   // replay: the last submission that wrote mirror bytes back to guest memory
+    uint32_t refuse_sub;               // replay: submission when MR_BUDGET/MR_ALLOC refused mirroring (retry after cooldown)
     uint32_t mgen;                     // gen_lock: every page write stamped up to this generation is in the mirror
                                        // (or in a copy queued before its next use)
     uint64_t fl_lo, fl_hi;             // flush_lock: nvnMemoryPoolFlushMappedRange bytes not copied yet (fl_hi 0: none)
@@ -864,12 +865,28 @@ int vk_mem_vram(uint64_t *used, uint64_t *budget, int *exact) {
     *used = *budget = 0, *exact = 0;
     if (!c) return 0;
     const VkPhysicalDeviceMemoryProperties *mp = &c->mem_props;
+    int has_big_vram = 0;
+    uint32_t bar_mask = 0;
+    for (uint32_t h = 0; h < mp->memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++) {
+        if (!(mp->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+        if (mp->memoryHeaps[h].size >= (512ull << 20)) has_big_vram = 1;
+    }
+    if (has_big_vram) {
+        for (uint32_t t = 0; t < mp->memoryTypeCount; t++) {
+            VkMemoryPropertyFlags fl = mp->memoryTypes[t].propertyFlags;
+            uint32_t hi = mp->memoryTypes[t].heapIndex;
+            if ((fl & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) ==
+                    (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+                hi < VK_MAX_MEMORY_HEAPS && mp->memoryHeaps[hi].size <= (256ull << 20))
+                bar_mask |= 1u << hi;
+        }
+    }
     if (c->has_memory_budget) {
         VkPhysicalDeviceMemoryBudgetPropertiesEXT b = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
         VkPhysicalDeviceMemoryProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &b};
         vkGetPhysicalDeviceMemoryProperties2(c->phys, &p2);
         for (uint32_t h = 0; h < p2.memoryProperties.memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++)
-            if (p2.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+            if ((p2.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && !(bar_mask & (1u << h)))
                 *used += b.heapUsage[h], *budget += b.heapBudget[h];
         *exact = 1;
         return *budget != 0;
@@ -877,7 +894,7 @@ int vk_mem_vram(uint64_t *used, uint64_t *budget, int *exact) {
     VmaBudget vb[VK_MAX_MEMORY_HEAPS];
     vmaGetHeapBudgets(c->vma, vb);
     for (uint32_t h = 0; h < mp->memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++)
-        if (mp->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+        if ((mp->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && !(bar_mask & (1u << h)))
             *used += vb[h].statistics.blockBytes, *budget += mp->memoryHeaps[h].size;
     return *budget != 0;
 }
@@ -1931,6 +1948,7 @@ static int copy_ranges(VkCommandBuffer cb, MRange *a, int n, int to_mirror, uint
 
 static void refuse(PoolRec *r, int why, const char *what) {
     r->mstate = MS_REFUSED;
+    r->refuse_sub = (why == MR_BUDGET || why == MR_ALLOC) ? (msub ? msub : 1u) : 0u;
     uint64_t n = r->import_hi - r->import_lo;
     if (plat_inc64(&m_refused_n[why]) <= 4) {
         char f[160];
@@ -1941,11 +1959,65 @@ static void refuse(PoolRec *r, int why, const char *what) {
     plat_add64(&m_refused_bytes[why], (int64_t)n);
 }
 
+// Replay thread: reclaim cold VRAM mirrors unused for >= 300 submissions across level transitions under VRAM pressure.
+static uint64_t mirror_evict_cold(uint64_t want_bytes) {
+    if (!nm || msub < 300) return 0;
+    uint64_t freed = 0;
+    int evicted = 0;
+    for (;;) {
+        PoolRec *victim = NULL;
+        uint32_t best_age = 0;
+        plat_mutex_lock_shared(&pool_lock);
+        for (int i = 0; i < nm; i++) {
+            PoolRec *r = mlist[i];
+            if (r->mstate != MS_ON || !r->mbuf || r->mfull_pend) continue;
+            if (r->wb_sub == msub || r->guarded_sub == msub) continue;
+            uint32_t age = msub - r->acc_sub;
+            if (age < 300) continue;
+            if (!victim || age > best_age) {
+                victim = r;
+                best_age = age;
+            }
+        }
+        plat_mutex_unlock_shared(&pool_lock);
+        if (!victim) break;
+        uint64_t sz = victim->import_hi - victim->import_lo;
+        plat_mutex_lock(&pool_lock);
+        mirror_forget(victim);
+        plat_mutex_unlock(&pool_lock);
+        if (victim->mbuf) {
+            vk_defer_buffer(victim->mbuf, victim->malloc_);
+            victim->mbuf = VK_NULL_HANDLE;
+            victim->malloc_ = NULL;
+        }
+        if (victim->msnap) {
+            vk_defer_buffer(victim->msnap, victim->msnap_alloc);
+            victim->msnap = VK_NULL_HANDLE;
+            victim->msnap_alloc = NULL;
+        }
+        victim->mstate = MS_NONE;
+        victim->refuse_sub = 0;
+        victim->mfull_pend = 0;
+        freed += sz;
+        evicted++;
+        if (want_bytes && freed >= want_bytes) break;
+        if (evicted >= 16) break;
+    }
+    if (evicted) {
+        vk_mem_collect();
+        static int logged;
+        if (++logged <= 12)
+            rt_log("mem: reclaimed %d cold VRAM mirror(s) (%.1f MiB) under VRAM pressure", evicted, freed / 1048576.0);
+    }
+    return freed;
+}
+
 // Replay thread: the pool's mirror on its first buffer use.
 static void mirror_create(PoolRec *r) {
     VkCtx *c = vk_ctx();
     uint64_t n = r->import_hi - r->import_lo;
     r->mstate = MS_REFUSED;
+    r->refuse_sub = 0;
     __atomic_add_fetch(&mirror_gen, 1, __ATOMIC_RELEASE);
     if (r->kind != POOL_IMPORT || !r->buf || !n) return;
     plat_mutex_lock_shared(&pool_lock);
@@ -1961,10 +2033,13 @@ static void mirror_create(PoolRec *r) {
     uint64_t used, budget;
     int exact;
     if (vk_mem_vram(&used, &budget, &exact) && used + n + budget / 8 > budget) {
-        char why[128];
-        snprintf(why, sizeof why, "its %.1f MiB mirror does not fit the VRAM budget (%.0f of %.0f MiB in use)",
-                 n / 1048576.0, used / 1048576.0, budget / 1048576.0);
-        return refuse(r, MR_BUDGET, why);
+        if (mirror_evict_cold(n + budget / 16) > 0) vk_mem_vram(&used, &budget, &exact);
+        if (used + n + budget / 8 > budget) {
+            char why[128];
+            snprintf(why, sizeof why, "its %.1f MiB mirror does not fit the VRAM budget (%.0f of %.0f MiB in use)",
+                     n / 1048576.0, used / 1048576.0, budget / 1048576.0);
+            return refuse(r, MR_BUDGET, why);
+        }
     }
     plat_mutex_lock(&gen_lock);
     mrep.sync_queries += snap_regions(r0, r1, mepoch);
@@ -2192,7 +2267,8 @@ static void mirror_sync(PoolRec *r) {
 
 void vk_mem_use(VkMemSpan *sp) {
     PoolRec *r = sp->pool;
-    if (r->mstate == MS_NONE) mirror_create(r);
+    if (r->mstate == MS_NONE || (r->mstate == MS_REFUSED && r->refuse_sub && (msub - r->refuse_sub) >= 180))
+        mirror_create(r);
     if (r->mstate != MS_ON) return;
     if (r->acc_sub != msub) mirror_sync(r);
     sp->buffer = r->mbuf;
@@ -2352,6 +2428,15 @@ void vk_mem_mirror_begin(void) {
     mrep.subs++;
     mrep.presnap_queries += q;
     mrep.presnap_t += qpc() - t0;
+    if ((msub & 63u) == 0 && nm > 0) {
+        const VkCtx *vc = vk_ctx();
+        if (vc && vc->device_local_mib > 0 && vc->device_local_mib <= 6144) {
+            uint64_t used = 0, budget = 0;
+            int exact = 0;
+            if (vk_mem_vram(&used, &budget, &exact) && used > budget / 100 * 80)
+                mirror_evict_cold(used - budget / 100 * 75);
+        }
+    }
 }
 
 int vk_mem_mirror_pending(void) { return npend + nssnap_pend; }

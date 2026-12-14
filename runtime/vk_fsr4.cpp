@@ -10,7 +10,7 @@
 //   - NVIDIA RTX / Intel Arc / older Radeon: INT8 Lite stand-in (verified SHA-256 hook) or clean FSR 3.1.6 fallback
 //
 // Linux / Steam Deck (native x86-64 AppImage, zero Wine/Proton):
-//   1. Native amd_fidelityfx_upscaler_vk.so (if placed beside binary or in fsr4/ or YATMB_FSR_DIR)
+//   1. Native amd_fidelityfx_upscaler_vk.so (if placed beside binary or in fsr4/ or NS2_FSR_DIR)
 //   2. libffx_vk_linux.so (MIT PE bridge) + AMD SDK 2.4.0 DLLs in fsr4/:
 //      - Auto-selects native FSR 4.1.2 on RDNA 3/2, or engages FSR 4.1.2 INT8 Lite (ffxvkFsr4Model("lite"))
 //        on Steam Deck Van Gogh & other INT8-capable GPUs
@@ -42,12 +42,14 @@
 
 #include "fsr4_models.h"
 #include "vk_fsr4.h"
+#include "vk_fsr_fg.h"
 
 extern "C" {
 #include "cfg.h"
 #include "host.h"
 #include "nvn_api.h"
 #include "vk.h"
+#include "vk_dlss.h"
 }
 
 namespace {
@@ -101,6 +103,7 @@ struct Fsr4State {
     uint32_t ctx_max_rw = 0, ctx_max_rh = 0;
     uint32_t ctx_ow = 0, ctx_oh = 0;
     bool ctx_hdr = false;
+    bool ctx_inv_z = true;
     bool ctx_want_lite = false;
 
     // Fallback storage output image if UE5 out_color lacks STORAGE_BIT
@@ -111,6 +114,8 @@ struct Fsr4State {
 
     uint64_t eval_frames = 0;
     uint64_t last_eval_frame = 0;
+    uint64_t nvn2_last_frame = 0;
+    std::atomic<bool> nvn2_ever{false};
     std::chrono::steady_clock::time_point last_time{};
 };
 
@@ -146,6 +151,7 @@ std::vector<std::string> candidate_dirs() {
         out.push_back(d);
     };
     if (const char *e = std::getenv("YATMB_FSR_DIR"); e && *e) push_unique(e);
+    if (const char *e = std::getenv("NS2_FSR_DIR"); e && *e) push_unique(e);
     if (const char *e = std::getenv("TOTK_FSR_DIR"); e && *e) push_unique(e);
     const std::string ex = exe_dir_str();
 #ifdef _WIN32
@@ -181,7 +187,7 @@ void on_ffx_message(uint32_t type, const wchar_t *msg) {
 #endif
     if (type == FFX_API_MESSAGE_TYPE_ERROR)
         rt_log("fsr4: AMD error: %s", buf);
-    else if (std::getenv("YATMB_FSR_DEBUG"))
+    else if (std::getenv("YATMB_FSR_DEBUG") || std::getenv("NS2_FSR_DEBUG"))
         rt_log("fsr4: AMD warn: %s", buf);
 }
 
@@ -419,7 +425,11 @@ bool load_locked(Fsr4State &s) {
 
 void destroy_ctx_locked(Fsr4State &s) {
     if (!s.ctx) return;
-    if (s.dev) vkDeviceWaitIdle(s.dev);
+    if (s.dev) {
+        vk_queue_lock();
+        vkDeviceWaitIdle(s.dev);
+        vk_queue_unlock();
+    }
     s.fn_destroy(&s.ctx, nullptr);
     s.ctx = nullptr;
     s.ctx_max_rw = s.ctx_max_rh = s.ctx_ow = s.ctx_oh = 0;
@@ -428,6 +438,9 @@ void destroy_ctx_locked(Fsr4State &s) {
 void free_scratch_locked(Fsr4State &s, VkCtx *c) {
     if (!c || !c->device) return;
     if (s.scratch_out && c->vma) {
+        vk_queue_lock();
+        vkDeviceWaitIdle(c->device);
+        vk_queue_unlock();
         vmaDestroyImage(c->vma, s.scratch_out, s.scratch_alloc);
         s.scratch_out = VK_NULL_HANDLE;
         s.scratch_alloc = nullptr;
@@ -460,7 +473,7 @@ bool ensure_scratch_locked(Fsr4State &s, VkCtx *c, uint32_t w, uint32_t h, VkFor
 }
 
 bool create_ctx_with_id_locked(Fsr4State &s, uint64_t version_id, uint32_t max_rw, uint32_t max_rh,
-                               uint32_t ow, uint32_t oh, bool hdr, bool want_lite) {
+                               uint32_t ow, uint32_t oh, bool hdr, bool inv_z, bool want_lite) {
     destroy_ctx_locked(s);
 
 #ifdef _WIN32
@@ -504,8 +517,9 @@ bool create_ctx_with_id_locked(Fsr4State &s, uint64_t version_id, uint32_t max_r
     std::memset(&s.desc_upscale, 0, sizeof s.desc_upscale);
     s.desc_upscale.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
     s.desc_upscale.header.pNext = &s.desc_backend.header;
-    s.desc_upscale.flags = FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_DEPTH_INFINITE |
-                           FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
+    s.desc_upscale.flags = FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
+    if (inv_z)
+        s.desc_upscale.flags |= FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
     if (hdr)
         s.desc_upscale.flags |= FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
     else
@@ -533,6 +547,7 @@ bool create_ctx_with_id_locked(Fsr4State &s, uint64_t version_id, uint32_t max_r
     s.ctx_ow = ow;
     s.ctx_oh = oh;
     s.ctx_hdr = hdr;
+    s.ctx_inv_z = inv_z;
     s.ctx_want_lite = want_lite;
 
     ffxQueryGetProviderVersion pv{};
@@ -552,27 +567,27 @@ bool create_ctx_with_id_locked(Fsr4State &s, uint64_t version_id, uint32_t max_r
     mq.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE;
     mq.gpuMemoryUsageUpscaler = &mem;
     uint64_t mb = (s.fn_query(&s.ctx, &mq.header) == FFX_API_RETURN_OK) ? (mem.totalUsageInBytes >> 20) : 0;
-    rt_log("fsr4: AMD FSR %s context ready (%ux%u -> %ux%u, hdr=%d, %.1f ms, %llu MiB VRAM)", s.active_ver,
-           max_rw, max_rh, ow, oh, (int)hdr, ms, (unsigned long long)mb);
+    rt_log("fsr4: AMD FSR %s context ready (%ux%u -> %ux%u, hdr=%d, invZ=%d, %.1f ms, %llu MiB VRAM)", s.active_ver,
+           max_rw, max_rh, ow, oh, (int)hdr, (int)inv_z, ms, (unsigned long long)mb);
     return true;
 }
 
-bool ensure_ctx_locked(Fsr4State &s, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, bool hdr) {
+bool ensure_ctx_locked(Fsr4State &s, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, bool hdr, bool inv_z) {
     bool want_lite = want_lite_model_cfg();
-    if (s.ctx && s.ctx_ow == ow && s.ctx_oh == oh && s.ctx_hdr == hdr &&
+    if (s.ctx && s.ctx_ow == ow && s.ctx_oh == oh && s.ctx_hdr == hdr && s.ctx_inv_z == inv_z &&
         rw <= s.ctx_max_rw && rh <= s.ctx_max_rh &&
         (s.want_fsr3 || s.lite_standin || s.ctx_want_lite == want_lite))
         return true;
 
     uint32_t max_rw = std::max(rw, ow);
     uint32_t max_rh = std::max(rh, oh);
-    if (create_ctx_with_id_locked(s, s.active_id, max_rw, max_rh, ow, oh, hdr, want_lite)) return true;
+    if (create_ctx_with_id_locked(s, s.active_id, max_rw, max_rh, ow, oh, hdr, inv_z, want_lite)) return true;
 
     // If FSR 4 failed (e.g., driver/GPU lacks INT8 dot product), gracefully fall back to FSR 3.1.6 inside the same DLL!
     if (s.active_id != s.fsr3_id && s.fsr3_id) {
         rt_log("fsr4: FSR 4 context failed on this GPU/driver -> falling back to AMD FSR %s", s.fsr3_ver);
         s.lite_active = false;
-        if (create_ctx_with_id_locked(s, s.fsr3_id, max_rw, max_rh, ow, oh, hdr, false)) return true;
+        if (create_ctx_with_id_locked(s, s.fsr3_id, max_rw, max_rh, ow, oh, hdr, inv_z, false)) return true;
     }
 
     s.failed = true;
@@ -654,7 +669,12 @@ extern "C" {
 
 int vk_fsr4_wanted(void) {
     const char *up = cfg_value("NS2_UPSCALER");
-    return up && (!std::strcmp(up, "fsr4") || !std::strcmp(up, "fsr3"));
+    if (!up) return 0;
+    if (!std::strcmp(up, "fsr4") || !std::strcmp(up, "fsr3")) return 1;
+    // When DLSS SR is paired with AMD Native FSR-FG, Streamline yields swapchain ownership cleanly;
+    // run native UE5 AMD FSR 4 / 3.1 temporal SR automatically alongside AMD FSR-FG.
+    if (!std::strcmp(up, "dlss") && !vk_dlss_interposing() && vk_fsr_fg_wanted()) return 1;
+    return 0;
 }
 
 int vk_fsr4_is_fsr3_mode(void) {
@@ -729,6 +749,10 @@ int vk_fsr4_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     if (!c || !c->device) return 0;
 
     Fsr4State &s = S();
+    if (!s.nvn2_ever.exchange(true, std::memory_order_acq_rel)) {
+        // Hand permanent context ownership to the replay thread after draining any in-flight present_main CB.
+        vk_present_drain();
+    }
     std::lock_guard<std::mutex> lk(s.mu);
     if (s.failed) return 0;
     if (!s.tried) {
@@ -738,49 +762,55 @@ int vk_fsr4_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     }
     if (!s.ok) return 0;
 
-    const VkTexImage *in_i = vk_texture_get(p->in_color);
-    const VkTexImage *out_i = vk_texture_get(p->out_color);
-    const VkTexImage *dep_i = vk_texture_get(p->depth);
-    const VkTexImage *mv_i = vk_texture_get(p->mv);
-    if (!in_i || !out_i || !dep_i || !mv_i) return 0;
+    const VkTexImage *in_p = vk_texture_get(p->in_color);
+    const VkTexImage *out_p = vk_texture_get(p->out_color);
+    const VkTexImage *dep_p = vk_texture_get(p->depth);
+    const VkTexImage *mv_p = vk_texture_get(p->mv);
+    if (!in_p || !out_p || !dep_p || !mv_p) return 0;
+    VkTexImage in_i = *in_p, out_i = *out_p, dep_i = *dep_p, mv_i = *mv_p;
+    if (!in_i.image || !out_i.image || !dep_i.image || !mv_i.image) return 0;
+    if (ffxApiGetSurfaceFormatVK(in_i.format) == FFX_API_SURFACE_FORMAT_UNKNOWN ||
+        ffxApiGetSurfaceFormatVK(out_i.format) == FFX_API_SURFACE_FORMAT_UNKNOWN ||
+        ffxApiGetSurfaceFormatVK(dep_i.format) == FFX_API_SURFACE_FORMAT_UNKNOWN ||
+        ffxApiGetSurfaceFormatVK(mv_i.format) == FFX_API_SURFACE_FORMAT_UNKNOWN)
+        return 0;
 
-    uint32_t in_w = p->in_w ? p->in_w : in_i->width;
-    uint32_t in_h = p->in_h ? p->in_h : in_i->height;
-    uint32_t out_w = p->out_w ? p->out_w : out_i->width;
-    uint32_t out_h = p->out_h ? p->out_h : out_i->height;
-    if (in_w > in_i->width) in_w = in_i->width;
-    if (in_h > in_i->height) in_h = in_i->height;
-    if (out_w > out_i->width) out_w = out_i->width;
-    if (out_h > out_i->height) out_h = out_i->height;
+    uint32_t in_w = p->in_w ? p->in_w : in_i.width;
+    uint32_t in_h = p->in_h ? p->in_h : in_i.height;
+    uint32_t out_w = p->out_w ? p->out_w : out_i.width;
+    uint32_t out_h = p->out_h ? p->out_h : out_i.height;
+    if (in_w > in_i.width) in_w = in_i.width;
+    if (in_h > in_i.height) in_h = in_i.height;
+    if (out_w > out_i.width) out_w = out_i.width;
+    if (out_h > out_i.height) out_h = out_i.height;
     if (in_w < 32 || in_h < 32 || out_w < 32 || out_h < 32) return 0;
 
     uint64_t fidx = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
     if (fidx <= s.last_eval_frame) return 0;
 
-    bool hdr = ((p->flags & 0x08u) != 0) || in_i->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
-               in_i->format == VK_FORMAT_R16G16B16A16_SFLOAT;
-    if (!ensure_ctx_locked(s, in_w, in_h, out_w, out_h, hdr)) return 0;
+    bool hdr = in_i.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+               in_i.format == VK_FORMAT_R16G16B16A16_SFLOAT ||
+               in_i.format == VK_FORMAT_R32G32B32A32_SFLOAT;
+    bool inv_z = vk_exec_depth_is_inverted(dep_i.image) != 0;
+    if (!ensure_ctx_locked(s, in_w, in_h, out_w, out_h, hdr, inv_z)) return 0;
 
-    bool use_scratch = !(out_i->usage & VK_IMAGE_USAGE_STORAGE_BIT);
-    VkImage dst_img = out_i->image;
-    uint32_t dst_usage = out_i->usage;
+    bool use_scratch = !(out_i.usage & VK_IMAGE_USAGE_STORAGE_BIT);
+    VkImage dst_img = out_i.image;
+    uint32_t dst_usage = out_i.usage;
     if (use_scratch) {
-        if (!ensure_scratch_locked(s, c, out_w, out_h, out_i->format)) return 0;
+        if (!ensure_scratch_locked(s, c, out_w, out_h, out_i.format)) return 0;
         dst_img = s.scratch_out;
         dst_usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     }
 
-    // Drain async command recorder BEFORE AMD FidelityFX records directly into cb.
-    rec_drain();
-
-    VkImageAspectFlags dep_asp = dep_i->aspect ? dep_i->aspect : VK_IMAGE_ASPECT_DEPTH_BIT;
+    VkImageAspectFlags dep_asp = dep_i.aspect ? dep_i.aspect : VK_IMAGE_ASPECT_DEPTH_BIT;
     constexpr VkAccessFlags2 kAny = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
     VkImageMemoryBarrier2 pre[4] = {
-        img_barrier(in_i->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+        img_barrier(in_i.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
                     VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-        img_barrier(dep_i->image, dep_asp, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+        img_barrier(dep_i.image, dep_asp, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
                     VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-        img_barrier(mv_i->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+        img_barrier(mv_i.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
                     VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
         img_barrier(dst_img, VK_IMAGE_ASPECT_COLOR_BIT, kAny, kAny,
                     use_scratch ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL),
@@ -801,14 +831,14 @@ int vk_fsr4_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     ffxDispatchDescUpscale d{};
     d.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
     d.commandList = cb;
-    d.color = make_ffx_res(in_i->image, in_i->format, in_i->width, in_i->height, in_i->usage,
+    d.color = make_ffx_res(in_i.image, in_i.format, in_i.width, in_i.height, in_i.usage,
                            FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
-    d.depth = make_ffx_res(dep_i->image, dep_i->format, dep_i->width, dep_i->height, dep_i->usage,
+    d.depth = make_ffx_res(dep_i.image, dep_i.format, dep_i.width, dep_i.height, dep_i.usage,
                            FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
-    d.motionVectors = make_ffx_res(mv_i->image, mv_i->format, mv_i->width, mv_i->height, mv_i->usage,
+    d.motionVectors = make_ffx_res(mv_i.image, mv_i.format, mv_i.width, mv_i.height, mv_i.usage,
                                    FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
-    d.output = make_ffx_res(dst_img, out_i->format, use_scratch ? out_w : out_i->width,
-                            use_scratch ? out_h : out_i->height, dst_usage,
+    d.output = make_ffx_res(dst_img, out_i.format, use_scratch ? out_w : out_i.width,
+                            use_scratch ? out_h : out_i.height, dst_usage,
                             FFX_API_RESOURCE_STATE_UNORDERED_ACCESS, true);
 #ifndef _WIN32
     if (s.using_native_linux_so && !hdr && ensure_unit_exposure_locked(s, c, cb)) {
@@ -828,19 +858,22 @@ int vk_fsr4_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     d.preExposure = p->pre_exposure > 0.0f ? p->pre_exposure : 1.0f;
     d.reset = (p->history_reset != 0) || (s.eval_frames == 0);
     d.cameraNear = 0.1f;
-    d.cameraFar = FLT_MAX;
+    d.cameraFar = inv_z ? FLT_MAX : 10000.0f;
     d.cameraFovAngleVertical = 1.0471975f;
     d.viewSpaceToMetersFactor = 1.0f;
     d.flags = hdr ? 0u : (uint32_t)FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
 
+    // Drain async command recorder IMMEDIATELY before AMD FidelityFX records directly into cb (after pre_dep / unit_exp
+    // which vk_rec.h queues onto the recorder thread — two threads must NEVER record into cb concurrently; fixes #28).
+    rec_drain();
     ffxReturnCode_t rc = s.fn_dispatch(&s.ctx, &d.header);
 
     VkImageMemoryBarrier2 post[4] = {
-        img_barrier(in_i->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_SHADER_READ_BIT, kAny,
+        img_barrier(in_i.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_SHADER_READ_BIT, kAny,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
-        img_barrier(dep_i->image, dep_asp, VK_ACCESS_2_SHADER_READ_BIT, kAny,
+        img_barrier(dep_i.image, dep_asp, VK_ACCESS_2_SHADER_READ_BIT, kAny,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
-        img_barrier(mv_i->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_SHADER_READ_BIT, kAny,
+        img_barrier(mv_i.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_SHADER_READ_BIT, kAny,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
         img_barrier(dst_img, VK_IMAGE_ASPECT_COLOR_BIT, kAny, kAny,
                     VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL),
@@ -862,7 +895,7 @@ int vk_fsr4_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
         cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         cp.dstOffset = {(int32_t)p->out_x, (int32_t)p->out_y, 0};
         cp.extent = {out_w, out_h, 1};
-        vkCmdCopyImage(cb, s.scratch_out, VK_IMAGE_LAYOUT_GENERAL, out_i->image, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+        vkCmdCopyImage(cb, s.scratch_out, VK_IMAGE_LAYOUT_GENERAL, out_i.image, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
         VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
         mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -877,9 +910,132 @@ int vk_fsr4_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     vk_texture_gpu_written_level(p->out_color, 0);
     s.eval_frames++;
     s.last_eval_frame = fidx;
+    s.nvn2_last_frame = fidx;
     if (s.eval_frames == 1 || (s.eval_frames % 600) == 0) {
-        rt_log("fsr4: AMD FSR %s active (%ux%u -> %ux%u, fmt=%d, dep_fmt=%d, frames=%llu)", s.active_ver,
-               in_w, in_h, out_w, out_h, (int)in_i->format, (int)dep_i->format, (unsigned long long)s.eval_frames);
+        rt_log("fsr4: AMD FSR %s active (%ux%u -> %ux%u, fmt=%d, dep_fmt=%d, invZ=%d, frames=%llu)", s.active_ver,
+               in_w, in_h, out_w, out_h, (int)in_i.format, (int)dep_i.format, (int)inv_z,
+               (unsigned long long)s.eval_frames);
+    }
+    return 1;
+}
+
+int vk_fsr4_nvn2_recent(void) {
+    Fsr4State &s = S();
+    uint64_t cur = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
+    return s.nvn2_last_frame > 0 && cur >= s.nvn2_last_frame && (cur - s.nvn2_last_frame) <= 2;
+}
+
+int vk_fsr4_eval_present(VkCommandBuffer cb, VkImage in_img, VkFormat in_fmt, uint32_t in_w, uint32_t in_h,
+                         VkImage out_img, VkFormat out_fmt, uint32_t out_w, uint32_t out_h, VkImage dep_img,
+                         VkImage mv_img, int reset, uint32_t frame_id) {
+    if (!vk_fsr4_wanted() || !cb || !in_img || !out_img || !dep_img || !mv_img) return 0;
+    if (in_w < 32 || in_h < 32 || out_w < 32 || out_h < 32) return 0;
+    VkCtx *c = vk_ctx();
+    if (!c || !c->device) return 0;
+
+    Fsr4State &s = S();
+    if (s.nvn2_ever.load(std::memory_order_acquire)) return 0;
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (s.failed) return 0;
+    if (!s.tried) {
+        s.phys = c->phys;
+        s.dev = c->device;
+        if (!load_locked(s)) return 0;
+    }
+    if (!s.ok) return 0;
+
+    uint64_t fidx = frame_id ? (uint64_t)frame_id : (__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1);
+    if (fidx <= s.last_eval_frame) fidx = s.last_eval_frame + 1;
+
+    bool hdr = (in_fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || in_fmt == VK_FORMAT_R16G16B16A16_SFLOAT);
+    if (!ensure_ctx_locked(s, in_w, in_h, out_w, out_h, hdr, true)) return 0;
+
+    constexpr VkAccessFlags2 kAny = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkImageMemoryBarrier2 pre[4] = {
+        img_barrier(in_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+        img_barrier(dep_img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+        img_barrier(mv_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+        img_barrier(out_img, VK_IMAGE_ASPECT_COLOR_BIT, kAny, kAny,
+                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL),
+    };
+    VkDependencyInfo pre_dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    pre_dep.imageMemoryBarrierCount = 4;
+    pre_dep.pImageMemoryBarriers = pre;
+    vkCmdPipelineBarrier2(cb, &pre_dep);
+
+    const auto now = std::chrono::steady_clock::now();
+    float dt_ms = s.eval_frames ? std::chrono::duration<float, std::milli>(now - s.last_time).count() : 16.67f;
+    s.last_time = now;
+    if (!(dt_ms > 0.1f && dt_ms < 250.0f)) dt_ms = 16.67f;
+
+    int sharp_cfg = cfg_int("NS2_SHARPNESS");
+    float sharp = (sharp_cfg > 0) ? std::min(1.0f, (float)sharp_cfg / 100.0f) : 0.0f;
+
+    VkImageUsageFlags iu = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    VkImageUsageFlags ou = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkImageUsageFlags du = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkImageUsageFlags mu = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+
+    ffxDispatchDescUpscale d{};
+    d.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+    d.commandList = cb;
+    d.color = make_ffx_res(in_img, in_fmt, in_w, in_h, iu, FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
+    d.depth = make_ffx_res(dep_img, VK_FORMAT_D32_SFLOAT, in_w, in_h, du, FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
+    d.motionVectors = make_ffx_res(mv_img, VK_FORMAT_R16G16_SFLOAT, in_w, in_h, mu, FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
+    d.output = make_ffx_res(out_img, out_fmt, out_w, out_h, ou, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS, true);
+#ifndef _WIN32
+    if (s.using_native_linux_so && !hdr && ensure_unit_exposure_locked(s, c, cb)) {
+        d.exposure = make_ffx_res(s.unit_exp_img, VK_FORMAT_R32_SFLOAT, 1, 1,
+                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                  FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
+    }
+#endif
+    d.jitterOffset = {0.0f, 0.0f};
+    d.motionVectorScale = {1.0f, 1.0f};
+    d.renderSize = {in_w, in_h};
+    d.upscaleSize = {out_w, out_h};
+    d.enableSharpening = (sharp > 0.0f);
+    d.sharpness = sharp;
+    d.frameTimeDelta = dt_ms;
+    d.preExposure = 1.0f;
+    d.reset = (reset != 0) || (s.eval_frames == 0);
+    d.cameraNear = 0.1f;
+    d.cameraFar = FLT_MAX;
+    d.cameraFovAngleVertical = 1.0471975f;
+    d.viewSpaceToMetersFactor = 1.0f;
+    d.flags = hdr ? 0u : (uint32_t)FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
+
+    ffxReturnCode_t rc = s.fn_dispatch(&s.ctx, &d.header);
+
+    VkImageMemoryBarrier2 post[4] = {
+        img_barrier(in_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_SHADER_READ_BIT, kAny,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
+        img_barrier(dep_img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_ACCESS_2_SHADER_READ_BIT, kAny,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
+        img_barrier(mv_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_2_SHADER_READ_BIT, kAny,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
+        img_barrier(out_img, VK_IMAGE_ASPECT_COLOR_BIT, kAny, kAny,
+                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL),
+    };
+    VkDependencyInfo post_dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    post_dep.imageMemoryBarrierCount = 4;
+    post_dep.pImageMemoryBarriers = post;
+    vkCmdPipelineBarrier2(cb, &post_dep);
+
+    if (rc != FFX_API_RETURN_OK) {
+        static int errs = 0;
+        if (errs++ < 5) rt_log("fsr4: present ffxDispatch failed (rc=%d)", (int)rc);
+        return 0;
+    }
+
+    s.eval_frames++;
+    s.last_eval_frame = fidx;
+    if (s.eval_frames == 1 || (s.eval_frames % 600) == 0) {
+        rt_log("fsr4: AMD FSR %s active (present-stage %ux%u -> %ux%u, frames=%llu)", s.active_ver,
+               in_w, in_h, out_w, out_h, (unsigned long long)s.eval_frames);
     }
     return 1;
 }

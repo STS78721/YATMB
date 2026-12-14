@@ -28,6 +28,13 @@ void vk_xess_shutdown(VkCtx *c);
 // Engine-native NVN2 EvaluateDlss execution inside vk_exec_xfer.c (returns 1 if XeSS ran, 0 to fallback blit).
 int vk_xess_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence);
 
+// Universal present-stage hook (vk_temporal.c) for non-UE5 / non-NVN2-DLSS titles.
+int vk_xess_nvn2_recent(void);
+int vk_xess_eval_present(VkCommandBuffer cb, VkImage in_img, VkImageView in_v, VkFormat in_fmt, uint32_t in_w,
+                         uint32_t in_h, VkImage out_img, VkImageView out_v, VkFormat out_fmt, uint32_t out_w,
+                         uint32_t out_h, VkImage dep_img, VkImageView dep_v, VkImage mv_img, VkImageView mv_v,
+                         int reset, uint32_t frame_id);
+
 #ifdef __cplusplus
 }
 #endif

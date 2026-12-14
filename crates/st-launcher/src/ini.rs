@@ -28,6 +28,7 @@ const INI_SECTIONS: &[(&str, &[&str])] = &[
             "fg_mult",
             "reflex",
             "antilag2",
+            "xell",
             "framewarp",
             "framewarp_mode",
             "low_latency",

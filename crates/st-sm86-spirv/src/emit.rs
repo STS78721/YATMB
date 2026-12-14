@@ -101,6 +101,8 @@ struct Emitter<'a> {
     cc_c: Option<u32>,
     cc_o: Option<u32>,
     gs_viewport_mask_var: Option<u32>,
+    gs_layer_var: Option<u32>,
+    gs_viewport_var: Option<u32>,
 
     // Multi-block dispatch loop state
     pc_var: u32,
@@ -222,6 +224,8 @@ pub fn emit_spirv(cfg: &Cfg, res: &ResourceMap, job: &JobConfig, sph: Option<&Sh
         cc_c: None,
         cc_o: None,
         gs_viewport_mask_var: None,
+        gs_layer_var: None,
+        gs_viewport_var: None,
         pc_var: 0,
         running_var: 0,
         ret_stack_var: None,
@@ -396,7 +400,8 @@ impl<'a> Emitter<'a> {
             self.b.cap(CAP_GROUP_NON_UNIFORM_SHUFFLE);
             self.b.cap(CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE);
         }
-        if self.res.uses_viewport_index_out {
+        let gs_multicast = self.is_gs_viewport_mask_multicast();
+        if self.res.uses_viewport_index_out || gs_multicast {
             self.b.cap(CAP_MULTI_VIEWPORT);
         }
         if self.job.stage == Stage::Vertex && (self.res.uses_layer_out || self.res.uses_viewport_index_out) {
@@ -663,16 +668,17 @@ impl<'a> Emitter<'a> {
                 self.interfaces.push(var_out);
                 self.per_vertex_out = Some(var_out);
 
+                let gs_multicast = self.is_gs_viewport_mask_multicast();
                 if self.res.uses_primitive_id {
                     self.var_primitive_id = Some(self.decl_builtin_var(SC_INPUT, self.t_i32, BUILTIN_PRIMITIVE_ID));
                 }
-                if self.res.uses_invocation_id {
+                if self.res.uses_invocation_id || gs_multicast {
                     self.var_invocation_id = Some(self.decl_builtin_var(SC_INPUT, self.t_i32, BUILTIN_INVOCATION_ID));
                 }
-                if self.res.uses_layer_out {
+                if self.res.uses_layer_out || gs_multicast {
                     self.var_layer_out = Some(self.decl_builtin_var(SC_OUTPUT, self.t_i32, BUILTIN_LAYER));
                 }
-                if self.res.uses_viewport_index_out {
+                if self.res.uses_viewport_index_out || gs_multicast {
                     self.var_viewport_out = Some(self.decl_builtin_var(SC_OUTPUT, self.t_i32, BUILTIN_VIEWPORT_INDEX));
                 }
 
@@ -967,6 +973,12 @@ impl<'a> Emitter<'a> {
         st
     }
 
+    fn is_gs_viewport_mask_multicast(&self) -> bool {
+        self.job.stage == Stage::Geometry
+            && self.job.gs.as_ref().is_some_and(|g| g.version == 2)
+            && self.res.uses_gs_viewport_mask
+    }
+
     fn decl_builtin_var(&mut self, sc: u32, ty: u32, builtin: u32) -> u32 {
         let ptr = self.b.ty_ptr(sc, ty);
         let var = self.b.global_var(ptr, sc);
@@ -1055,7 +1067,11 @@ impl<'a> Emitter<'a> {
                         "line_strip" => EXEC_MODE_OUTPUT_LINE_STRIP,
                         _ => EXEC_MODE_OUTPUT_TRIANGLE_STRIP,
                     };
-                    let inv = self.sph.map(|h| h.threads_per_input_primitive.max(1)).unwrap_or(gs.invocations);
+                    let inv = if gs.version == 2 && self.res.uses_gs_viewport_mask {
+                        16
+                    } else {
+                        self.sph.map(|h| h.threads_per_input_primitive.max(1)).unwrap_or(gs.invocations)
+                    };
                     let max_v = if gs.version == 2 {
                         3
                     } else {
@@ -1093,6 +1109,18 @@ impl<'a> Emitter<'a> {
         if self.res.uses_gs_viewport_mask {
             let one_u = self.b.const_u32(1);
             self.gs_viewport_mask_var = Some(self.b.local_var(self.p_fn_u32, Some(one_u)));
+        }
+        let is_gs_pt = self.job.stage == Stage::Geometry
+            && self.job.gs.as_ref().map(|g| g.version == 2).unwrap_or(false);
+        if is_gs_pt && self.res.uses_layer_out {
+            let p_fn_i32 = self.b.ty_ptr(SC_FUNCTION, self.t_i32);
+            let zero_i = self.b.const_i32(0);
+            self.gs_layer_var = Some(self.b.local_var(p_fn_i32, Some(zero_i)));
+        }
+        if is_gs_pt && self.res.uses_viewport_index_out && !self.is_gs_viewport_mask_multicast() {
+            let p_fn_i32 = self.b.ty_ptr(SC_FUNCTION, self.t_i32);
+            let zero_i = self.b.const_i32(0);
+            self.gs_viewport_var = Some(self.b.local_var(p_fn_i32, Some(zero_i)));
         }
 
         if !self.cfg.is_single_block {
@@ -1198,16 +1226,31 @@ impl<'a> Emitter<'a> {
             if let Some(gs) = &self.job.gs {
                 if gs.version == 2 {
                     // Portable passthrough GS: copy input triangle vertices and emit.
-                    // When the shader writes ViewportMask (0x3a0), mask == 0 culls the primitive
-                    // outside the clip volume (gl_Position = vec4(2.0, 2.0, 2.0, 1.0)).
+                    // When the shader writes ViewportMask (0x3a0), expand to 16 multicast invocations
+                    // so bit `gl_InvocationID` routes each primitive to viewport & array layer
+                    // `gl_InvocationID` (cascaded shadow maps in MTF, etc.). Invocations whose mask
+                    // bit is 0 move the primitive outside the clip volume (vec4(2, 2, 2, 1)) and
+                    // write ViewportIndex=0 / Layer=0 so they rasterize zero fragments.
                     let c0 = self.b.const_i32(0);
                     let ptr_in_v4 = self.b.ty_ptr(SC_INPUT, self.t_v4f);
                     let ptr_out_v4 = self.b.ty_ptr(SC_OUTPUT, self.t_v4f);
-                    let culled_opt = self.gs_viewport_mask_var.map(|vm| {
-                        let mask = self.b.load(self.t_u32, vm);
-                        let z = self.b.const_u32(0);
-                        self.b.emit_res(OP_I_EQUAL, self.t_bool, &[mask, z])
-                    });
+                    let multicast_opt = match (self.gs_viewport_mask_var, self.var_invocation_id) {
+                        (Some(vm), Some(inv_var)) => {
+                            let inv_i = self.b.load(self.t_i32, inv_var);
+                            let inv_u = self.b.bitcast(self.t_u32, inv_i);
+                            let mask = self.b.load(self.t_u32, vm);
+                            let shifted = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[mask, inv_u]);
+                            let u1 = self.b.const_u32(1);
+                            let u0 = self.b.const_u32(0);
+                            let bit = self.b.emit_res(OP_BITWISE_AND, self.t_u32, &[shifted, u1]);
+                            let culled = self.b.emit_res(OP_I_EQUAL, self.t_bool, &[bit, u0]);
+                            let target_vp = self.b.select(self.t_i32, culled, c0, inv_i);
+                            Some((culled, target_vp))
+                        }
+                        _ => None,
+                    };
+                    let explicit_layer = self.gs_layer_var.map(|lv| self.b.load(self.t_i32, lv));
+                    let explicit_vp = self.gs_viewport_var.map(|vv| self.b.load(self.t_i32, vv));
                     let f2 = self.b.const_f32(2.0);
                     let f1 = self.b.const_f32(1.0);
                     for v in 0..3i32 {
@@ -1215,7 +1258,7 @@ impl<'a> Emitter<'a> {
                         if let (Some(pvi), Some(pvo)) = (self.per_vertex_in, self.per_vertex_out) {
                             let pin = self.b.access_chain(ptr_in_v4, pvi, &[cv, c0]);
                             let mut pos = self.b.load(self.t_v4f, pin);
-                            if let Some(culled) = culled_opt {
+                            if let Some((culled, _)) = multicast_opt {
                                 // Per-component OpSelect for SPIR-V 1.3 compatibility (scalar bool + scalar float).
                                 let px = self.b.emit_res(OP_COMPOSITE_EXTRACT, self.t_f32, &[pos, 0]);
                                 let py = self.b.emit_res(OP_COMPOSITE_EXTRACT, self.t_f32, &[pos, 1]);
@@ -1239,6 +1282,21 @@ impl<'a> Emitter<'a> {
                                     let val = self.b.load(self.t_v4f, pin);
                                     self.b.store(ov, val);
                                 }
+                            }
+                        }
+                        if let Some((_, target_vp)) = multicast_opt {
+                            if let Some(vp_out) = self.var_viewport_out {
+                                self.b.store(vp_out, target_vp);
+                            }
+                            if let Some(ly_out) = self.var_layer_out {
+                                self.b.store(ly_out, explicit_layer.unwrap_or(target_vp));
+                            }
+                        } else {
+                            if let (Some(vp_out), Some(evp)) = (self.var_viewport_out, explicit_vp) {
+                                self.b.store(vp_out, evp);
+                            }
+                            if let (Some(ly_out), Some(ely)) = (self.var_layer_out, explicit_layer) {
+                                self.b.store(ly_out, ely);
                             }
                         }
                         self.b.emit(OP_EMIT_VERTEX, &[]);
@@ -7261,13 +7319,19 @@ impl<'a> Emitter<'a> {
     fn store_attr_u32(&mut self, off: u32, val_u: u32) {
         match off {
             0x064 => {
-                if let Some(v) = self.var_layer_out {
+                if let Some(lv) = self.gs_layer_var {
+                    let i = self.b.bitcast(self.t_i32, val_u);
+                    self.b.store(lv, i);
+                } else if let Some(v) = self.var_layer_out {
                     let i = self.b.bitcast(self.t_i32, val_u);
                     self.b.store(v, i);
                 }
             }
             0x068 => {
-                if let Some(v) = self.var_viewport_out {
+                if let Some(vv) = self.gs_viewport_var {
+                    let i = self.b.bitcast(self.t_i32, val_u);
+                    self.b.store(vv, i);
+                } else if let Some(v) = self.var_viewport_out {
                     let i = self.b.bitcast(self.t_i32, val_u);
                     self.b.store(v, i);
                 }

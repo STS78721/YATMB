@@ -99,6 +99,58 @@ pub enum RomfsSource {
     },
 }
 
+fn try_open_totkrfs1(index_path: &Path, bin_path: &Path) -> Result<Option<RomfsSource>> {
+    if !index_path.is_file() || !bin_path.is_file() {
+        return Ok(None);
+    }
+    let bytes = match fs::read(index_path) {
+        Ok(b) => b,
+        Err(_) => return Ok(None),
+    };
+    if bytes.len() < 24 || &bytes[0..8] != b"TOTKRFS1" {
+        return Ok(None);
+    }
+    let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let str_off = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+    let table_end = match count.checked_mul(24).and_then(|n| n.checked_add(24)) {
+        Some(end) if end <= str_off && str_off <= bytes.len() => end,
+        _ => bail!("invalid TOTKRFS1 index layout in {}", index_path.display()),
+    };
+    let _ = table_end;
+    let mut files = Vec::with_capacity(count);
+    for i in 0..count {
+        let row = 24 + i * 24;
+        let offset = u64::from_le_bytes(bytes[row..row + 8].try_into().unwrap());
+        let size = u64::from_le_bytes(bytes[row + 8..row + 16].try_into().unwrap());
+        let name_off = u32::from_le_bytes(bytes[row + 16..row + 20].try_into().unwrap()) as usize;
+        let name_len = u32::from_le_bytes(bytes[row + 20..row + 24].try_into().unwrap()) as usize;
+        let start = str_off.saturating_add(name_off);
+        let end = start.saturating_add(name_len);
+        if end > bytes.len() {
+            bail!("TOTKRFS1 entry {i} name out of bounds in {}", index_path.display());
+        }
+        let raw_name = &bytes[start..end];
+        let trimmed = raw_name
+            .strip_suffix(&[0])
+            .unwrap_or(raw_name);
+        let path = String::from_utf8_lossy(trimmed).trim().to_owned();
+        if !path.is_empty() {
+            files.push(RomfsFileEntry { path, offset, size });
+        }
+    }
+    let image = File::open(bin_path).with_context(|| format!("open {}", bin_path.display()))?;
+    let romfs_size = image.metadata().map(|m| m.len()).unwrap_or(0);
+    let dir = index_path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    Ok(Some(RomfsSource::Packed {
+        dir,
+        image,
+        manifest: RomfsManifest { romfs_size, files },
+    }))
+}
+
 fn try_open_totkrfs2(index_path: &Path) -> Result<Option<RomfsSource>> {
     let bytes = match fs::read(index_path) {
         Ok(b) => b,
@@ -185,6 +237,17 @@ impl RomfsSource {
                 image,
                 manifest,
             });
+        }
+
+        // Binary TOTKRFS1 archive (e.g., Switch 2 Upgrade Pack / DLC `aoc-3/aoc-index.bin` + `romfs.bin`)
+        for bin_idx in ["aoc-index.bin", "romfs-index.bin"] {
+            let p = path.join(bin_idx);
+            if p.is_file()
+                && bin_path.is_file()
+                && let Some(src) = try_open_totkrfs1(&p, &bin_path)?
+            {
+                return Ok(src);
+            }
         }
 
         let v2_idx = path.join("romfs-index.bin");

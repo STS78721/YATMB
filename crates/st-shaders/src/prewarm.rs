@@ -294,6 +294,7 @@ pub fn detect_game_exe(build_dir: &Path) -> Option<PathBuf> {
         "mkw.exe",
         "mtf.exe",
         "totk.exe",
+        "botw.exe",
         "yatmb",
         "starfox",
         "sunhound",
@@ -302,6 +303,7 @@ pub fn detect_game_exe(build_dir: &Path) -> Option<PathBuf> {
         "mkw",
         "mtf",
         "totk",
+        "botw",
     ];
     for name in KNOWN {
         let p = build_dir.join(name);
@@ -684,6 +686,12 @@ pub fn run_prewarm(scanned: &[LoweredShader], opts: &PrewarmOptions) -> Result<P
         None
     };
 
+    // Remove temporary seed blobs once prewarm completed cleanly (normal play reads shader-prepared.bin + shader-cache.pack).
+    if last_code == 0 && watchdog_trips.is_empty() {
+        let _ = fs::remove_file(&seed_programs_path);
+        let _ = fs::remove_file(&seed_answers_path);
+    }
+
     // Fold thousands of loose shader-cache files (<key>.spv, .res.json, .use, in/*.in)
     // into a single binary `shader-cache/shader-cache.pack` (TKSPACK1) read directly by runtime/gfx_shader.c.
     if cache_dir.is_dir() {
@@ -796,6 +804,9 @@ fn parse_loose_shader_entry(file_name: &str, in_subdir: bool) -> Option<(u32, [u
     if in_subdir {
         let stem = file_name.strip_suffix(".in")?;
         return Some((4, parse_hex32(stem)?));
+    }
+    if let Some(stem) = file_name.strip_suffix(".cs.spv") {
+        return Some((5, parse_hex32(stem)?));
     }
     if let Some(stem) = file_name.strip_suffix(".spv") {
         return Some((1, parse_hex32(stem)?));

@@ -23,7 +23,7 @@ dlss_model = auto
 # fsr4_model = auto (options: auto, lite)
 fsr4_model = auto
 sharpness = 80
-# fg_mode = off (options: off, dlss_fg [RTX 40/50], optical_flow [all Vulkan GPUs])
+# fg_mode = off (options: off, dlss_fg [RTX 40/50], fsr3_fg [AMD Native Vulkan FSR FG], xefg [Intel XeSS-FG], optical_flow [all Vulkan GPUs])
 fg_mode = off
 # fg_mult = 2x (options: 2x, 3x, 4x; RTX 50 DLSS-G also supports 6x)
 fg_mult = 2x
@@ -31,6 +31,8 @@ fg_mult = 2x
 reflex = off
 # antilag2 = off (AMD Anti-Lag 2: off, on)
 antilag2 = off
+# xell = off (Intel XeLL Low Latency: off, on)
+xell = off
 # framewarp = 0 (EXPERIMENTAL Reflex 2-style pure-Vulkan Frame Warp: 0=off [default], 1=on)
 framewarp = 0
 vk_present = fifo

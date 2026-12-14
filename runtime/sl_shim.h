@@ -26,6 +26,7 @@ typedef struct {
     int depth_inverted;   // 1: reverse-Z depth (1=near, 0=far, UE5); 0: standard Z
     int mv_dilated;       // 1: motion vectors already dilated; 0: raw
     float mv_scale[2];    // scale from MV texel to UV (0 => 1/in_w, 1/in_h)
+    float mv_invalid;     // optional invalid-MV sentinel (e.g. 65504.0f for DLSS 4 OFA handoff); 0 = none
     float pre_exposure;   // 0 => 1.0f
     SlShimImage depth, mvec, color_in, color_out, bias, hudless, ui;   // bias: R16F; hudless+ui: optional FG split
     float view_to_clip[16], clip_to_view[16], clip_to_prev_clip[16], prev_clip_to_clip[16], identity[16];   // row-major

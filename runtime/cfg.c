@@ -160,7 +160,7 @@ static const CfgMeta metas[] = {
     {"FRAMEWARP_STRENGTH", "1.0", "0.1..4.0", LIVE},
     {"FRAMEWARP_DEBUG", "0", "0|1|2", LIVE},
     {"FRAME_GEN", "0", "0|1", LIVE},
-    {"FG_MODE", "off", "off|auto|dlss_fg|optical_flow|msm_fg|fsr3_fg|xefg", RESTART},
+    {"FG_MODE", "off", "off|auto|dlss_fg|fsr3_fg|fsr4_fg|xess_fg|xefg|optical_flow|msm_fg", RESTART},
     {"FG_MULT", "2x", "2x|3x|4x|6x", LIVE},
     {"FG_TYPE", "fixed", "fixed|adaptive", LIVE},
     {"FG_STILL", "1", "0|1", LIVE},
@@ -173,7 +173,7 @@ static const CfgMeta metas[] = {
     {"COLOR_GAMMA", "1", "0.8..1.2", LIVE},
     {"DEVICE_PROFILE", "auto", "auto|desktop|deck", RESTART},
     // Game
-    {"FPS_LIMIT", "60", "30|60", LIVE}, {"FPS60", "1", "0|1", LIVE},
+    {"FPS_LIMIT", "60", "30|40|45|60|90|120|144|165|240|display", LIVE}, {"FPS60", "1", "0|1", LIVE},
     {"REALTIME", "1", "0|1", RESTART}, {"CLOTH_REALTIME", "1", "0|1", RESTART},
     {"HIGHFPS_FIX", "1", "0|1", RESTART},
     {"LANG", "", "ja|en-US|fr|de|it|es|zh-CN|ko|nl|pt|ru|zh-TW|en-GB|fr-CA|es-419|zh-Hans|zh-Hant|pt-BR", RESTART},

@@ -24,6 +24,8 @@ use std::time::Instant;
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
     pub romfs: PathBuf,
+    /// Optional additional RomFS / AOC / Switch 2 Upgrade Pack directories (e.g. `aoc-1`, `aoc-3`).
+    pub extra_romfs: Vec<PathBuf>,
     pub exefs: Option<PathBuf>,
     /// Lowering options for NVN2 Ampere SM86 -> Maxwell SM53.
     pub lower_opts: Nvn2LowerOptions,
@@ -37,6 +39,7 @@ impl ScanOptions {
     pub fn for_romfs(romfs: impl Into<PathBuf>) -> Self {
         Self {
             romfs: romfs.into(),
+            extra_romfs: Vec::new(),
             exefs: None,
             lower_opts: Nvn2LowerOptions::default(),
             scan_ue5_iostore: true,
@@ -99,26 +102,30 @@ pub struct ScanResult {
 const NINTENDO_SHADER_DIRS: &[&str] = &[
     "Shader/",
     "Effect/",
+    "Layout/",
+    "System/",
     "Lib/agl/",
     "Lib/Terrain/",
     "Lib/gsys/",
     "UI/LayoutArchive/",
     "Pack/Bootup",
+    "Pack/Title",
+    "Pack/Remains",
+    "Pack/Dungeon",
+    "Pack/Aoc",
     "Lib/NintendoSDK/",
 ];
 
-/// Scans a RomFS (packed or loose) and optional ExeFS in parallel, extracts all Switch / Switch 2
-/// shaders, deduplicates raw NVN2 payloads, lowers NVN2 Ampere SM86 -> Maxwell SM53 in parallel,
-/// and returns deduplicated runtime-ready `ProgramRecord`s.
-pub fn scan_shaders(opts: &ScanOptions) -> Result<ScanResult> {
-    let t_total = Instant::now();
-    let source = RomfsSource::open(&opts.romfs)
-        .with_context(|| format!("open RomFS at {}", opts.romfs.display()))?;
+fn scan_romfs_source(
+    source: &RomfsSource,
+    tag: &str,
+    opts: &ScanOptions,
+    ue5_seen: &Ue5ShaderHashSet,
+    raw_nvn2: &mut Vec<Nvn2RawShader>,
+    direct_nvn1: &mut Vec<(ProgramRecord, String, &'static str)>,
+    containers_scanned: &mut Vec<String>,
+) -> Result<()> {
     let file_list = source.file_list();
-
-    let mut raw_nvn2: Vec<Nvn2RawShader> = Vec::new();
-    let mut direct_nvn1: Vec<(ProgramRecord, String, &'static str)> = Vec::new();
-    let mut containers_scanned: Vec<String> = Vec::new();
 
     // 1. Detect UE5 .pak archives and .utoc/.ucas pairs
     let pak_paths: Vec<String> = file_list
@@ -137,11 +144,10 @@ pub fn scan_shaders(opts: &ScanOptions) -> Result<ScanResult> {
         .map(|(p, _)| p.clone())
         .collect();
 
-    let ue5_seen = Ue5ShaderHashSet::new();
     for pak in &pak_paths {
-        let out = source.with_region(pak, |reg| scan_ue5_pak(&reg, pak, &ue5_seen))?;
+        let out = source.with_region(pak, |reg| scan_ue5_pak(&reg, pak, ue5_seen))?;
         containers_scanned.push(format!(
-            "ue5-pak:{pak} (maps={}, entries={}/{} uniq, nvn2={})",
+            "ue5-pak:{tag}{pak} (maps={}, entries={}/{} uniq, nvn2={})",
             out.shader_maps_found,
             out.shader_entries_unique,
             out.shader_entries_total,
@@ -158,10 +164,10 @@ pub fn scan_shaders(opts: &ScanOptions) -> Result<ScanResult> {
             }
             let utoc_bytes = source.read_file(utoc)?;
             let out = source.with_region(&ucas, |reg| {
-                scan_ue5_iostore(&utoc_bytes, &reg, utoc, &ue5_seen)
+                scan_ue5_iostore(&utoc_bytes, &reg, utoc, ue5_seen)
             })?;
             containers_scanned.push(format!(
-                "ue5-iostore:{utoc} (checked={}, matched={}, maps={}, entries={}/{} uniq, nvn2={})",
+                "ue5-iostore:{tag}{utoc} (checked={}, matched={}, maps={}, entries={}/{} uniq, nvn2={})",
                 out.packages_checked,
                 out.packages_matched,
                 out.shader_maps_found,
@@ -177,7 +183,7 @@ pub fn scan_shaders(opts: &ScanOptions) -> Result<ScanResult> {
     for zp in &zip_paths {
         let out = source.with_region(zp, |reg| scan_zip_region(&reg, zp))?;
         containers_scanned.push(format!(
-            "zip:{zp} (entries={}, viper={}, nvn2={}, nintendo={})",
+            "zip:{tag}{zp} (entries={}, viper={}, nvn2={}, nintendo={})",
             out.entries_scanned,
             out.viper_entries,
             out.nvn2_shaders.len(),
@@ -196,7 +202,7 @@ pub fn scan_shaders(opts: &ScanOptions) -> Result<ScanResult> {
         }
     }
 
-    // 3. Scan Nintendo native containers (.bfsha, .bnsh, .sharcb, .shdr, .zs, SARC)
+    // 3. Scan Nintendo native containers (.bfsha, .sbfsha, .bnsh, .sharcb, .shdr, .zs, Yaz0, SARC)
     let zsdic = if source.find_entry("Pack/ZsDic.pack.zs").is_some() {
         source
             .read_file("Pack/ZsDic.pack.zs")
@@ -233,7 +239,11 @@ pub fn scan_shaders(opts: &ScanOptions) -> Result<ScanResult> {
             }
             low.ends_with(".bnsh")
                 || low.ends_with(".bfsha")
+                || low.ends_with(".sbfsha")
                 || low.ends_with(".sharcb")
+                || low.ends_with(".ssarc")
+                || low.ends_with(".sblarc")
+                || low.ends_with(".sesetlist")
                 || low.ends_with(".shdr")
                 || low.ends_with(".bfsha.zs")
                 || low.ends_with(".bnsh.zs")
@@ -250,13 +260,18 @@ pub fn scan_shaders(opts: &ScanOptions) -> Result<ScanResult> {
                 let Ok(bytes) = source.read_file(rel) else {
                     return Vec::new();
                 };
-                scan_nintendo_bytes(&bytes, rel, zsdic.as_ref())
+                let label = if tag.is_empty() {
+                    rel.clone()
+                } else {
+                    format!("{tag}{rel}")
+                };
+                scan_nintendo_bytes(&bytes, &label, zsdic.as_ref())
             })
             .collect();
         let n_found = found.len();
         if n_found > 0 {
             containers_scanned.push(format!(
-                "nintendo-romfs (files={}, shaders={n_found})",
+                "nintendo-romfs:{tag} (files={}, shaders={n_found})",
                 nintendo_candidates.len()
             ));
         }
@@ -270,6 +285,49 @@ pub fn scan_shaders(opts: &ScanOptions) -> Result<ScanResult> {
                 } => direct_nvn1.push((program, source, origin)),
             }
         }
+    }
+    Ok(())
+}
+
+/// Scans a RomFS (packed or loose), optional extra RomFS/AOC mounts, and optional ExeFS in parallel,
+/// extracts all Switch / Switch 2 shaders, deduplicates raw NVN2 payloads, lowers NVN2 Ampere SM86
+/// -> Maxwell SM53 in parallel, and returns deduplicated runtime-ready `ProgramRecord`s.
+pub fn scan_shaders(opts: &ScanOptions) -> Result<ScanResult> {
+    let t_total = Instant::now();
+    let source = RomfsSource::open(&opts.romfs)
+        .with_context(|| format!("open RomFS at {}", opts.romfs.display()))?;
+
+    let mut raw_nvn2: Vec<Nvn2RawShader> = Vec::new();
+    let mut direct_nvn1: Vec<(ProgramRecord, String, &'static str)> = Vec::new();
+    let mut containers_scanned: Vec<String> = Vec::new();
+    let ue5_seen = Ue5ShaderHashSet::new();
+
+    scan_romfs_source(
+        &source,
+        "",
+        opts,
+        &ue5_seen,
+        &mut raw_nvn2,
+        &mut direct_nvn1,
+        &mut containers_scanned,
+    )?;
+
+    for extra_path in &opts.extra_romfs {
+        let extra_src = RomfsSource::open(extra_path)
+            .with_context(|| format!("open extra RomFS/AOC at {}", extra_path.display()))?;
+        let name = extra_path
+            .file_name()
+            .map(|n| format!("{}:", n.to_string_lossy()))
+            .unwrap_or_else(|| "extra:".to_string());
+        scan_romfs_source(
+            &extra_src,
+            &name,
+            opts,
+            &ue5_seen,
+            &mut raw_nvn2,
+            &mut direct_nvn1,
+            &mut containers_scanned,
+        )?;
     }
 
     // 4. Optional ExeFS NSO0 module scan

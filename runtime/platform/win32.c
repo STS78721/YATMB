@@ -670,6 +670,9 @@ void plat_aligned_free(void *p) { _aligned_free(p); }
 void plat_exit(int code) {
     fflush(stdout);
     fflush(stderr);
+    // Match POSIX _exit(code) in platform/linux.c: guest, replay, and present threads are still running, so skip
+    // DLL_PROCESS_DETACH destructors (which otherwise trigger 0xc0000005 inside Streamline/driver DLLs on exit).
+    TerminateProcess(GetCurrentProcess(), (UINT)code);
     ExitProcess((UINT)code);
 }
 

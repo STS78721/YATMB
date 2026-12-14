@@ -4,12 +4,15 @@ pub mod nup;
 pub mod pack;
 
 pub use index::{
-    DirectNupFileEntry, GENERATED_MARKER, MAX_DIRECT_ZSTD_BYTES, ROMFS_INDEX_HEADER_SIZE,
-    ROMFS_INDEX_MAGIC, ROMFS_INDEX_ROW_SIZE, ROMFS_INDEX_V2_HEADER_SIZE, ROMFS_INDEX_V2_MAGIC,
-    ROMFS_INDEX_V2_ROW_SIZE, RomfsFileEntry, RomfsIndexResult, RomfsManifest,
-    build_romfs_index_bytes, build_romfs_index_v2_bytes, inspect_v2_index_nup_path,
+    DirectAocIndexResult, DirectNupFileEntry, GENERATED_MARKER, MAX_DIRECT_ZSTD_BYTES,
+    ROMFS_INDEX_HEADER_SIZE, ROMFS_INDEX_MAGIC, ROMFS_INDEX_ROW_SIZE, ROMFS_INDEX_V2_HEADER_SIZE,
+    ROMFS_INDEX_V2_MAGIC, ROMFS_INDEX_V2_ROW_SIZE, ROMFS_INDEX_V3_HEADER_SIZE,
+    ROMFS_INDEX_V3_MAGIC, ROMFS_INDEX_V3_ROW_SIZE, RomfsFileEntry, RomfsIndexResult, RomfsManifest,
+    build_romfs_index_bytes, build_romfs_index_v2_bytes, build_romfs_index_v3_bytes,
+    extract_nros_from_nup, inspect_v2_index_nup_path, write_aoc_indexes_from_nup,
     write_romfs_config_from_existing_index, write_romfs_config_from_existing_v2_index,
-    write_romfs_index, write_romfs_index_from_nup, write_romfs_placeholder,
+    write_romfs_config_from_existing_v3_index, write_romfs_index, write_romfs_index_from_loose_dir,
+    write_romfs_index_from_nup, write_romfs_placeholder,
 };
 pub use manifest::{
     ExefsVerifyReport, ExpectedManifest, FileVerifyEntry, FileVerifyStatus, verify_exefs,

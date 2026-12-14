@@ -9,8 +9,10 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use st_romfs::{
-    ExpectedManifest, write_romfs_config_from_existing_index,
-    write_romfs_config_from_existing_v2_index, write_romfs_index, write_romfs_index_from_nup,
+    ExpectedManifest, ROMFS_INDEX_V2_MAGIC, ROMFS_INDEX_V3_MAGIC,
+    write_aoc_indexes_from_nup, write_romfs_config_from_existing_index,
+    write_romfs_config_from_existing_v2_index, write_romfs_config_from_existing_v3_index,
+    write_romfs_index, write_romfs_index_from_loose_dir, write_romfs_index_from_nup,
     write_romfs_placeholder,
 };
 
@@ -42,6 +44,10 @@ struct LayoutEntry {
     name: String,
     base: String,
     size: String,
+    #[serde(default)]
+    dynamic: bool,
+    #[serde(default)]
+    build_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,7 +226,10 @@ fn generate_modules_c(
     manifest: &ExpectedManifest,
     cfg: &BuildConfig,
 ) -> Result<String> {
-    let mut s = String::with_capacity(4096);
+    let static_layout: Vec<&LayoutEntry> = layout.iter().filter(|m| !m.dynamic).collect();
+    let nro_layout: Vec<&LayoutEntry> = layout.iter().filter(|m| m.dynamic).collect();
+
+    let mut s = String::with_capacity(8192);
     writeln!(
         s,
         "// Module glue written by st-recomp (Rust); do not edit. {GENERATED_MARKER}"
@@ -243,12 +252,33 @@ fn generate_modules_c(
     writeln!(s)?;
 
     writeln!(s, "const RtLayoutEntry rt_layout[] = {{")?;
-    for m in layout {
+    for m in &static_layout {
         let up = m.name.to_ascii_uppercase();
         writeln!(s, "    {{\"{}\", MOD_{up}_BASE, MOD_{up}_SIZE}},", m.name)?;
     }
     writeln!(s, "}};")?;
-    writeln!(s, "const int rt_layout_count = {};", layout.len())?;
+    writeln!(s, "const int rt_layout_count = {};", static_layout.len())?;
+    writeln!(s)?;
+
+    writeln!(s, "#ifdef RT_MAX_MODULES")?;
+    if nro_layout.is_empty() {
+        writeln!(s, "const RtNroLayoutEntry rt_nro_layout[1] = {{{{0}}}};")?;
+        writeln!(s, "const int rt_nro_layout_count = 0;")?;
+    } else {
+        writeln!(s, "const RtNroLayoutEntry rt_nro_layout[] = {{")?;
+        for n in &nro_layout {
+            let up = n.name.to_ascii_uppercase();
+            let bid = n.build_id.as_deref().unwrap_or("");
+            writeln!(
+                s,
+                "    {{\"{}\", MOD_{up}_BASE, MOD_{up}_SIZE, \"{bid}\"}},",
+                n.name
+            )?;
+        }
+        writeln!(s, "}};")?;
+        writeln!(s, "const int rt_nro_layout_count = {};", nro_layout.len())?;
+    }
+    writeln!(s, "#endif")?;
     writeln!(s)?;
 
     for name in linked {
@@ -340,16 +370,22 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
     )
     .context("parse layout.json")?;
 
-    let linked: Vec<String> = match &cfg.modules {
+    let mut linked: Vec<String> = match &cfg.modules {
         Some(ms) if !ms.is_empty() => ms.clone(),
-        _ => manifest
-            .static_modules()
-            .into_iter()
-            .map(ToOwned::to_owned)
+        _ => layout
+            .iter()
+            .filter(|m| !m.dynamic)
+            .map(|m| m.name.clone())
             .collect(),
     };
+    // Always append all pre-lifted dynamic NRO modules recorded in layout.json (deduplicated)
+    for m in &layout {
+        if m.dynamic && !linked.iter().any(|x| x == &m.name) {
+            linked.push(m.name.clone());
+        }
+    }
 
-    // 2. Write romfs-index.bin + romfs_config.h using st-romfs (supports packed TOTKRFS1 & direct-NUP TOTKRFS2)
+    // 2. Write romfs-index.bin + romfs_config.h using st-romfs (TOTKRFS1 packed, TOTKRFS2 direct-NUP, TOTKRFS3 loose folder)
     let is_nup_file = cfg.romfs_dir.is_file()
         && cfg
             .romfs_dir
@@ -366,15 +402,35 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
             "[st-build] romfs-index (direct-NUP TOTKRFS2): {} files ({} bytes) in {} ms",
             idx.file_count, idx.index_bytes_len, idx.elapsed_ms
         );
+        if let Ok(aocs) = write_aoc_indexes_from_nup(&cfg.romfs_dir, &cfg.out_dir, tid) {
+            for a in aocs {
+                eprintln!(
+                    "[st-build] aoc-{} index (direct-NUP TOTKRFS2): {} files ({} bytes) in {} ms",
+                    a.aoc_index, a.file_count, a.index_bytes_len, a.elapsed_ms
+                );
+            }
+        }
     } else if cfg.romfs_dir.is_file() {
-        let idx = write_romfs_config_from_existing_v2_index(&cfg.romfs_dir, &cfg.out_dir)?;
-        eprintln!(
-            "[st-build] romfs-index (existing TOTKRFS2 {}): {} files ({} bytes) in {} ms",
-            cfg.romfs_dir.display(),
-            idx.file_count,
-            idx.index_bytes_len,
-            idx.elapsed_ms
-        );
+        let hdr = fs::read(&cfg.romfs_dir).unwrap_or_default();
+        if hdr.len() >= 8 && &hdr[0..8] == ROMFS_INDEX_V3_MAGIC {
+            let idx = write_romfs_config_from_existing_v3_index(&cfg.romfs_dir, &cfg.out_dir)?;
+            eprintln!(
+                "[st-build] romfs-index (existing TOTKRFS3 {}): {} files ({} bytes) in {} ms",
+                cfg.romfs_dir.display(),
+                idx.file_count,
+                idx.index_bytes_len,
+                idx.elapsed_ms
+            );
+        } else {
+            let idx = write_romfs_config_from_existing_v2_index(&cfg.romfs_dir, &cfg.out_dir)?;
+            eprintln!(
+                "[st-build] romfs-index (existing TOTKRFS2 {}): {} files ({} bytes) in {} ms",
+                cfg.romfs_dir.display(),
+                idx.file_count,
+                idx.index_bytes_len,
+                idx.elapsed_ms
+            );
+        }
     } else if cfg.romfs_dir.join("index.json").is_file() {
         let idx = write_romfs_index(&cfg.romfs_dir, &cfg.out_dir)?;
         eprintln!(
@@ -409,12 +465,27 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
             write_romfs_placeholder(&cfg.out_dir)?;
         }
     } else if cfg.romfs_dir.join("romfs-index.bin").is_file() {
-        let idx = write_romfs_config_from_existing_v2_index(
-            cfg.romfs_dir.join("romfs-index.bin"),
-            &cfg.out_dir,
-        )?;
+        let idx_file = cfg.romfs_dir.join("romfs-index.bin");
+        let hdr = fs::read(&idx_file).unwrap_or_default();
+        if hdr.len() >= 8 && &hdr[0..8] == ROMFS_INDEX_V3_MAGIC {
+            let idx = write_romfs_config_from_existing_v3_index(&idx_file, &cfg.out_dir)?;
+            eprintln!(
+                "[st-build] romfs-index (existing TOTKRFS3): {} files ({} bytes) in {} ms",
+                idx.file_count, idx.index_bytes_len, idx.elapsed_ms
+            );
+        } else if hdr.len() >= 8 && &hdr[0..8] == ROMFS_INDEX_V2_MAGIC {
+            let idx = write_romfs_config_from_existing_v2_index(&idx_file, &cfg.out_dir)?;
+            eprintln!(
+                "[st-build] romfs-index (existing TOTKRFS2): {} files ({} bytes) in {} ms",
+                idx.file_count, idx.index_bytes_len, idx.elapsed_ms
+            );
+        } else {
+            write_romfs_placeholder(&cfg.out_dir)?;
+        }
+    } else if cfg.romfs_dir.is_dir() {
+        let idx = write_romfs_index_from_loose_dir(&cfg.romfs_dir, &cfg.out_dir)?;
         eprintln!(
-            "[st-build] romfs-index (existing TOTKRFS2): {} files ({} bytes) in {} ms",
+            "[st-build] romfs-index (direct loose-folder TOTKRFS3): {} files ({} bytes) in {} ms",
             idx.file_count, idx.index_bytes_len, idx.elapsed_ms
         );
     } else {

@@ -29,6 +29,8 @@
 #include "nvn_api.h"
 #include "vk.h"
 #include "vk_exec.h"
+#include "vk_fsr_fg.h"
+#include "vk_xefg.h"
 #include "platform/platform.h"
 
 #define WEAK __attribute__((weak))
@@ -85,36 +87,56 @@ static void flip_main(void *arg) {
         plat_mutex_unlock(&fl);
 
         uint64_t t0 = kern_now_ns();
+        uint64_t t_grid = 0, t_fg_sub = 0;
         int fg_mult = vk_fg_active_multiplier();
-        if (fg_mult > 1 && fj.ticket.fg_ready) {
+        if (fg_mult > 1 && fj.ticket.fg_ready && !vk_fsr_fg_active() && !vk_xefg_active()) {
             double lim_hz = frame_step_limit_hz();
             uint64_t period = (lim_hz >= 20.0 && lim_hz <= 240.0) ? (uint64_t)(1000000000.0 / lim_hz) : 16666667ull;
-            uint64_t t_target = (fj.at && fj.at > t0 + period / 4 && fj.at <= t0 + 67000000ull) ? fj.at
-                              : (last && last + period > t0 + period / 4 && last + period <= t0 + 67000000ull) ? (last + period)
-                              : (t0 + period);
-            uint64_t t_base = (last && last < t_target && (t_target - last) <= 67000000ull) ? last
-                            : (t_target > period ? t_target - period : t0);
-            if (t_base < t0) t_base = t0;
-            uint64_t span = t_target > t_base ? (t_target - t_base) : 0;
-            uint64_t step = span / (uint64_t)fg_mult;
-            for (int k = 1; k < fg_mult; k++) {
-                uint64_t t_k = t_base + step * (uint64_t)k;
-                if (t_k > kern_now_ns()) wait_until(t_k);
-                vk_present_fg_frame_ticket((float)k / (float)fg_mult, &fj.ticket);
+            uint64_t sub_period = period / (uint64_t)fg_mult;
+            // Notebook §12: Lead optical-flow submission by measured GPU compute time + ~180 us submit cost so
+            // interpolated and real frames land on the exact 1/(fps*fg_mult) grid (eliminates WOLED VRR sawtooth flicker).
+            uint64_t fg_lead = vk_present_fg_gpu_ns() + 180000ull;
+            if (fg_lead > sub_period / 2) fg_lead = sub_period / 2;
+
+            if (last && t0 < last + period + 2000000ull && (t0 <= last || (t0 - last) <= 67000000ull)) {
+                uint64_t t_target = last + period;
+                uint64_t min_gap = (sub_period * 3ull) / 4ull;
+                for (int k = 1; k < fg_mult; k++) {
+                    uint64_t t_k = last + (period * (uint64_t)k) / (uint64_t)fg_mult;
+                    uint64_t t_submit = t_k > fg_lead ? (t_k - fg_lead) : t_k;
+                    uint64_t now = kern_now_ns();
+                    if (now + fg_lead + min_gap <= t_target) {
+                        if (t_submit > now) wait_until(t_submit);
+                        vk_present_fg_frame_ticket((float)k / (float)fg_mult, &fj.ticket);
+                        t_fg_sub = kern_now_ns();
+                    }
+                }
+                uint64_t t_real_submit = t_target > 100000ull ? (t_target - 100000ull) : t_target;
+                if (t_real_submit > kern_now_ns()) wait_until(t_real_submit);
+                t_grid = t_target;
             }
-            if (t_target > kern_now_ns()) wait_until(t_target);
-        } else if (present_hold() && fj.at) {
+        } else if (present_hold() && fj.at && !fj.ticket.xefg_mode) {
             wait_until(fj.at);
         }
 
         uint64_t t1 = kern_now_ns();
         vk_present_flip_ticket(&fj.ticket);
-        if (rt_trace & RT_TRACE_PRESENT)
-            rt_log("present: frame %llu interval %.3f ms, game %.3f ms, waited %.3f ms, %.3f ms past target",
-                   (unsigned long long)fj.frame, last ? (t1 - last) / 1e6 : 0.0,
-                   last_queued ? (fj.queued - last_queued) / 1e6 : 0.0, (t1 - t0) / 1e6,
-                   fj.at && t1 > fj.at ? (t1 - fj.at) / 1e6 : 0.0);
-        last = t1;
+        uint64_t t1_after = kern_now_ns();
+        if (rt_trace & RT_TRACE_PRESENT) {
+            if (t_fg_sub && last)
+                rt_log("present: frame %llu interval %.3f ms (fg_sub %.3f + gpu %.3f = est %.3f ms), game %.3f ms, waited %.3f ms",
+                       (unsigned long long)fj.frame, (t1_after - last) / 1e6,
+                       (t_fg_sub - last) / 1e6, vk_present_fg_gpu_ns() / 1e6,
+                       ((t_fg_sub - last) + vk_present_fg_gpu_ns()) / 1e6,
+                       last_queued ? (fj.queued - last_queued) / 1e6 : 0.0, (t1 - t0) / 1e6);
+            else
+                rt_log("present: frame %llu interval %.3f ms, game %.3f ms, waited %.3f ms, %.3f ms past target",
+                       (unsigned long long)fj.frame, last ? (t1_after - last) / 1e6 : 0.0,
+                       last_queued ? (fj.queued - last_queued) / 1e6 : 0.0, (t1 - t0) / 1e6,
+                       fj.at && t1 > fj.at ? (t1 - fj.at) / 1e6 : 0.0);
+        }
+        if (t_grid && t1_after + 2000000ull >= t_grid && t1_after <= t_grid + 2000000ull) last = t_grid;
+        else last = t1_after;
         last_queued = fj.queued;
         vk_pipeline_autosave();   // starts the autosave thread once
 
@@ -155,7 +177,7 @@ static void present_main(void *arg) {
         if (flight_on) vk_thumbs_frame(j.frame);
         VkPresentTicket ticket = {0};
         vk_present_blit_ticket(j.image, VK_IMAGE_LAYOUT_GENERAL, j.format, j.w, j.h, j.has_crop ? j.crop : NULL,
-                               j.pid, &ticket);
+                               j.pid, j.frame, &ticket);
         uint64_t f = vk_sync_submit(NULL, 0, 0); // no guest reports; this value only covers the blit
         if (j.value && f != j.value)
             rt_fatal("vk: the present of frame %llu signalled %llu, queued as %llu", (unsigned long long)j.frame,
@@ -231,6 +253,7 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
         for (int i = 0; i < 4; i++) j.crop[i] = crop[i];
     }
     vk_upload_flush(0);   // an upload vk_texture_get just recorded goes before the blit
+    vk_fsr_fg_commit_frame(frame);   // render CB for `frame` is already submitted: publish exact Tier 1 FG slot
     plat_mutex_lock(&pl);
     if (!present_thread) {
         if (!plat_thread_spawn(present_main, NULL, "vk present", 0)) rt_fatal("vk: cannot start the present thread");
@@ -794,16 +817,19 @@ void vk_diag_report(void) {
 
 void gfx_frame_start(void) {
     if (gfx_backend() != &gfx_vulkan_backend) return;
-    vk_reflex_begin_frame();
-    vk_reflex_sleep();
-    vk_reflex_marker(0);   // SIM_START
+    uint64_t fid = vk_reflex_frame_reserve();
+    vk_reflex_sleep_id(fid);
     vk_antilag_sleep();
+    vk_xell_sleep((uint32_t)fid);
+    vk_reflex_frame_publish(fid);
+    vk_reflex_marker_id(0, fid);   // SIM_START (Reflex + XeLL)
 }
 
 void gfx_frame_end_sim(void) {
     if (gfx_backend() != &gfx_vulkan_backend) return;
-    vk_reflex_marker(1);   // SIM_END
-    vk_reflex_marker(2);   // RENDERSUBMIT_START
+    uint64_t fid = vk_reflex_current_present_id();
+    vk_reflex_marker_id(1, fid);   // SIM_END
+    vk_reflex_marker_id(2, fid);   // RENDERSUBMIT_START
 }
 
 void vk_backend_shutdown(void) {

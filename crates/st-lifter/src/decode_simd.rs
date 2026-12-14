@@ -183,7 +183,11 @@ fn fcmp3(u: u32, a: u32, opc: u32) -> Option<u32> {
 }
 
 fn vfp_expand_imm(imm8: u32, n: u32) -> u64 {
-    let e = if n == 32 { 8 } else { 11 };
+    let e = match n {
+        16 => 5,
+        32 => 8,
+        _ => 11,
+    };
     let f = n - e - 1;
     let sign = (imm8 >> 7) as u64;
     let b6 = ((imm8 >> 6) & 1) as u64;
@@ -1767,7 +1771,7 @@ fn ftype(w: u32) -> LiftResult<usize> {
 }
 
 fn fp_dp3(w: u32) -> LiftResult<String> {
-    let t = ftype(w)?;
+    let tb = bits(w, 22, 2);
     let o1 = bits(w, 21, 1);
     let o0 = bits(w, 15, 1);
     let d = bits(w, 0, 5);
@@ -1776,11 +1780,27 @@ fn fp_dp3(w: u32) -> LiftResult<String> {
     let a = bits(w, 10, 5);
     let na = o1;
     let nn = o1 ^ o0;
+    if tb == 3 {
+        let xa = if na != 0 {
+            format!("neg_s(simd_h2s(c, VS16({a})))")
+        } else {
+            format!("simd_h2s(c, VS16({a}))")
+        };
+        let xn = if nn != 0 {
+            format!("neg_s(simd_h2s(c, VS16({n})))")
+        } else {
+            format!("simd_h2s(c, VS16({n}))")
+        };
+        return Ok(format!(
+            "c->v[{d}] = simd_s2h(c, op_s(c, FOP_MADD, {xa}, {xn}, simd_h2s(c, VS16({m}))));"
+        ));
+    }
+    let t = ftype(w)?;
     Ok(format!("fp_fma_{}(c, {na}, {nn}, {d}, {n}, {m}, {a});", FT[t].f))
 }
 
 fn fp_dp2(w: u32) -> LiftResult<String> {
-    let t = ftype(w)?;
+    let tb = bits(w, 22, 2);
     let opc = bits(w, 12, 4);
     let d = bits(w, 0, 5);
     let n = bits(w, 5, 5);
@@ -1797,6 +1817,12 @@ fn fp_dp2(w: u32) -> LiftResult<String> {
         8 => "FOP_NMUL",
         _ => return Err(Unsupported("fp dp2".to_string())),
     };
+    if tb == 3 {
+        return Ok(format!(
+            "c->v[{d}] = simd_s2h(c, op_s(c, {fop}, simd_h2s(c, VS16({n})), simd_h2s(c, VS16({m})), 0));"
+        ));
+    }
+    let t = ftype(w)?;
     Ok(format!("fp_op_{}(c, {fop}, {d}, {n}, {m});", FT[t].f))
 }
 
@@ -1808,8 +1834,28 @@ fn fp_dp1(w: u32) -> LiftResult<String> {
 
     if t == 3 {
         return match opc {
+            0 => Ok(format!("c->v[{d}] = VS16({n});")),
+            1 => Ok(format!("c->v[{d}] = VS16({n}) & 0x7fffu;")),
+            2 => Ok(format!("c->v[{d}] = VS16({n}) ^ 0x8000u;")),
+            3 => Ok(format!(
+                "c->v[{d}] = simd_s2h(c, op_s(c, FOP_SQRT, simd_h2s(c, VS16({n})), simd_h2s(c, VS16({n})), 0));"
+            )),
             4 => Ok(format!("FP_SETS({d}, simd_h2s(c, VS16({n})));")),
             5 => Ok(format!("FP_SETD({d}, simd_h2d(c, VS16({n})));")),
+            8 | 9 | 10 | 11 | 12 | 14 | 15 => {
+                let rm = match opc {
+                    8 => 0,
+                    9 => 1,
+                    10 => 2,
+                    11 => 3,
+                    12 => 4,
+                    14 => 5,
+                    _ => 6,
+                };
+                Ok(format!(
+                    "c->v[{d}] = simd_s2h(c, frint_s(c, simd_h2s(c, VS16({n})), {rm}));"
+                ))
+            }
             _ => Err(Unsupported("fp16 dp1".to_string())),
         };
     }
@@ -1866,14 +1912,23 @@ fn fp_dp1(w: u32) -> LiftResult<String> {
 }
 
 fn fp_cmp(w: u32) -> LiftResult<String> {
-    let t = ftype(w)?;
+    let tb = bits(w, 22, 2);
     if bits(w, 14, 2) != 0 || bits(w, 0, 3) != 0 {
         return Err(Unsupported("fcmp op".to_string()));
     }
-    let ft = &FT[t];
     let n = bits(w, 5, 5);
     let m = bits(w, 16, 5);
     let zero = bits(w, 3, 1);
+    if tb == 3 {
+        let b = if zero != 0 {
+            "0".to_string()
+        } else {
+            format!("simd_h2s(c, VS16({m}))")
+        };
+        return Ok(format!("c->nzcv = cmp_s(c, simd_h2s(c, VS16({n})), {b});"));
+    }
+    let t = ftype(w)?;
+    let ft = &FT[t];
     let b = if zero != 0 {
         "0".to_string()
     } else {
@@ -1883,12 +1938,20 @@ fn fp_cmp(w: u32) -> LiftResult<String> {
 }
 
 fn fp_ccmp(w: u32) -> LiftResult<String> {
-    let t = ftype(w)?;
-    let ft = &FT[t];
+    let tb = bits(w, 22, 2);
     let n = bits(w, 5, 5);
     let m = bits(w, 16, 5);
     let cnd = bits(w, 12, 4);
     let nzcv = bits(w, 0, 4);
+    if tb == 3 {
+        return Ok(format!(
+            "c->nzcv = {} ? cmp_s(c, simd_h2s(c, VS16({n})), simd_h2s(c, VS16({m}))) : {};",
+            cond_c(cnd),
+            hx((nzcv as u64) << 28)
+        ));
+    }
+    let t = ftype(w)?;
+    let ft = &FT[t];
     Ok(format!(
         "c->nzcv = {} ? cmp_{}(c, {}({n}), {}({m})) : {};",
         cond_c(cnd),
@@ -1900,22 +1963,33 @@ fn fp_ccmp(w: u32) -> LiftResult<String> {
 }
 
 fn fp_csel(w: u32) -> LiftResult<String> {
-    let t = ftype(w)?;
-    let su = FT[t].su;
+    let tb = bits(w, 22, 2);
     let d = bits(w, 0, 5);
     let n = bits(w, 5, 5);
     let m = bits(w, 16, 5);
     let cnd = bits(w, 12, 4);
+    if tb == 3 {
+        return Ok(format!(
+            "c->v[{d}] = {} ? VS16({n}) : VS16({m});",
+            cond_c(cnd)
+        ));
+    }
+    let t = ftype(w)?;
+    let su = FT[t].su;
     Ok(format!("c->v[{d}] = {} ? {su}({n}) : {su}({m});", cond_c(cnd)))
 }
 
 fn fp_imm(w: u32) -> LiftResult<String> {
-    let t = ftype(w)?;
+    let tb = bits(w, 22, 2);
     if bits(w, 5, 5) != 0 {
         return Err(Unsupported("fmov imm5".to_string()));
     }
     let imm8 = bits(w, 13, 8);
     let d = bits(w, 0, 5);
+    if tb == 3 {
+        return Ok(format!("c->v[{d}] = {};", hx(vfp_expand_imm(imm8, 16))));
+    }
+    let t = ftype(w)?;
     Ok(format!("c->v[{d}] = {};", hx(vfp_expand_imm(imm8, 32u32 << t))))
 }
 
@@ -1928,15 +2002,33 @@ fn fp_fixed(w: u32) -> LiftResult<String> {
     let n = bits(w, 5, 5);
     let d = bits(w, 0, 5);
 
-    if t > 1 {
+    if t == 2 {
         return Err(Unsupported("fixed type".to_string()));
     }
     if sf == 0 && scale < 32 {
         return Err(Unsupported("fixed scale".to_string()));
     }
-    let ft = &FT[t as usize];
     let fb = 64 - scale;
     let ib = if sf != 0 { 64 } else { 32 };
+    if t == 3 {
+        if rmode == 0 && (opc == 2 || opc == 3) {
+            let src = if sf != 0 { reg_x(n) } else { reg_w(n) };
+            return Ok(format!(
+                "c->v[{d}] = simd_s2h(c, fromint_s(c, {src}, {ib}, {}, {fb}));",
+                opc & 1
+            ));
+        }
+        if rmode == 3 && (opc == 0 || opc == 1) {
+            return Ok(set_reg(
+                sf,
+                d,
+                &format!("toint_s(c, simd_h2s(c, VS16({n})), 3, {fb}, {ib}, {opc})"),
+                false,
+            ));
+        }
+        return Err(Unsupported("fixed opcode".to_string()));
+    }
+    let ft = &FT[t as usize];
     if rmode == 0 && (opc == 2 || opc == 3) {
         let src = if sf != 0 { reg_x(n) } else { reg_w(n) };
         return Ok(format!(
@@ -1973,6 +2065,16 @@ fn fp_int(w: u32) -> LiftResult<String> {
                 Ok(format!("VHI64({d}) = {};", reg_x(n)))
             };
         }
+        if t == 3 && rmode == 0 {
+            return if opc == 6 {
+                Ok(set_reg(sf, d, &format!("VS16({n})"), false))
+            } else {
+                Ok(format!(
+                    "c->v[{d}] = (uint16_t)({});",
+                    if sf != 0 { reg_x(n) } else { reg_w(n) }
+                ))
+            };
+        }
         if rmode != 0 || t != sf || t > 1 {
             return Err(Unsupported("fmov general".to_string()));
         }
@@ -1989,8 +2091,35 @@ fn fp_int(w: u32) -> LiftResult<String> {
             if sf != 0 { reg_x(n) } else { reg_w(n) }
         ));
     }
-    if t > 1 {
+    if t == 2 {
         return Err(Unsupported("fp int type".to_string()));
+    }
+    let ib = if sf != 0 { 64 } else { 32 };
+    if t == 3 {
+        if opc == 2 || opc == 3 {
+            if rmode != 0 {
+                return Err(Unsupported("cvtf rmode".to_string()));
+            }
+            return Ok(format!(
+                "c->v[{d}] = simd_s2h(c, fromint_s(c, {}, {ib}, {}, 0));",
+                if sf != 0 { reg_x(n) } else { reg_w(n) },
+                opc & 1
+            ));
+        }
+        let rm = if opc == 4 || opc == 5 {
+            if rmode != 0 {
+                return Err(Unsupported("fcvta rmode".to_string()));
+            }
+            4
+        } else {
+            rmode
+        };
+        return Ok(set_reg(
+            sf,
+            d,
+            &format!("toint_s(c, simd_h2s(c, VS16({n})), {rm}, 0, {ib}, {})", opc & 1),
+            false,
+        ));
     }
     let ft = &FT[t as usize];
     let ib = if sf != 0 { 64 } else { 32 };

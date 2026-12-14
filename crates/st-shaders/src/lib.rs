@@ -367,4 +367,21 @@ mod tests {
         assert!(bytes2.windows(6).any(|w| w == b"SPIRV1"));
         assert!(bytes2.windows(6).any(|w| w == b"SPIRV2"));
     }
+
+    #[test]
+    fn test_decompress_yaz0_literals_and_backref() {
+        // Encode "ABCDABCDABCD" (12 bytes):
+        // Group 1: 4 literals ('A','B','C','D') + 1 backref (count=8 -> nib=6, dist=3 -> b1=0x60, b2=0x03)
+        // Header byte: 1111_0000 = 0xF0
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"Yaz0");
+        raw.extend_from_slice(&12u32.to_be_bytes());
+        raw.extend_from_slice(&[0u8; 8]);
+        raw.push(0xF0);
+        raw.extend_from_slice(b"ABCD");
+        raw.push(0x60);
+        raw.push(0x03);
+        let dec = crate::containers::nintendo::decompress_yaz0(&raw).expect("yaz0 decode");
+        assert_eq!(dec, b"ABCDABCDABCD");
+    }
 }

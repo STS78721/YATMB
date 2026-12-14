@@ -8,7 +8,10 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::nup::{CODEC_RAW, CODEC_ZSTD, Nup, PackageSelect, SUPER_MAGIC, SUPER_SIZE, TreeKind};
+use crate::nup::{
+    CODEC_RAW, CODEC_ZSTD, Nup, PackageKind, PackageSelect, SUPER_MAGIC, SUPER_SIZE, TreeKind,
+    addon_matches_title,
+};
 
 pub const ROMFS_INDEX_MAGIC: &[u8; 8] = b"TOTKRFS1";
 pub const ROMFS_INDEX_HEADER_SIZE: usize = 24;
@@ -19,6 +22,12 @@ pub const ROMFS_INDEX_ROW_SIZE: usize = 24;
 pub const ROMFS_INDEX_V2_MAGIC: &[u8; 8] = b"TOTKRFS2";
 pub const ROMFS_INDEX_V2_HEADER_SIZE: usize = 72; // 0x48
 pub const ROMFS_INDEX_V2_ROW_SIZE: usize = 32; // 0x20
+
+/// Binary RomFS index v3 (`TOTKRFS3`) pointing directly at a loose host RomFS folder
+/// (zero-copy, instant setup, mod-friendly; opens loose files directly at runtime).
+pub const ROMFS_INDEX_V3_MAGIC: &[u8; 8] = b"TOTKRFS3";
+pub const ROMFS_INDEX_V3_HEADER_SIZE: usize = 48; // 0x30
+pub const ROMFS_INDEX_V3_ROW_SIZE: usize = 16; // 0x10
 /// Maximum uncompressed size of a `CODEC_ZSTD` entry eligible for direct-NUP in-memory decode on open.
 /// Larger compressed entries fall back cleanly to extracting & packing `romfs_packed/romfs.bin`.
 pub const MAX_DIRECT_ZSTD_BYTES: u64 = 256 * 1024 * 1024;
@@ -650,4 +659,362 @@ pub fn write_romfs_config_from_existing_v2_index(
         config_path,
         elapsed_ms: t0.elapsed().as_millis(),
     })
+}
+
+/// Serializes a validated `TOTKRFS3` binary index pointing directly at a loose host RomFS directory.
+///
+/// Header (48 bytes):
+/// - `[0..8]`   magic `TOTKRFS3`
+/// - `[8..16]`  `file_count: u64`
+/// - `[16..24]` `strings_offset: u64`
+/// - `[24..32]` `total_bytes: u64`
+/// - `[32..36]` `root_path_len: u32` (including NUL terminator at start of string pool)
+/// - `[36..40]` `flags: u32` (0)
+/// - `[40..48]` `reserved: u64` (0)
+///
+/// Each row (16 bytes): `size: u64`, `name_off: u32`, `name_len: u32` (including NUL).
+pub fn build_romfs_index_v3_bytes(root_path: &str, entries: &[(String, u64)]) -> Result<Vec<u8>> {
+    let mut files: Vec<&(String, u64)> = entries.iter().collect();
+    files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+
+    let file_count = files.len();
+    let rows_len = file_count
+        .checked_mul(ROMFS_INDEX_V3_ROW_SIZE)
+        .ok_or_else(|| anyhow::anyhow!("romfs_index_v3: file count overflow"))?;
+    let strings_offset = (ROMFS_INDEX_V3_HEADER_SIZE as u64)
+        .checked_add(rows_len as u64)
+        .ok_or_else(|| anyhow::anyhow!("romfs_index_v3: strings offset overflow"))?;
+
+    let mut rows: Vec<u8> = Vec::with_capacity(rows_len);
+    let mut strings: Vec<u8> = Vec::new();
+    let root_bytes = root_path.as_bytes();
+    if root_bytes.contains(&0) {
+        bail!("romfs_index_v3: root path contains embedded NUL");
+    }
+    let root_path_len: u32 = if root_bytes.is_empty() {
+        0
+    } else {
+        strings.extend_from_slice(root_bytes);
+        strings.push(0);
+        u32::try_from(strings.len())
+            .map_err(|_| anyhow::anyhow!("romfs_index_v3: root path too long"))?
+    };
+
+    let mut total_bytes: u64 = 0;
+    let mut previous: Option<&[u8]> = None;
+    for (idx, (path, size)) in files.iter().enumerate() {
+        let name = path.as_bytes();
+        if name.is_empty()
+            || name.starts_with(b"/")
+            || name.contains(&b'\\')
+            || name.contains(&0)
+        {
+            bail!("romfs_index_v3: malformed path (entry {idx})");
+        }
+        if previous == Some(name) {
+            bail!("romfs_index_v3: duplicate path {path}");
+        }
+        previous = Some(name);
+        total_bytes = total_bytes.saturating_add(*size);
+
+        let name_off = u32::try_from(strings.len())
+            .map_err(|_| anyhow::anyhow!("romfs_index_v3: string pool exceeds 4 GiB"))?;
+        let name_len = u32::try_from(name.len() + 1)
+            .map_err(|_| anyhow::anyhow!("romfs_index_v3: entry {idx} name too long"))?;
+        rows.extend_from_slice(&size.to_le_bytes());
+        rows.extend_from_slice(&name_off.to_le_bytes());
+        rows.extend_from_slice(&name_len.to_le_bytes());
+
+        strings.extend_from_slice(name);
+        strings.push(0);
+    }
+
+    let mut out = Vec::with_capacity(ROMFS_INDEX_V3_HEADER_SIZE + rows.len() + strings.len());
+    out.extend_from_slice(ROMFS_INDEX_V3_MAGIC);
+    out.extend_from_slice(&(file_count as u64).to_le_bytes());
+    out.extend_from_slice(&strings_offset.to_le_bytes());
+    out.extend_from_slice(&total_bytes.to_le_bytes());
+    out.extend_from_slice(&root_path_len.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&rows);
+    out.extend_from_slice(&strings);
+    Ok(out)
+}
+
+fn walk_loose_dir(base: &Path, cur: &Path, out: &mut Vec<(String, u64)>) -> Result<()> {
+    let mut rd: Vec<_> = fs::read_dir(cur)
+        .with_context(|| format!("read_dir {}", cur.display()))?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    rd.sort_by_key(|e| e.file_name());
+    for entry in rd {
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if name_s.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            walk_loose_dir(base, &path, out)?;
+        } else if ft.is_file() {
+            let rel = path
+                .strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let sz = entry.metadata()?.len();
+            out.push((rel, sz));
+        }
+    }
+    Ok(())
+}
+
+/// Builds a `TOTKRFS3` direct loose-folder `romfs-index.bin` and `romfs_config.h` pointing straight at
+/// `loose_dir` with zero RomFS duplication on disk.
+pub fn write_romfs_index_from_loose_dir(
+    loose_dir: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+) -> Result<RomfsIndexResult> {
+    let t0 = Instant::now();
+    let loose_dir = loose_dir.as_ref();
+    let out_dir = out_dir.as_ref();
+    if !loose_dir.is_dir() {
+        bail!("romfs_index_v3: {} is not a directory", loose_dir.display());
+    }
+    let mut entries: Vec<(String, u64)> = Vec::new();
+    walk_loose_dir(loose_dir, loose_dir, &mut entries)?;
+    if entries.is_empty() {
+        bail!("romfs_index_v3: no files found in {}", loose_dir.display());
+    }
+    let total_bytes: u64 = entries.iter().map(|(_, s)| *s).sum();
+    let count = entries.len();
+    let embedded_root = clean_display_path(loose_dir);
+    let index_bytes = build_romfs_index_v3_bytes(&embedded_root, &entries)?;
+    let index_sha256 = hex::encode(Sha256::digest(&index_bytes));
+    let image_sha256 = index_sha256.clone();
+
+    let index_path = out_dir.join("romfs-index.bin");
+    write_if_changed(&index_path, &index_bytes)?;
+
+    let config = format!(
+        "// RomFS direct loose-folder image and index identity, written by st-romfs; do not edit. {GENERATED_MARKER}\n\
+         #pragma once\n\
+         #define ROMFS_IMAGE_SIZE {}ull\n\
+         #define ROMFS_IMAGE_SHA256 \"{}\"\n\
+         #define ROMFS_INDEX_SHA256 \"{}\"\n\
+         #define ROMFS_FILE_COUNT {}ull\n",
+        total_bytes, image_sha256, index_sha256, count
+    );
+    let config_path = out_dir.join("romfs_config.h");
+    write_if_changed(&config_path, config.as_bytes())?;
+
+    Ok(RomfsIndexResult {
+        file_count: count,
+        index_bytes_len: index_bytes.len(),
+        index_sha256,
+        image_size: total_bytes,
+        image_sha256,
+        index_path,
+        config_path,
+        elapsed_ms: t0.elapsed().as_millis(),
+    })
+}
+
+/// Validates an existing `TOTKRFS3` loose-folder `romfs-index.bin` and writes `out_dir/romfs-index.bin` + `romfs_config.h`.
+pub fn write_romfs_config_from_existing_v3_index(
+    existing_index: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+) -> Result<RomfsIndexResult> {
+    let t0 = Instant::now();
+    let existing_index = existing_index.as_ref();
+    let out_dir = out_dir.as_ref();
+    let index_bytes = fs::read(existing_index)
+        .with_context(|| format!("failed to read {}", existing_index.display()))?;
+    if index_bytes.len() < ROMFS_INDEX_V3_HEADER_SIZE
+        || &index_bytes[0..8] != ROMFS_INDEX_V3_MAGIC
+    {
+        bail!(
+            "romfs_index_v3: {} is not a valid TOTKRFS3 index",
+            existing_index.display()
+        );
+    }
+    let file_count = u64::from_le_bytes(index_bytes[8..16].try_into().unwrap()) as usize;
+    let strings_offset = u64::from_le_bytes(index_bytes[16..24].try_into().unwrap()) as usize;
+    let total_bytes = u64::from_le_bytes(index_bytes[24..32].try_into().unwrap());
+    let root_path_len = u32::from_le_bytes(index_bytes[32..36].try_into().unwrap()) as usize;
+    let expected_strings_off = ROMFS_INDEX_V3_HEADER_SIZE
+        .checked_add(
+            file_count
+                .checked_mul(ROMFS_INDEX_V3_ROW_SIZE)
+                .ok_or_else(|| anyhow::anyhow!("romfs_index_v3: file_count overflow"))?,
+        )
+        .ok_or_else(|| anyhow::anyhow!("romfs_index_v3: header overflow"))?;
+    if strings_offset != expected_strings_off
+        || strings_offset.saturating_add(root_path_len) > index_bytes.len()
+    {
+        bail!(
+            "romfs_index_v3: {} has invalid layout (files={file_count}, strings_offset={strings_offset})",
+            existing_index.display()
+        );
+    }
+    let index_sha256 = hex::encode(Sha256::digest(&index_bytes));
+    let image_sha256 = index_sha256.clone();
+    let index_path = out_dir.join("romfs-index.bin");
+    write_if_changed(&index_path, &index_bytes)?;
+    let config = format!(
+        "// RomFS direct loose-folder image and index identity, written by st-romfs; do not edit. {GENERATED_MARKER}\n\
+         #pragma once\n\
+         #define ROMFS_IMAGE_SIZE {}ull\n\
+         #define ROMFS_IMAGE_SHA256 \"{}\"\n\
+         #define ROMFS_INDEX_SHA256 \"{}\"\n\
+         #define ROMFS_FILE_COUNT {}ull\n",
+        total_bytes, image_sha256, index_sha256, file_count
+    );
+    let config_path = out_dir.join("romfs_config.h");
+    write_if_changed(&config_path, config.as_bytes())?;
+    Ok(RomfsIndexResult {
+        file_count,
+        index_bytes_len: index_bytes.len(),
+        index_sha256,
+        image_size: total_bytes,
+        image_sha256,
+        index_path,
+        config_path,
+        elapsed_ms: t0.elapsed().as_millis(),
+    })
+}
+
+/// Summary of one direct-NUP (`TOTKRFS2`) AOC index written into `aoc-<index>/aoc-index.bin`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectAocIndexResult {
+    pub aoc_index: u32,
+    pub title_id: u64,
+    pub file_count: usize,
+    pub index_bytes_len: usize,
+    pub index_path: PathBuf,
+    pub elapsed_ms: u128,
+}
+
+/// Builds `TOTKRFS2` direct-NUP `aoc-<idx>/aoc-index.bin` files for every matching `PackageKind::Addon`
+/// package in `nup_path` (zero-copy; avoids duplicating multi-GB DLC/Switch 2 Upgrade Pack data on disk).
+pub fn write_aoc_indexes_from_nup(
+    nup_path: impl AsRef<Path>,
+    out_root: impl AsRef<Path>,
+    target_title_id: Option<u64>,
+) -> Result<Vec<DirectAocIndexResult>> {
+    let nup_path = nup_path.as_ref();
+    let out_root = out_root.as_ref();
+    let nup = Nup::open(nup_path)?;
+    let anchor_tid = target_title_id.or_else(|| {
+        nup.packages
+            .iter()
+            .find(|p| p.kind == PackageKind::Base)
+            .map(|p| p.title_id)
+    });
+    let embedded_path = clean_display_path(nup_path);
+    let mut results = Vec::new();
+    for pkg in &nup.packages {
+        if pkg.kind != PackageKind::Addon {
+            continue;
+        }
+        if let Some(app_tid) = anchor_tid
+            && !addon_matches_title(pkg.title_id, app_tid)
+        {
+            continue;
+        }
+        let t0 = Instant::now();
+        let aoc_index = (pkg.title_id & 0xFFF) as u32;
+        let mut merged: BTreeMap<String, DirectNupFileEntry> = BTreeMap::new();
+        for (parts, file_idx) in nup.package_files(pkg, TreeKind::RomFs)? {
+            let rec = &nup.files[file_idx];
+            let rel = parts.join("/");
+            if rec.codec == CODEC_ZSTD && rec.size > MAX_DIRECT_ZSTD_BYTES {
+                bail!(
+                    "direct-nup AOC {aoc_index} skipped: compressed entry {} ({:.1} MiB) exceeds cap",
+                    rel,
+                    rec.size as f64 / (1024.0 * 1024.0)
+                );
+            }
+            merged.insert(
+                rel.clone(),
+                DirectNupFileEntry {
+                    path: rel,
+                    offset: rec.extent_offset,
+                    size: rec.size,
+                    stored_size: rec.extent_size,
+                    codec: rec.codec,
+                },
+            );
+        }
+        if merged.is_empty() {
+            continue;
+        }
+        let entries: Vec<DirectNupFileEntry> = merged.into_values().collect();
+        let index_bytes =
+            build_romfs_index_v2_bytes(&embedded_path, nup.file_size, &nup.toc_sha256, &entries)?;
+        let aoc_dir = out_root.join(format!("aoc-{aoc_index}"));
+        let index_path = aoc_dir.join("aoc-index.bin");
+        write_if_changed(&index_path, &index_bytes)?;
+        results.push(DirectAocIndexResult {
+            aoc_index,
+            title_id: pkg.title_id,
+            file_count: entries.len(),
+            index_bytes_len: index_bytes.len(),
+            index_path,
+            elapsed_ms: t0.elapsed().as_millis(),
+        });
+    }
+    Ok(results)
+}
+
+/// Extracts all RomFS files matching `prefix` (e.g. `"nro/Ounce_Release/"`) and `.nro` extension directly
+/// from a `.nup` container into `out_dir` (flat by filename, skipping valid already-extracted files).
+pub fn extract_nros_from_nup(
+    nup_path: impl AsRef<Path>,
+    prefix: &str,
+    out_dir: impl AsRef<Path>,
+    target_title_id: Option<u64>,
+) -> Result<usize> {
+    let nup_path = nup_path.as_ref();
+    let out_dir = out_dir.as_ref();
+    fs::create_dir_all(out_dir)
+        .with_context(|| format!("create {}", out_dir.display()))?;
+    let nup = Nup::open(nup_path)?;
+    let (pkgs, _) =
+        nup.packages_for_extract_with_title(PackageSelect::Update, true, target_title_id)?;
+    let norm_prefix = prefix.trim_matches('/').to_ascii_lowercase();
+    let mut selected: BTreeMap<String, usize> = BTreeMap::new();
+    for pkg in pkgs {
+        for (parts, file_idx) in nup.package_files(pkg, TreeKind::RomFs)? {
+            let rel = parts.join("/");
+            let rel_low = rel.to_ascii_lowercase();
+            if !rel_low.ends_with(".nro") {
+                continue;
+            }
+            if !norm_prefix.is_empty() && !rel_low.starts_with(&format!("{norm_prefix}/")) {
+                continue;
+            }
+            if let Some(fname) = parts.last() {
+                selected.insert(fname.clone(), file_idx);
+            }
+        }
+    }
+    let mut extracted = 0usize;
+    for (fname, file_idx) in &selected {
+        let rec = &nup.files[*file_idx];
+        let dest = out_dir.join(fname);
+        if let Ok(m) = fs::metadata(&dest)
+            && m.is_file()
+            && m.len() == rec.size
+        {
+            extracted += 1;
+            continue;
+        }
+        let bytes = nup.read_file_bytes(*file_idx)?;
+        fs::write(&dest, &bytes)
+            .with_context(|| format!("write NRO {}", dest.display()))?;
+        extracted += 1;
+    }
+    Ok(extracted)
 }

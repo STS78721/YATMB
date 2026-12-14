@@ -46,6 +46,7 @@ pub struct Reloc {
 
 #[derive(Debug)]
 pub struct Nso {
+    pub is_nro: bool,
     pub build_id: String,
     pub text: (u32, u32),
     pub rodata: (u32, u32),
@@ -110,28 +111,46 @@ fn zbic_decompress(src: &[u8], dec_size: usize) -> Result<Vec<u8>> {
 }
 
 impl Nso {
-    /// Fast header-only size calculation matching `Nso::load(path)?.size`.
-    pub fn image_size(path: &Path) -> Result<u64> {
+    /// Fast header-only size and build-id calculation matching `Nso::load(path)?` for both NSO0 and NRO0.
+    pub fn header_info(path: &Path) -> Result<(u64, String, bool)> {
         use std::io::Read;
         let mut f = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-        let mut hdr = [0u8; 0x70];
+        let mut hdr = [0u8; 0x80];
         f.read_exact(&mut hdr)
-            .with_context(|| format!("read NSO header {}", path.display()))?;
-        if &hdr[..4] != b"NSO0" {
-            bail!("{}: not an NSO0 file", path.display());
+            .with_context(|| format!("read NSO/NRO header {}", path.display()))?;
+        if &hdr[..4] == b"NSO0" {
+            let flags = read_u32(&hdr, 0x0C);
+            let data_mem_off = read_u32(&hdr, 0x34) as u64;
+            let data_dec_size = read_u32(&hdr, 0x38) as u64;
+            let data_comp_size = read_u32(&hdr, 0x68) as u64;
+            let bss_size = read_u32(&hdr, 0x3C) as u64;
+            let data_len = if (flags & (1 << 2)) != 0 {
+                data_dec_size
+            } else {
+                data_comp_size
+            };
+            let end = data_mem_off + data_len + bss_size;
+            let bid_slice = &hdr[0x40..0x60];
+            let bid_end = bid_slice
+                .iter()
+                .rposition(|&b| b != 0)
+                .map_or(0, |i| i + 1);
+            return Ok((((end + 0xFFF) & !0xFFF), bytes_to_hex(&bid_slice[..bid_end]), false));
         }
-        let flags = read_u32(&hdr, 0x0C);
-        let data_mem_off = read_u32(&hdr, 0x34) as u64;
-        let data_dec_size = read_u32(&hdr, 0x38) as u64;
-        let data_comp_size = read_u32(&hdr, 0x68) as u64;
-        let bss_size = read_u32(&hdr, 0x3C) as u64;
-        let data_len = if (flags & (1 << 2)) != 0 {
-            data_dec_size
-        } else {
-            data_comp_size
-        };
-        let end = data_mem_off + data_len + bss_size;
-        Ok((end + 0xFFF) & !0xFFF)
+        if &hdr[0x10..0x14] == b"NRO0" {
+            let d_off = read_u32(&hdr, 0x30) as u64;
+            let d_sz = read_u32(&hdr, 0x34) as u64;
+            let bss_size = read_u32(&hdr, 0x38) as u64;
+            let end = d_off + d_sz + bss_size;
+            let build_id = bytes_to_hex(&hdr[0x40..0x60]);
+            return Ok((((end + 0xFFF) & !0xFFF), build_id, true));
+        }
+        bail!("{}: not an NSO0 or NRO0 file", path.display());
+    }
+
+    /// Fast header-only size calculation matching `Nso::load(path)?.size`.
+    pub fn image_size(path: &Path) -> Result<u64> {
+        Ok(Self::header_info(path)?.0)
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -140,8 +159,47 @@ impl Nso {
     }
 
     pub fn from_bytes(raw: &[u8], label: &str) -> Result<Self> {
+        if raw.len() >= 0x80 && &raw[0x10..0x14] == b"NRO0" {
+            let nro_size = read_u32(raw, 0x18) as usize;
+            let t_off = read_u32(raw, 0x20);
+            let t_sz = read_u32(raw, 0x24);
+            let r_off = read_u32(raw, 0x28);
+            let r_sz = read_u32(raw, 0x2C);
+            let d_off = read_u32(raw, 0x30);
+            let d_sz = read_u32(raw, 0x34);
+            let bss_size = read_u32(raw, 0x38);
+            let build_id = bytes_to_hex(&raw[0x40..0x60]);
+            let end = d_off as usize + d_sz as usize + bss_size as usize;
+            let size = (end + 0xFFF) & !0xFFF;
+            let mut image = vec![0u8; size];
+            let copy_len = raw.len().min(nro_size).min(size);
+            image[..copy_len].copy_from_slice(&raw[..copy_len]);
+            let mut nso = Nso {
+                is_nro: true,
+                build_id,
+                text: (t_off, t_sz),
+                rodata: (r_off, r_sz),
+                data: (d_off, d_sz),
+                bss_size,
+                size,
+                image,
+                dynamic: 0,
+                bss_start: 0,
+                bss_end: 0,
+                eh_start: 0,
+                eh_end: 0,
+                module_obj: 0,
+                dyn_entries: HashMap::new(),
+                strtab: 0,
+                needed: Vec::new(),
+                syms: Vec::new(),
+                relocs: Vec::new(),
+            };
+            nso.parse_mod0(label)?;
+            return Ok(nso);
+        }
         if raw.len() < 0x100 || &raw[..4] != b"NSO0" {
-            bail!("{label}: not an NSO0 file");
+            bail!("{label}: not an NSO0 or NRO0 file");
         }
         let flags = read_u32(raw, 0x0C);
         let bid_slice = &raw[0x40..0x60];
@@ -189,6 +247,7 @@ impl Nso {
         }
 
         let mut nso = Nso {
+            is_nro: false,
             build_id,
             text,
             rodata,

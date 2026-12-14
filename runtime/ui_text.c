@@ -101,8 +101,7 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_FSR4_MODEL_DESC] = "AMD FSR 4.1.2 model selection: Auto (FP8 on RDNA 4, INT8 on RDNA 3/2, INT8 Lite on "
                                 "Steam Deck / non-AMD GPUs) or force INT8 Lite for faster handheld/iGPU inference. Restart.",
     [UI_MENU_FG_MODE] = "Frame Generation",
-    [UI_MENU_FG_MODE_DESC] = "NVIDIA Streamline DLSS-G Multi-Frame Generation (RTX 40/50) or Universal GPU Compute "
-                             "Optical-Flow Frame Generation (all Vulkan GPUs, Windows & Linux). Restart for DLSS FG.",
+    [UI_MENU_FG_MODE_DESC] = "NVIDIA Streamline DLSS-G Multi-Frame Generation (RTX 40/50), AMD Native Vulkan FSR Frame Gen (4.0/3.1), Intel XeSS-FG (DX12 Interop), or Universal GPU Optical Flow (all Vulkan GPUs). Restart for DLSS-G.",
     [UI_MENU_FG_MULT] = "Frame Gen multiplier",
     [UI_MENU_FG_MULT_DESC] = "Presented frames per rendered frame (2x = 120 FPS, 3x = 180 FPS, 4x = 240 FPS, 6x on RTX 50).",
     [UI_MENU_REFLEX] = "NVIDIA Reflex Low Latency",

@@ -14,6 +14,7 @@ on:
   push:
     tags:
       - "v*"
+      - "[0-9]*.*.*"
 
 permissions:
   contents: write
@@ -108,7 +109,7 @@ jobs:
           if-no-files-found: error
 
       - name: Attach Linux AppImage to GitHub Release (when requested or on tag push)
-        if: inputs.attach_release != '' || startsWith(github.ref, 'refs/tags/v')
+        if: inputs.attach_release != '' || startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

@@ -8,10 +8,72 @@
 use crate::formats::nvn2::{Nvn2RawShader, is_nvn2_control, parse_nvn2_control, validate_sm86_code};
 use crate::formats::totksprg::{CONTROL_SIZE, GfxStage, ProgramRecord};
 use anyhow::{Result, bail};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+pub const YAZ0_MAGIC: [u8; 4] = *b"Yaz0";
 pub const NVN_CONTROL_MAGIC_BYTES: [u8; 4] = [0x34, 0x12, 0x76, 0x98];
+
+/// Decompresses a Nintendo `Yaz0` compressed buffer (used by BotW `.sbfsha`, `.ssarc`, `.sblarc`, `.sesetlist`).
+pub fn decompress_yaz0(raw: &[u8]) -> Result<Vec<u8>> {
+    if raw.len() < 16 || raw[..4] != YAZ0_MAGIC {
+        bail!("not a Yaz0 stream");
+    }
+    let uncomp_len = u32::from_be_bytes(raw[4..8].try_into().unwrap()) as usize;
+    if uncomp_len > 512 * 1024 * 1024 {
+        bail!("Yaz0 uncompressed size too large: {uncomp_len}");
+    }
+    let mut out = Vec::with_capacity(uncomp_len);
+    let mut src = 16usize;
+    let mut mask = 0u8;
+    let mut header = 0u8;
+    while out.len() < uncomp_len && src < raw.len() {
+        if mask == 0 {
+            header = raw[src];
+            src += 1;
+            mask = 0x80;
+            if src >= raw.len() {
+                break;
+            }
+        }
+        if (header & mask) != 0 {
+            out.push(raw[src]);
+            src += 1;
+        } else {
+            if src + 1 >= raw.len() {
+                break;
+            }
+            let b1 = raw[src] as usize;
+            let b2 = raw[src + 1] as usize;
+            src += 2;
+            let dist = ((b1 & 0x0F) << 8) | b2;
+            let count = if (b1 >> 4) == 0 {
+                if src >= raw.len() {
+                    break;
+                }
+                let n = (raw[src] as usize) + 0x12;
+                src += 1;
+                n
+            } else {
+                (b1 >> 4) + 2
+            };
+            let copy_dist = dist + 1;
+            if copy_dist > out.len() {
+                bail!("Yaz0 back-reference out of bounds: dist={copy_dist} > len={}", out.len());
+            }
+            let max_copy = count.min(uncomp_len - out.len());
+            for _ in 0..max_copy {
+                let b = out[out.len() - copy_dist];
+                out.push(b);
+            }
+        }
+        mask >>= 1;
+    }
+    if out.len() != uncomp_len {
+        bail!("Yaz0 truncated output: got {} of {uncomp_len} bytes", out.len());
+    }
+    Ok(out)
+}
 
 /// A shader extracted from Nintendo native containers: either already Maxwell/NVN1 (`0x880`)
 /// or raw Switch 2 NVN2 (`0xC9`) awaiting Ampere->Maxwell lowering.
@@ -257,7 +319,8 @@ pub fn extract_bnsh_shaders(
     out
 }
 
-/// Extracts NVN1 shaders from an agl `.sharcb` (`BAHS`) package.
+/// Extracts both NVN1 (Switch 1 Maxwell `0x880`/`0x88c`) and NVN2 (Switch 2 Ampere `0xC9`)
+/// shaders from an agl `.sharcb` (`BAHS`) package.
 pub fn extract_sharcb_shaders(data: &[u8], source: &str) -> Vec<NintendoRawShader> {
     let mut out = Vec::new();
     if data.len() < 32 || &data[0..4] != b"BAHS" {
@@ -269,6 +332,7 @@ pub fn extract_sharcb_shaders(data: &[u8], source: &str) -> Vec<NintendoRawShade
     if start < 32 || start > pool || pool.saturating_add(pool_size) > data.len() {
         return out;
     }
+    // 1. Switch 1 NVN1 Maxwell records (`ctl_size == 0x880 | 0x88c`)
     for size_pat in [[0x80u8, 0x08, 0x00, 0x00], [0x8Cu8, 0x08, 0x00, 0x00]] {
         let mut at = start;
         while let Some(rel) = data[at..pool].windows(4).position(|w| w == size_pat) {
@@ -288,7 +352,7 @@ pub fn extract_sharcb_shaders(data: &[u8], source: &str) -> Vec<NintendoRawShade
                 continue;
             }
             let ctl_slice = &data[ctl_at..ctl_at + CONTROL_SIZE];
-            if ctl_slice[..4] != NVN_CONTROL_MAGIC_BYTES {
+            if ctl_slice[..4] != NVN_CONTROL_MAGIC_BYTES || is_nvn2_control(ctl_slice) {
                 continue;
             }
             let mut control = [0u8; CONTROL_SIZE];
@@ -311,6 +375,48 @@ pub fn extract_sharcb_shaders(data: &[u8], source: &str) -> Vec<NintendoRawShade
                 origin: "sharcb",
             });
         }
+    }
+
+    // 2. Switch 2 NVN2 Ampere records (`<u64 code_off, u32 ctl_size, i32 rel_ctl>` pointing to 0xC9 header)
+    let mut seen_nvn2: HashSet<(usize, usize, usize)> = HashSet::new();
+    let rec_end = pool.saturating_sub(16);
+    let mut rec = (start + 3) & !3;
+    while rec <= rec_end {
+        let ctl_size = u32::from_le_bytes(data[rec + 8..rec + 12].try_into().unwrap()) as usize;
+        if (0x68..=0x10000).contains(&ctl_size) {
+            let rel_ctl =
+                i32::from_le_bytes(data[rec + 12..rec + 16].try_into().unwrap()) as isize;
+            if let Some(ctl_at) = (rec as isize)
+                .checked_add(rel_ctl)
+                .and_then(|v| (v >= start as isize).then_some(v as usize))
+                && ctl_at.checked_add(ctl_size).is_some_and(|e| e <= pool)
+            {
+                let ctl_slice = &data[ctl_at..ctl_at + ctl_size];
+                if is_nvn2_control(ctl_slice) {
+                    let code_off =
+                        u64::from_le_bytes(data[rec..rec + 8].try_into().unwrap()) as usize;
+                    if code_off < pool_size {
+                        let avail = &data[pool + code_off..pool + pool_size];
+                        if let Some(info) = parse_nvn2_control(ctl_slice, Some(avail)) {
+                            let blob_len = info.total_code_blob_bytes as usize;
+                            if blob_len > 0
+                                && blob_len <= avail.len()
+                                && validate_sm86_code(&info, &avail[..blob_len])
+                                && seen_nvn2.insert((ctl_at, code_off, blob_len))
+                            {
+                                out.push(NintendoRawShader::Nvn2(Nvn2RawShader {
+                                    control: ctl_slice.to_vec(),
+                                    code: avail[..blob_len].to_vec(),
+                                    source: source.to_string(),
+                                    origin: "sharcb",
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rec += 4;
     }
     out
 }
@@ -392,6 +498,12 @@ fn visit_nintendo(
     }
     if data[..4] == ZSTD_MAGIC {
         if let Ok(dec) = decompress_zstd(data, dicts) {
+            visit_nintendo(&dec, source, dicts, depth + 1, out);
+        }
+        return;
+    }
+    if data[..4] == YAZ0_MAGIC {
+        if let Ok(dec) = decompress_yaz0(data) {
             visit_nintendo(&dec, source, dicts, depth + 1, out);
         }
         return;

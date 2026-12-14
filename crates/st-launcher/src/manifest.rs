@@ -87,6 +87,8 @@ pub struct FeatureFlags {
     #[serde(default)]
     pub antilag2: bool,
     #[serde(default)]
+    pub xell: bool,
+    #[serde(default)]
     pub framewarp: bool,
     #[serde(default)]
     pub fov: bool,
@@ -114,6 +116,7 @@ impl Default for FeatureFlags {
             fg_mult: false,
             reflex: false,
             antilag2: false,
+            xell: false,
             framewarp: false,
             fov: false,
             render_scale: false,
@@ -325,6 +328,7 @@ impl TitleManifest {
         map.insert("sharpness".to_owned(), "80".to_owned());
         map.insert("fg_mode".to_owned(), "off".to_owned());
         map.insert("fg_mult".to_owned(), "2x".to_owned());
+        map.insert("xell".to_owned(), "off".to_owned());
         map.insert("vk_present".to_owned(), "fifo".to_owned());
         map.insert("fps_limit".to_owned(), "60".to_owned());
         map.insert("aniso".to_owned(), "16".to_owned());

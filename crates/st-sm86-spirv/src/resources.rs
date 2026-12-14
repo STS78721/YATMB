@@ -257,7 +257,11 @@ impl ResourceMap {
         }
 
         let (geometry_version, gs_input, geometry, gs_passthrough_skip) = if let Some(gs) = &job.gs {
-            let inv = sph.map(|h| h.threads_per_input_primitive.max(1)).unwrap_or(gs.invocations);
+            let inv = if gs.version == 2 && self.uses_gs_viewport_mask {
+                16
+            } else {
+                sph.map(|h| h.threads_per_input_primitive.max(1)).unwrap_or(gs.invocations)
+            };
             let max_v = if gs.version == 2 {
                 3
             } else {

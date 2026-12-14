@@ -71,6 +71,7 @@ typedef struct Tex {
     uint64_t rb_fence;            // timeline fence whose submission recorded a copy of this image into rb_buf
     uint8_t *snap;                // a texture that fills no page: its storage bytes when the GPU write was recorded
     uint32_t wt_n;                // WriteTexels into the storage since the last upload
+    uint32_t rel_epoch;           // submit_epoch when released = 1 was set (for stale old-level cleanup on <= 6 GiB GPUs)
     struct Tex *rel_prev, *rel_next;   // while released: the list of released entries, oldest first
 } Tex;
 
@@ -705,28 +706,38 @@ static void destroy_tex(Tex *e) {
 // Dropping all of them at once when the count passed 4096 destroyed thousands of images in one frame: 333-422 ms
 // frames every 40-50 s on a GTX 1050 Ti, then the textures still in use were created and uploaded again.
 #define RELEASED_MAX 2048
+#define RELEASED_MAX_LOW_VRAM 512
 static void sweep_released(void) {
-    while (nreleased > RELEASED_MAX && rel_head) destroy_tex(rel_head);
+    const VkCtx *c = vk_ctx();
+    int cap = (c && c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+               c->device_local_mib > 0 && c->device_local_mib <= 6144)
+                  ? RELEASED_MAX_LOW_VRAM
+                  : RELEASED_MAX;
+    while (nreleased > cap && rel_head) destroy_tex(rel_head);
 }
 
-// TOTK_TEX_VRAM_PRESSURE (percent of the device-local budget, default 90; 0 = off): above it, each submit drops up to
-// PRESSURE_STEP of the oldest released entries, so a 4 GiB card does not keep RELEASED_MAX released images (each ASTC
-// one decoded to RGBA8) while the heap spills into system memory. A few per submit, for the reason above. Only entries
-// that come back intact are dropped: mirrored ones the GPU never wrote, re-uploaded from their storage. A render target
-// lives only in its image; dropping it brought the texture back empty (black flashes in a Depths boss fight, ~170
-// "left uninitialised" aliases a minute).
+// TOTK_TEX_VRAM_PRESSURE (percent of the device-local budget, default 90 on >6 GiB GPUs, 75 on <=6 GiB discrete GPUs;
+// 0 = off): above it, each submit drops up to PRESSURE_STEP of the oldest released entries, so a 4-6 GiB card does not
+// spill into WDDM system memory over PCIe across level transitions (fixes issue #29). Only entries that come back
+// intact are dropped first (mirrored non-GPU-owned); on <= 6 GiB GPUs above pressure+5%, stale old-level released
+// render targets (idle >= 240 submissions and GPU-complete) are also reclaimed.
 #define PRESSURE_STEP 32
 static int vram_pressure = -1;
 static uint64_t n_pressure_drops;
 
 static void sweep_pressure(void) {   // tex_lock held
+    const VkCtx *c = vk_ctx();
+    int low_vram = (c && c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+                    c->device_local_mib > 0 && c->device_local_mib <= 6144);
     if (vram_pressure < 0) {
         const char *s = cfg_get("TOTK_TEX_VRAM_PRESSURE");
-        vram_pressure = s && *s ? atoi(s) : 90;
-        if (vram_pressure < 0 || vram_pressure > 100) vram_pressure = 90;
-        rt_log("vk: released textures under VRAM pressure: %s%d%%", vram_pressure ? "dropped above " : "off", vram_pressure);
+        int def = low_vram ? 75 : 90;
+        vram_pressure = s && *s ? atoi(s) : def;
+        if (vram_pressure < 0 || vram_pressure > 100) vram_pressure = def;
+        rt_log("vk: released textures under VRAM pressure: %s%d%%%s", vram_pressure ? "dropped above " : "off",
+               vram_pressure, (low_vram && !(s && *s)) ? " (<= 6 GiB VRAM guard)" : "");
     }
-    if (!vram_pressure || !rel_head || submit_epoch & 7) return;   // the budget query every 8 submits
+    if (!vram_pressure || !rel_head || (submit_epoch & 7)) return;   // the budget query every 8 submits
     uint64_t used, budget;
     int exact;
     if (!vk_mem_vram(&used, &budget, &exact) || used <= budget / 100 * (uint64_t)vram_pressure) return;
@@ -737,6 +748,17 @@ static void sweep_pressure(void) {   // tex_lock held
         destroy_tex(e);
         dropped++, n_pressure_drops++;
     }
+    if (low_vram && dropped < PRESSURE_STEP && used > budget / 100 * (uint64_t)(vram_pressure + 5 <= 95 ? vram_pressure + 5 : 95)) {
+        uint64_t done = vk_sync_fence_done();
+        for (Tex *e = rel_head, *next; e && dropped < PRESSURE_STEP; e = next) {
+            next = e->rel_next;
+            if (e->gpu_dirty || e->wr_fence > done) continue;
+            if (submit_epoch - e->rel_epoch < 240) continue;
+            destroy_tex(e);
+            dropped++, n_pressure_drops++;
+        }
+    }
+    if (dropped) vk_mem_collect();
 }
 
 static int evict_vram_oom(int include_gpu_owned) {
@@ -1551,6 +1573,7 @@ void vk_texture_release(const tex_t *t) {
     Tex *e = nvn_hm_get(&by_key, &k);
     if (e && !e->released) {
         e->released = 1;
+        e->rel_epoch = submit_epoch;
         nreleased++;
         rel_append(e);
         tex_gen_bump(k.addr);

@@ -1353,6 +1353,15 @@ impl LauncherApp {
                             &[("off", "Off (Default)"), ("on", "On")],
                         );
                     }
+                    if self.manifest.features.xell {
+                        self.draw_combo_setting(
+                            ui,
+                            "set_xell",
+                            "Intel XeLL Low Latency",
+                            "xell",
+                            &[("off", "Off (Default)"), ("on", "On")],
+                        );
+                    }
                     if self.manifest.features.framewarp {
                         self.draw_combo_setting(
                             ui,
@@ -1372,23 +1381,19 @@ impl LauncherApp {
                         );
                     }
                     if self.manifest.features.frame_gen {
-                        let fg_opts: &[(&str, &str)] = if self.manifest.features.dlss && self.manifest.features.nis_mako {
+                        let fg_opts: &[(&str, &str)] = if self.manifest.features.dlss {
                             &[
                                 ("off", "Off (Default)"),
                                 ("dlss_fg", "NVIDIA DLSS FG (Streamline)"),
+                                ("fsr3_fg", "AMD FSR FG (4.0 / 3.1 Vulkan)"),
+                                ("xefg", "Intel XeSS-FG (DX12 Interop)"),
                                 ("optical_flow", "Optical Flow (GPU)"),
-                            ]
-                        } else if self.manifest.features.dlss {
-                            &[
-                                ("off", "Off (Default)"),
-                                ("dlss_fg", "NVIDIA DLSS FG"),
-                                ("optical_flow", "Optical Flow (GPU)"),
-                                ("fsr3_fg", "FSR 3 FG"),
-                                ("xefg", "XeFG"),
                             ]
                         } else {
                             &[
                                 ("off", "Off (Default)"),
+                                ("fsr3_fg", "AMD FSR FG (4.0 / 3.1 Vulkan)"),
+                                ("xefg", "Intel XeSS-FG (DX12 Interop)"),
                                 ("optical_flow", "Optical Flow (GPU)"),
                             ]
                         };

@@ -930,6 +930,33 @@ static void clear_color(VkExec *ex, const p_clear_color *c) {
     clear_attachment(ex, &a);
 }
 
+// Depth polarity tracker: records the last depth clear value per VkImage so DLSS / FSR 4 / FSR-FG / XeSS
+// dynamically detect reverse-Z (< 0.5 -> 1) vs standard-Z (>= 0.5 -> 0) instead of hardcoding polarity.
+#define DEPTH_POL_SLOTS 32
+static struct { VkImage img; float clear_d; } g_depth_pol[DEPTH_POL_SLOTS];
+static uint32_t g_depth_pol_next;
+
+void vk_exec_note_depth_clear(VkImage img, float depth) {
+    if (!img) return;
+    for (int i = 0; i < DEPTH_POL_SLOTS; i++) {
+        if (g_depth_pol[i].img == img) {
+            g_depth_pol[i].clear_d = depth;
+            return;
+        }
+    }
+    uint32_t slot = g_depth_pol_next++ % DEPTH_POL_SLOTS;
+    g_depth_pol[slot].img = img;
+    g_depth_pol[slot].clear_d = depth;
+}
+
+int vk_exec_depth_is_inverted(VkImage img) {
+    if (!img) return 1;
+    for (int i = 0; i < DEPTH_POL_SLOTS; i++) {
+        if (g_depth_pol[i].img == img) return g_depth_pol[i].clear_d < 0.5f ? 1 : 0;
+    }
+    return 1;
+}
+
 static void clear_ds(VkExec *ex, const p_clear_ds *c) {
     if (ex->render_disabled) return;
     resolve_rt(ex);
@@ -970,7 +997,10 @@ static void clear_ds(VkExec *ex, const p_clear_ds *c) {
     float d = c->depth < 0.0f ? 0.0f : c->depth > 1.0f ? 1.0f : c->depth;
     ex->pass_clear = d;
     ex->pass_cleared = 1;
-    if (asp & VK_IMAGE_ASPECT_DEPTH_BIT) vk_exec_mark_depth_cleared(t->img, t->base_layer, t->layers);
+    if (asp & VK_IMAGE_ASPECT_DEPTH_BIT) {
+        vk_exec_note_depth_clear(t->image, d);
+        vk_exec_mark_depth_cleared(t->img, t->base_layer, t->layers);
+    }
     VkClearDepthStencilValue v = {d, (uint32_t)c->stencil & 0xff};
     if (whole_target(ex, t)) {
         if (t->layers == ex->pass_layers) {
