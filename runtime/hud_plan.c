@@ -27,6 +27,12 @@ void hud_dock_offset(const HudPlan *plan, float anchor_x, float anchor_y, float 
     *dy = h->y - a->y + anchor_y * (h->h - a->h);
 }
 
+float hud_dock_anchor(float anchor, float start, float end, float len) {
+    if (end <= 0) return 0;
+    if (start >= len) return 1;
+    return anchor;
+}
+
 static float absf(float v) { return v < 0 ? -v : v; }
 
 int hud_is_area_16x9(const HudPlan *plan, HudRect r) {

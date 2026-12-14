@@ -7,8 +7,11 @@
 //    bottom-left) and the top-right pieces stay inside it. When the canvas being painted is exactly the plan's 16:9
 //    area, each child anchored to a point on an axis gets the plan's dock offset for that anchor (hud_plan.c
 //    hud_dock_offset). Children that stretch on an axis stay in the 16:9 area on it; centre-anchored ones do not move.
-//    Pieces the game hides by a render translation out of the 16:9 area (the star and medal counters on the book page:
-//    -200 units) move with their anchor too, so they stay hidden; with the 16:9 setting they show in the side margin.
+//    The game hides some pieces outside the 16:9 area, where a wide window with the 16:9 setting shows them in the
+//    margin: by a render translation (the star and medal counters on the book page, -200 units, anchor left: they move
+//    left with their anchor) or by the slot offset (the pause menu's Y prompt, anchor right, placed left of the area).
+//    A piece parked wholly outside the area on an axis docks by that side instead of its anchor (hud_dock_anchor), so
+//    it stays off the window.
 //
 // 2. Full-window movies keep their shape. The title backdrop is a movie: the MovieScreen_Title widget's Image fills its
 //    full-window canvas (anchors 0..1, zero offsets) with the brush resource MM_TitleDemo_MediaMaterial, so the 16:9
@@ -92,15 +95,25 @@ static void restore_slot(const SavedSlot *v) {
     ST8(v->slot + SLOT_AUTO_SIZE, v->auto_size);
 }
 
-// Rule 1: the children of the centred 16:9 design canvas move by their anchor's dock offset.
-static void dock_children(const HudPlan *plan, uint64_t slots, uint32_t n, float scale, SavedSlot *saved, int *count) {
+// The anchor a point-anchored slot docks by on one axis of a canvas of length len (hud_plan.c hud_dock_anchor). An
+// autosized slot's size is not known here: it counts as a point at its anchor plus offset.
+static float slot_dock_anchor(uint64_t s, int axis, float len) {
+    float anchor = (float)ldd(s + SLOT_ANCHORS + 8 * axis), start = anchor * len + ldf(s + SLOT_OFFSET + 4 * axis);
+    float size = LD8(s + SLOT_AUTO_SIZE) ? 0 : ldf(s + SLOT_OFFSET + 8 + 4 * axis);
+    start -= (float)ldd(s + SLOT_ALIGNMENT + 8 * axis) * size;
+    return hud_dock_anchor(anchor, start, start + size, len);
+}
+
+// Rule 1: the children of the centred 16:9 design canvas (w x h in its own units) move by their anchor's dock offset.
+static void dock_children(const HudPlan *plan, uint64_t slots, uint32_t n, float scale, float w, float h,
+                          SavedSlot *saved, int *count) {
     for (uint32_t i = 0; i < n && *count < MAX_CHANGED_SLOTS; i++) {
         uint64_t s = LD64(slots + i * 8ull);
         if (!s) continue;
         double ax0 = ldd(s + SLOT_ANCHORS), ay0 = ldd(s + SLOT_ANCHORS + 8);
         double ax1 = ldd(s + SLOT_ANCHORS + 16), ay1 = ldd(s + SLOT_ANCHORS + 24);
         float dx, dy;
-        hud_dock_offset(plan, (float)ax0, (float)ay0, &dx, &dy);
+        hud_dock_offset(plan, slot_dock_anchor(s, 0, w), slot_dock_anchor(s, 1, h), &dx, &dy);
         if (ax0 != ax1) dx = 0;   // stretched on this axis: it stays the width of the 16:9 area
         if (ay0 != ay1) dy = 0;
         if (dx == 0 && dy == 0) continue;
@@ -182,7 +195,7 @@ void __wrap_f_7000793340(Cpu *c) {
     SavedSlot saved[MAX_CHANGED_SLOTS];
     int count = 0;
     if (plan.full_window_hud && hud_is_area_16x9(&plan, r))
-        dock_children(&plan, slots, n, scale, saved, &count);
+        dock_children(&plan, slots, n, scale, ldf(geo), ldf(geo + 4), saved, &count);
     if (absf(r.x) < 1.5f && absf(r.y) < 1.5f && absf(r.w - ww) < 1.5f && absf(r.h - wh) < 1.5f)
         keep_movie_shape(&plan, slots, n, scale, saved, &count);
     call_real(c);

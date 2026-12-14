@@ -38,6 +38,11 @@ HudPlan hud_plan(int window_w, int window_h, int edges);
 // 0.5 centre, 1 right or bottom) to the same anchor of hud_area. Zero at the centre, at 16:9 and with the 16:9 setting.
 void hud_dock_offset(const HudPlan *plan, float anchor_x, float anchor_y, float *dx, float *dy);
 
+// The anchor fraction (0 left or top, 1 right or bottom) a piece docks by on one axis: its own, unless the game
+// parks it wholly outside the design canvas [0, len) on that axis (start and end in the canvas's units): then by
+// that side (0 before, 1 after), so a piece hidden off the 16:9 area stays off the window.
+float hud_dock_anchor(float anchor, float start, float end, float len);
+
 // r (window pixels) is the plan's 16:9 area, within a pixel: the game's centred 1280x720 design canvas.
 int hud_is_area_16x9(const HudPlan *plan, HudRect r);
 

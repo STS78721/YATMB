@@ -92,6 +92,12 @@ int main(void) {
     hud_dock_offset(&tall, 0, 1, &dx, &dy);
     CHECK(NEAR(dx, 0) && NEAR(dy, 150));
     CHECK(hud_is_area_16x9(&tall, (HudRect){0, 150, 1600, 900}));
+    // a piece parked wholly outside the design canvas docks by that side, so it stays hidden; others by their anchor
+    CHECK(NEAR(hud_dock_anchor(1, -120, -80, 1280), 0));
+    CHECK(NEAR(hud_dock_anchor(0, 1300, 1400, 1280), 1));
+    CHECK(NEAR(hud_dock_anchor(0.5f, 600, 700, 1280), 0.5f));
+    CHECK(NEAR(hud_dock_anchor(0, -10, 40, 1280), 0));
+    CHECK(NEAR(hud_dock_anchor(1, -10, 40, 1280), 1));
     for (size_t k = 0; k < sizeof ladder / sizeof *ladder; k++) {
         HudPlan off = hud_plan(ladder[k][0], ladder[k][1], 0);
         for (float a = 0; a <= 1; a += 0.5f) {
