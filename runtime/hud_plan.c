@@ -67,7 +67,9 @@ HudRect hud_place(const HudPlan *plan, const HudPiece *p, float *dx, float *dy) 
 const HudPiece hud_pieces[] = {
 // The habitat portrait hides while a dialog shows (walk clip, 2026-12-14), so "play" and "dialog" are separate layers.
     {"portrait (L + Mr. Book)", "portrait", "play", HUD_BOTTOM_LEFT, {28, 880, 162, 135}, 0},
-    {"capture frame", "capture frame", "play", HUD_TOP_RIGHT, {1685, 35, 80, 73}, 0},
+// Not a HUD piece: the habitat's capture frame (top right at 1920x1080) is world-attached. It is no UMG widget: it
+// still shows with every user widget unpainted, no Slate widget paints at its place, and its place shifts by up to
+// 90 px between shots while the scenery stays (proof/2026-12-14-hud3/README.md). The canvas hook leaves it alone.
     {"dialog band", "dialog", "dialog", HUD_BOTTOM_CENTRE, {100, 880, 1720, 170}, 0},
 // The star and medal counters show with the pause menu. On the book page the game hides them with a render translation
 // of -200 units (ui_canvas.c); in a wide window with the 16:9 setting the hidden counters show in the left margin,
