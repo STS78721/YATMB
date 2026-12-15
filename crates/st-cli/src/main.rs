@@ -4,7 +4,7 @@ mod mkw;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use st_lifter::{LiftConfig, run_lift};
 use st_romfs::{
@@ -114,6 +114,18 @@ enum Cmd {
         /// Path to expected-*.json
         #[arg(long)]
         expected: PathBuf,
+    },
+    /// Convert a runtime-captured NRO0 image into an uncompressed NSO0 binary (e.g. subsdk0)
+    NroToNso {
+        /// Input NRO0 binary path
+        #[arg(long, alias = "in")]
+        input: PathBuf,
+        /// Output NSO0 binary path
+        #[arg(long, alias = "out")]
+        output: PathBuf,
+        /// Optional expected SHA-256 hex digest to match header variant
+        #[arg(long)]
+        want_sha256: Option<String>,
     },
     /// Lift ARM64 Switch 2 NSO/NRO modules into portable C chunks (drop-in for recomp/gen.py)
     Lift {
@@ -557,6 +569,29 @@ fn run() -> Result<ExitCode> {
                 }
                 return Ok(ExitCode::FAILURE);
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::NroToNso {
+            input,
+            output,
+            want_sha256,
+        } => {
+            let nro_bytes = std::fs::read(&input)
+                .with_context(|| format!("failed to read NRO {}", input.display()))?;
+            let nso_bytes = st_romfs::nro_to_nso(&nro_bytes, want_sha256.as_deref())?;
+            if let Some(parent) = output.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&output, &nso_bytes)
+                .with_context(|| format!("failed to write NSO {}", output.display()))?;
+            use sha2::Digest;
+            let got_sha = hex::encode(sha2::Sha256::digest(&nso_bytes));
+            println!(
+                "Synthesized {} ({} bytes, sha256={})",
+                output.display(),
+                nso_bytes.len(),
+                got_sha
+            );
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Lift {

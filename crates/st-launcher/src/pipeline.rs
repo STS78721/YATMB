@@ -673,6 +673,14 @@ fn run_setup_pipeline_inner(
             nup_args.push("--title-id".to_owned());
             nup_args.push(manifest.title_id.trim().to_owned());
         }
+        if !manifest.nro_prefix.trim().is_empty() {
+            let nro_out = root.join("work").join("nro");
+            fs::create_dir_all(&nro_out)?;
+            nup_args.push("--extract-nros-to".to_owned());
+            nup_args.push(nro_out.display().to_string());
+            nup_args.push("--extract-nros-prefix".to_owned());
+            nup_args.push(manifest.nro_prefix.trim().to_owned());
+        }
         run_streaming_command(&st_recomp, &nup_args, root, &[], prog)?;
         (extract_out.join("exefs"), dump_source.to_path_buf())
     } else if dump_source.join("exefs").is_dir() && dump_source.join("romfs_packed").is_dir() {
@@ -697,9 +705,12 @@ fn run_setup_pipeline_inner(
         );
     };
 
-    // Step 2: Verify ExeFS hashes (auto-detects supported game versions via alt_expected_jsons)
+    // Step 2: Verify ExeFS hashes (auto-detects supported game versions via alt_expected_jsons).
+    // For titles whose `subsdk0` is a runtime-loaded RomFS NRO0 (e.g., Camelot's `basic.nrs` in Mario Tennis Fever),
+    // a real dump's ExeFS only contains `main`, `main.npdm`, `rtld`, `sdk` until we run the headless capture pass.
     set_stage(prog, "2/5 Verifying ExeFS SHA-256 hashes...", 0.25);
     let mut matched_expected: Option<PathBuf> = None;
+    let mut prenro_expected: Option<(PathBuf, PathBuf, Option<String>)> = None;
     let mut last_verify_err = None;
     for cand in &expected_cands {
         match run_streaming_command(
@@ -729,6 +740,64 @@ fn run_setup_pipeline_inner(
             Err(e) => {
                 last_verify_err = Some(e);
             }
+        }
+    }
+    if matched_expected.is_none()
+        && !src_exefs.join("subsdk0").is_file()
+        && src_exefs.join("main").is_file()
+        && src_exefs.join("sdk").is_file()
+        && manifest.modules.iter().any(|m| m == "subsdk0")
+    {
+        for cand in &expected_cands {
+            let Ok(raw_json) = fs::read_to_string(cand) else {
+                continue;
+            };
+            let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw_json) else {
+                continue;
+            };
+            let want_sub_sha = val
+                .get_mut("exefs_sha256")
+                .and_then(|m| m.as_object_mut())
+                .and_then(|obj| obj.remove("subsdk0"))
+                .and_then(|v| v.as_str().map(str::to_owned));
+            let Some(want_sha) = want_sub_sha else {
+                continue;
+            };
+            if let Some(obj) = val.as_object_mut() {
+                obj.remove("wraps");
+            }
+            let tmp_exp = root.join("work").join("expected-prenro.json");
+            let _ = fs::create_dir_all(root.join("work"));
+            if fs::write(&tmp_exp, serde_json::to_string_pretty(&val)?).is_err() {
+                continue;
+            }
+            if run_streaming_command(
+                &st_recomp,
+                &[
+                    "verify-exefs".to_owned(),
+                    "--exefs".to_owned(),
+                    src_exefs.display().to_string(),
+                    "--expected".to_owned(),
+                    tmp_exp.display().to_string(),
+                ],
+                root,
+                &[],
+                prog,
+            )
+            .is_ok()
+            {
+                push_log(
+                    prog,
+                    format!(
+                        "Base ExeFS verified against {} (subsdk0 will be synthesized automatically from RomFS runtime NRO).",
+                        cand.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                );
+                matched_expected = Some(cand.clone());
+                prenro_expected = Some((cand.clone(), tmp_exp, Some(want_sha)));
+                break;
+            }
+            let _ = fs::remove_file(&tmp_exp);
         }
     }
     let expected = match matched_expected {
@@ -893,21 +962,255 @@ fn run_setup_pipeline_inner(
         );
         src_romfs.clone()
     } else {
-        set_stage(prog, "3/5 Packing RomFS image...", 0.42);
+        set_stage(
+            prog,
+            "3/5 Indexing loose RomFS folder directly in-place (zero disk duplication)...",
+            0.42,
+        );
+        push_log(
+            prog,
+            format!(
+                "Direct in-place loose RomFS ready (TOTKRFS3, zero copy): {}",
+                src_romfs.display()
+            ),
+        );
+        src_romfs.clone()
+    };
+
+    // Automatic Pure-Rust runtime NRO0 -> subsdk0 capture pass when the dump's ExeFS omits subsdk0
+    // (e.g., Camelot titles like Mario Tennis Fever whose `basic.nrs` NRO0 lives inside RomFS archive `42`).
+    if let Some((full_expected, tmp_prenro_exp, want_sub_sha)) = prenro_expected {
+        set_stage(
+            prog,
+            "3.5/5 Capturing runtime NRO0 from RomFS to synthesize subsdk0...",
+            0.50,
+        );
+        let pre_mods: Vec<String> = manifest
+            .modules
+            .iter()
+            .filter(|m| m.as_str() != "subsdk0")
+            .cloned()
+            .collect();
+        let pre_gen = root
+            .join("work")
+            .join("generated")
+            .join(format!("{}-prenro", manifest.id));
+        let pre_build = root
+            .join("work")
+            .join("build")
+            .join(format!("{}-prenro", manifest.id));
+        let _ = fs::remove_dir_all(&pre_gen);
+        let _ = fs::remove_dir_all(&pre_build);
+        fs::create_dir_all(&pre_gen)?;
+        fs::create_dir_all(&pre_build)?;
+
+        let mut pre_lift = vec![
+            "lift".to_owned(),
+            "--exefs".to_owned(),
+            exefs_dir.display().to_string(),
+            "--out".to_owned(),
+            pre_gen.display().to_string(),
+            "--modules".to_owned(),
+            pre_mods.join(","),
+        ];
+        if !manifest.patches_file.trim().is_empty() {
+            let patches = bundle_dir.join(&manifest.patches_file);
+            if patches.is_file() {
+                pre_lift.push("--patches".to_owned());
+                pre_lift.push(patches.display().to_string());
+            }
+        }
+        run_streaming_command(&st_recomp, &pre_lift, root, &[], prog)?;
+
+        let ninja_pre = if cfg!(windows) {
+            bundle_dir.join("bin").join("ninja.exe")
+        } else {
+            bundle_dir.join("bin").join("ninja")
+        };
+        let pre_build_args = vec![
+            "build".to_owned(),
+            "--gen-dir".to_owned(),
+            pre_gen.display().to_string(),
+            "--out".to_owned(),
+            pre_build.display().to_string(),
+            "--exefs".to_owned(),
+            exefs_dir.display().to_string(),
+            "--romfs".to_owned(),
+            effective_romfs.display().to_string(),
+            "--profile".to_owned(),
+            root.join("profile").display().to_string(),
+            "--expected".to_owned(),
+            tmp_prenro_exp.display().to_string(),
+            "--runtime".to_owned(),
+            bundle_dir.join("runtime").display().to_string(),
+            "--runtime-lib".to_owned(),
+            bundle_dir.join(&manifest.runtime_lib).display().to_string(),
+            "--toolchain".to_owned(),
+            bundle_dir.join("llvm").display().to_string(),
+            "--deps".to_owned(),
+            bundle_dir.join("runtime").join("deps").display().to_string(),
+            "--bin".to_owned(),
+            bundle_dir.join("bin").display().to_string(),
+            "--ninja".to_owned(),
+            ninja_pre.display().to_string(),
+            "--modules".to_owned(),
+            pre_mods.join(","),
+            "--port-version".to_owned(),
+            manifest.port_version.clone(),
+        ];
+        run_streaming_command(&st_recomp, &pre_build_args, root, &[], prog)?;
+
+        let pre_exe = pre_build.join(manifest.platform_exe_name());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&pre_exe, fs::Permissions::from_mode(0o755));
+        }
+        let tmp_nro = pre_build.join("captured_runtime.nro");
+        let _ = fs::remove_file(&tmp_nro);
+        let capture_env = [
+            ("TOTK_GPU", "null".to_owned()),
+            ("NS2_DUMP_NRO", tmp_nro.display().to_string()),
+            ("SDL_VIDEODRIVER", "dummy".to_owned()),
+            ("SDL_AUDIODRIVER", "dummy".to_owned()),
+        ];
+        let _ = run_streaming_command_watched(
+            &pre_exe,
+            &["--seconds".to_owned(), "15".to_owned()],
+            &pre_build,
+            &capture_env,
+            prog,
+            30,
+        );
+        if !tmp_nro.is_file() {
+            let _ = fs::remove_dir_all(&pre_gen);
+            let _ = fs::remove_dir_all(&pre_build);
+            let _ = fs::remove_file(&tmp_prenro_exp);
+            bail!(
+                "Headless NRO capture pass did not produce {}. Ensure RomFS is intact and matches {}.",
+                tmp_nro.display(),
+                manifest.display_name
+            );
+        }
+
+        let dst_subsdk0 = exefs_dir.join("subsdk0");
+        let mut nro_conv_args = vec![
+            "nro-to-nso".to_owned(),
+            "--input".to_owned(),
+            tmp_nro.display().to_string(),
+            "--output".to_owned(),
+            dst_subsdk0.display().to_string(),
+        ];
+        if let Some(ref want) = want_sub_sha {
+            nro_conv_args.push("--want-sha256".to_owned());
+            nro_conv_args.push(want.clone());
+        }
+        run_streaming_command(&st_recomp, &nro_conv_args, root, &[], prog)?;
+
+        // Verify full ExeFS (including synthesized subsdk0) against the authoritative manifest
         run_streaming_command(
             &st_recomp,
             &[
-                "pack-romfs".to_owned(),
-                "--dir".to_owned(),
-                src_romfs.display().to_string(),
-                "--out".to_owned(),
-                romfs_packed.display().to_string(),
+                "verify-exefs".to_owned(),
+                "--exefs".to_owned(),
+                exefs_dir.display().to_string(),
+                "--expected".to_owned(),
+                full_expected.display().to_string(),
             ],
             root,
             &[],
             prog,
         )?;
-        romfs_packed.clone()
+
+        let _ = fs::remove_dir_all(&pre_gen);
+        let _ = fs::remove_dir_all(&pre_build);
+        let _ = fs::remove_file(&tmp_prenro_exp);
+    }
+
+    // Prepare dynamic .nro modules if the title manifest specifies `nro_prefix`
+    let nro_dir = root.join("work").join("nro");
+    let has_nro_prefix = !manifest.nro_prefix.trim().is_empty();
+    let use_nro_dir = if has_nro_prefix {
+        fs::create_dir_all(&nro_dir)?;
+        let count_nros = |dir: &Path| -> usize {
+            fs::read_dir(dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| {
+                    e.path()
+                        .extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|x| x.eq_ignore_ascii_case("nro"))
+                })
+                .count()
+        };
+        if count_nros(&nro_dir) == 0 {
+            // Try loose RomFS/<nro_prefix>, dump_source/nro, or re-extracting from direct .nup (e.g. relink)
+            let mut copied = 0usize;
+            for cand in [
+                src_romfs.join(manifest.nro_prefix.trim()),
+                dump_source.join("romfs").join(manifest.nro_prefix.trim()),
+                dump_source.join("nro"),
+            ] {
+                if cand.is_dir() {
+                    if let Ok(entries) = fs::read_dir(&cand) {
+                        for entry in entries.flatten() {
+                            let p = entry.path();
+                            if p.is_file()
+                                && p.extension()
+                                    .and_then(|x| x.to_str())
+                                    .is_some_and(|x| x.eq_ignore_ascii_case("nro"))
+                            {
+                                let dst = nro_dir.join(entry.file_name());
+                                fs::copy(&p, &dst)?;
+                                copied += 1;
+                            }
+                        }
+                    }
+                    if copied > 0 {
+                        push_log(prog, format!("Staged {copied} dynamic .nro modules from {}", cand.display()));
+                        break;
+                    }
+                }
+            }
+            if copied == 0 && src_is_nup {
+                let tmp_out = root.join("work").join("nup-extracted");
+                fs::create_dir_all(&tmp_out)?;
+                let mut nro_args = vec![
+                    "extract-nup".to_owned(),
+                    src_romfs.display().to_string(),
+                    "--out".to_owned(),
+                    tmp_out.display().to_string(),
+                    "--only".to_owned(),
+                    "exefs".to_owned(),
+                    "--overlay-update".to_owned(),
+                    "--extract-nros-to".to_owned(),
+                    nro_dir.display().to_string(),
+                    "--extract-nros-prefix".to_owned(),
+                    manifest.nro_prefix.trim().to_owned(),
+                ];
+                if !manifest.title_id.trim().is_empty() {
+                    nro_args.push("--title-id".to_owned());
+                    nro_args.push(manifest.title_id.trim().to_owned());
+                }
+                run_streaming_command(&st_recomp, &nro_args, root, &[], prog)?;
+            }
+        }
+        let n = count_nros(&nro_dir);
+        if n == 0 {
+            bail!(
+                "No dynamic .nro modules found for prefix `{}` (checked {} and {})",
+                manifest.nro_prefix,
+                nro_dir.display(),
+                src_romfs.display()
+            );
+        }
+        push_log(prog, format!("Using {n} dynamic .nro modules from {}", nro_dir.display()));
+        true
+    } else {
+        false
     };
 
     // Step 4: Lift ARM64 -> C
@@ -926,6 +1229,10 @@ fn run_setup_pipeline_inner(
         "--modules".to_owned(),
         manifest.modules.join(","),
     ];
+    if use_nro_dir {
+        lift_args.push("--nro-dir".to_owned());
+        lift_args.push(nro_dir.display().to_string());
+    }
     if !manifest.patches_file.trim().is_empty() {
         let patches = bundle_dir.join(&manifest.patches_file);
         if patches.is_file() {
@@ -1032,6 +1339,27 @@ fn run_setup_pipeline_inner(
                     use std::os::unix::fs::PermissionsExt;
                     let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
                 }
+            }
+        }
+    }
+    // Stage any direct-NUP TOTKRFS2 AOC indexes (e.g. Switch 2 Upgrade Pack aoc-1/aoc-index.bin) into root
+    if let Ok(entries) = fs::read_dir(&build_out) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !name_str.starts_with("aoc-") || !entry.path().is_dir() {
+                continue;
+            }
+            let src_idx = entry.path().join("aoc-index.bin");
+            if !src_idx.is_file() {
+                continue;
+            }
+            let dst_dir = root.join(&name);
+            let _ = fs::create_dir_all(&dst_dir);
+            let _ = fs::copy(&src_idx, dst_dir.join("aoc-index.bin"));
+            let src_img = entry.path().join("romfs.bin");
+            if src_img.is_file() {
+                let _ = fs::copy(&src_img, dst_dir.join("romfs.bin"));
             }
         }
     }
@@ -1271,8 +1599,8 @@ fn run_prewarm_inner(
             args.push("--exefs".to_owned());
             args.push(exefs.display().to_string());
         }
-        // Outer launcher watchdog slightly above inner batch timeout
-        let outer_watchdog = sh.batch_timeout_secs.saturating_add(60).max(120);
+        // Outer launcher watchdog well above inner batch timeout; reset continuously by batch & pack progress
+        let outer_watchdog = sh.batch_timeout_secs.saturating_add(120).max(300);
         run_streaming_command_watched(&st_recomp, &args, root, &[], prog, outer_watchdog)?;
         return Ok(());
     }

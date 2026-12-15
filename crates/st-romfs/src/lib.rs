@@ -15,7 +15,8 @@ pub use index::{
     write_romfs_index_from_nup, write_romfs_placeholder,
 };
 pub use manifest::{
-    ExefsVerifyReport, ExpectedManifest, FileVerifyEntry, FileVerifyStatus, verify_exefs,
+    ExefsVerifyReport, ExpectedManifest, FileVerifyEntry, FileVerifyStatus, nro_to_nso,
+    verify_exefs,
 };
 pub use nup::{
     AocPackStats, BASE_TITLE_ID_MASK, CODEC_RAW, CODEC_ZSTD, ExtractOnly, ExtractOptions,

@@ -1,5 +1,20 @@
 # Changelog
 
+## SteelTemple YATMB 0.6.2 — Fast Incremental Per-Batch Shader Prewarm Packing & Zero-Timeout Watchdog
+
+Resolves the `PREWARM SHADERS` step 10/10 timeout and massive loose-file buildup reported in [#41](https://github.com/STS78721/YATMB/issues/41).
+
+### Fixes & Improvements
+
+- **Incremental Per-Batch Shader Prewarm Packing (`#41`):**
+  - `st-recomp prewarm-shaders` now folds each completed batch's loose `.spv`, `.res.json`, `.use`, and `in/*.in` files immediately into a lightweight temporary batch archive (`.batch-XXXX.pack`) and deletes the loose files before starting the next batch — cutting peak loose files on disk by ~20× (from ~314,000 down to ≤16,000) so Windows NTFS and antivirus scanners never stall late batches.
+  - Final `shader-cache.pack` assembly merges all temporary batch packs in a single sequential pass while streaming live entry progress to the launcher and automatically deleting temporary batch packs on completion.
+- **O(1) Prewarm Watchdog & Tuned UE5 Batch Sizing (`#41`):**
+  - Replaced the 2-second recursive directory file walk (`count_files_recursive`) during prewarm with an O(1) directory timestamp check, preventing filesystem scan stalls.
+  - Tuned YATMB's prewarm defaults to `batch_size = 4000`, `idle_timeout_secs = 90`, `batch_timeout_secs = 600` (with continuous progress resets during packing) so prewarming completes reliably without false watchdog timeouts.
+
+---
+
 ## SteelTemple YATMB 0.6.1 — Pascal / GTX 10-Series CTA Register Guard, Resilient GPU Picker, Compute Breadcrumbs & Delta Shader User-Pack
 
 Targeted stability, compatibility, and storage patch resolving Pascal/GTX 10-series compute hangs, hybrid-GPU `gpu_name` vs `gpu_index` startup mismatches, and loose runtime shader-cache clutter alongside `shader-cache.pack`.

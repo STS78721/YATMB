@@ -427,10 +427,7 @@ pub fn run_monitored_command(
     let idle_ms = idle_timeout.map(|d| d.as_millis() as u64).filter(|&v| v > 0);
     let hard_ms = hard_timeout.map(|d| d.as_millis() as u64).filter(|&v| v > 0);
     let mut last_cache_check_ms = 0u64;
-    let mut last_cache_files = watch_dir
-        .filter(|d| d.is_dir())
-        .map(count_files_recursive)
-        .unwrap_or(0);
+    let mut last_cache_mtime = watch_dir.and_then(dir_latest_mtime);
 
     let mut tripped: Option<WatchdogTrip> = None;
     let mut exit_code: Option<i32> = None;
@@ -443,17 +440,16 @@ pub fn run_monitored_command(
 
         let now_ms = start.elapsed().as_millis() as u64;
 
-        // Every 2 seconds, also check if `shader-cache/` grew (counts as real forward progress).
+        // Every 2 seconds, check O(1) directory mtime on `shader-cache/` and `shader-cache/in/`
+        // (avoids walking hundreds of thousands of loose files on Windows NTFS).
         if let Some(dir) = watch_dir
             && now_ms.saturating_sub(last_cache_check_ms) >= 2000
         {
             last_cache_check_ms = now_ms;
-            if dir.is_dir() {
-                let cur_files = count_files_recursive(dir);
-                if cur_files > last_cache_files {
-                    last_cache_files = cur_files;
-                    last_activity_ms.store(now_ms, Ordering::Relaxed);
-                }
+            let cur_mtime = dir_latest_mtime(dir);
+            if cur_mtime.is_some() && cur_mtime != last_cache_mtime {
+                last_cache_mtime = cur_mtime;
+                last_activity_ms.store(now_ms, Ordering::Relaxed);
             }
         }
 
@@ -650,6 +646,23 @@ pub fn run_prewarm(scanned: &[LoweredShader], opts: &PrewarmOptions) -> Result<P
             }
         }
 
+        // Fold this batch's loose files into a lightweight `.batch-XXXX.pack` immediately so
+        // `shader-cache/` never accumulates hundreds of thousands of loose files on NTFS/Defender.
+        if chunks.len() > 1 && cache_dir.is_dir() {
+            let batch_pack = cache_dir.join(format!(".batch-{bi:04}.pack"));
+            if let Ok(folded) = pack_loose_into_batch_pack(&cache_dir, &batch_pack)
+                && folded > 0
+                && opts.verbose_progress
+            {
+                eprintln!(
+                    "  [batch {}/{}] folded {} loose shader files into temporary batch pack",
+                    bi + 1,
+                    chunks.len(),
+                    folded
+                );
+            }
+        }
+
         if let Some(trip) = outcome.tripped {
             let msg = trip.message.clone();
             watchdog_trips.push(trip);
@@ -745,6 +758,19 @@ pub fn run_prewarm(scanned: &[LoweredShader], opts: &PrewarmOptions) -> Result<P
         stdout_lines: all_stdout,
         stderr_lines: all_stderr,
     })
+}
+
+fn dir_latest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    let m0 = fs::metadata(dir).ok().and_then(|m| m.modified().ok());
+    let m1 = fs::metadata(dir.join("in"))
+        .ok()
+        .and_then(|m| m.modified().ok());
+    match (m0, m1) {
+        (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 fn count_files_recursive(dir: &Path) -> usize {
@@ -865,20 +891,12 @@ fn valid_pack_payload(kind: u32, data: &[u8]) -> bool {
     }
 }
 
-/// Folds loose shader-cache files (`<key>.spv`, `<key>.res.json`, `<key>.use`, `in/<key>.in`)
-/// into a single `TKSPACK1` binary archive (`<cache_dir>/shader-cache.pack`) matching
-/// `runtime/gfx_shader.c` byte-for-byte, merging any existing pack entries, and optionally
-/// deleting the folded loose files.
-pub fn pack_shader_cache(cache_dir: &Path, keep_loose: bool) -> Result<PackShaderCacheReport> {
-    let t0 = Instant::now();
-    if !cache_dir.is_dir() {
-        bail!("shader-cache directory does not exist: {}", cache_dir.display());
-    }
-    let pack_path = cache_dir.join(SHADER_PACK_FILE);
-    let user_pack_path = cache_dir.join(SHADER_USER_PACK_FILE);
-    let existing = read_existing_shader_pack(&pack_path);
-    let user_existing = read_existing_shader_pack(&user_pack_path);
-
+/// Folds only the loose shader files currently sitting in `cache_dir` (`.spv`, `.res.json`,
+/// `.use`, `in/*.in`) into a standalone temporary `TKSPACK1` file (`batch_pack_path`) and deletes
+/// the folded loose files immediately. This keeps per-batch disk I/O O(batch_size) instead of
+/// rewriting a multi-GB `shader-cache.pack` after every batch while preventing 100k–300k loose
+/// files from piling up on NTFS.
+fn pack_loose_into_batch_pack(cache_dir: &Path, batch_pack_path: &Path) -> Result<usize> {
     let mut loose: BTreeMap<(u32, [u8; 32]), PathBuf> = BTreeMap::new();
     for (dir, in_sub) in [(cache_dir.to_path_buf(), false), (cache_dir.join("in"), true)] {
         if let Ok(rd) = fs::read_dir(&dir) {
@@ -894,8 +912,127 @@ pub fn pack_shader_cache(cache_dir: &Path, keep_loose: bool) -> Result<PackShade
             }
         }
     }
+    if loose.is_empty() {
+        return Ok(0);
+    }
 
-    if loose.is_empty() && user_existing.is_empty() {
+    let tmp_path = batch_pack_path.with_extension("pack.tmp");
+    let header_and_index_len = 16u64 + 48u64 * (loose.len() as u64);
+    let mut written_loose: Vec<PathBuf> = Vec::with_capacity(loose.len());
+    let mut index_entries: Vec<[u8; 48]> = Vec::with_capacity(loose.len());
+    let mut cur_offset = header_and_index_len;
+
+    {
+        let out_file = File::create(&tmp_path)
+            .with_context(|| format!("create {}", tmp_path.display()))?;
+        let mut writer = BufWriter::with_capacity(4 << 20, out_file);
+        writer.write_all(&vec![0u8; header_and_index_len as usize])?;
+        for (key, p) in &loose {
+            let Ok(bytes) = fs::read(p) else {
+                continue;
+            };
+            if !valid_pack_payload(key.0, &bytes) {
+                continue;
+            }
+            let Ok(len_u32) = u32::try_from(bytes.len()) else {
+                continue;
+            };
+            writer.write_all(&bytes)?;
+            let mut ent = [0u8; 48];
+            ent[0..32].copy_from_slice(&key.1);
+            ent[32..36].copy_from_slice(&key.0.to_le_bytes());
+            ent[36..40].copy_from_slice(&len_u32.to_le_bytes());
+            ent[40..48].copy_from_slice(&cur_offset.to_le_bytes());
+            index_entries.push(ent);
+            written_loose.push(p.clone());
+            cur_offset += bytes.len() as u64;
+        }
+        writer.flush()?;
+        let mut raw_file = writer.into_inner()?;
+        raw_file.seek(SeekFrom::Start(0))?;
+        let mut head = [0u8; 16];
+        head[0..8].copy_from_slice(SHADER_PACK_MAGIC);
+        head[8..12].copy_from_slice(&(index_entries.len() as u32).to_le_bytes());
+        raw_file.write_all(&head)?;
+        for ent in &index_entries {
+            raw_file.write_all(ent)?;
+        }
+        raw_file.sync_all()?;
+    }
+
+    if let Err(first_err) = fs::rename(&tmp_path, batch_pack_path) {
+        if batch_pack_path.exists() {
+            let _ = fs::remove_file(batch_pack_path);
+            fs::rename(&tmp_path, batch_pack_path).with_context(|| {
+                format!(
+                    "replace {} with {} (initial error: {first_err})",
+                    batch_pack_path.display(),
+                    tmp_path.display()
+                )
+            })?;
+        } else {
+            return Err(first_err.into());
+        }
+    }
+
+    for p in &written_loose {
+        let _ = fs::remove_file(p);
+    }
+    Ok(written_loose.len())
+}
+
+/// Folds loose shader-cache files (`<key>.spv`, `<key>.res.json`, `<key>.use`, `in/<key>.in`)
+/// plus any per-batch `.batch-*.pack` temp packs into a single `TKSPACK1` binary archive
+/// (`<cache_dir>/shader-cache.pack`) matching `runtime/gfx_shader.c` byte-for-byte, merging any
+/// existing pack entries, streaming progress to stderr, and optionally deleting folded files.
+pub fn pack_shader_cache(cache_dir: &Path, keep_loose: bool) -> Result<PackShaderCacheReport> {
+    let t0 = Instant::now();
+    if !cache_dir.is_dir() {
+        bail!("shader-cache directory does not exist: {}", cache_dir.display());
+    }
+    let pack_path = cache_dir.join(SHADER_PACK_FILE);
+    let user_pack_path = cache_dir.join(SHADER_USER_PACK_FILE);
+    let existing = read_existing_shader_pack(&pack_path);
+    let user_existing = read_existing_shader_pack(&user_pack_path);
+
+    let mut batch_pack_paths: Vec<PathBuf> = Vec::new();
+    let mut loose: BTreeMap<(u32, [u8; 32]), PathBuf> = BTreeMap::new();
+    for (dir, in_sub) in [(cache_dir.to_path_buf(), false), (cache_dir.join("in"), true)] {
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                if !ent.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                if let Some(name) = ent.file_name().to_str() {
+                    if !in_sub && name.starts_with(".batch-") && name.ends_with(".pack") {
+                        batch_pack_paths.push(ent.path());
+                        continue;
+                    }
+                    if let Some(key) = parse_loose_shader_entry(name, in_sub) {
+                        loose.insert(key, ent.path());
+                    }
+                }
+            }
+        }
+    }
+    batch_pack_paths.sort();
+
+    let mut batch_indexes: Vec<(PathBuf, BTreeMap<(u32, [u8; 32]), (u64, u32)>)> = Vec::new();
+    let mut batch_entry_map: HashMap<(u32, [u8; 32]), (usize, u64, u32)> = HashMap::new();
+    let mut batch_total_folded = 0usize;
+    for bp in &batch_pack_paths {
+        let idx = read_existing_shader_pack(bp);
+        if !idx.is_empty() {
+            let b_i = batch_indexes.len();
+            batch_total_folded += idx.len();
+            for (&k, &(off, len)) in &idx {
+                batch_entry_map.insert(k, (b_i, off, len));
+            }
+            batch_indexes.push((bp.clone(), idx));
+        }
+    }
+
+    if loose.is_empty() && user_existing.is_empty() && batch_entry_map.is_empty() {
         let pack_bytes = fs::metadata(&pack_path).map(|m| m.len()).unwrap_or(0);
         return Ok(PackShaderCacheReport {
             pack_path,
@@ -907,17 +1044,29 @@ pub fn pack_shader_cache(cache_dir: &Path, keep_loose: bool) -> Result<PackShade
         });
     }
 
-    let mut all_keys: Vec<(u32, [u8; 32])> = Vec::with_capacity(existing.len() + user_existing.len() + loose.len());
+    let mut all_keys: Vec<(u32, [u8; 32])> = Vec::with_capacity(
+        existing.len() + user_existing.len() + batch_entry_map.len() + loose.len(),
+    );
     all_keys.extend(existing.keys().copied());
     all_keys.extend(user_existing.keys().copied());
+    all_keys.extend(batch_entry_map.keys().copied());
     all_keys.extend(loose.keys().copied());
     all_keys.sort_unstable();
     all_keys.dedup();
 
+    let total_keys = all_keys.len();
+    eprintln!(
+        "Packing shader-cache.pack: merging {} entries ({} loose, {} batch packs)...",
+        total_keys,
+        loose.len(),
+        batch_indexes.len()
+    );
+    let _ = std::io::stderr().flush();
+
     let tmp_path = cache_dir.join(format!("{SHADER_PACK_FILE}.tmp"));
-    let header_and_index_len = 16u64 + 48u64 * (all_keys.len() as u64);
+    let header_and_index_len = 16u64 + 48u64 * (total_keys as u64);
     let mut written_loose: Vec<PathBuf> = Vec::with_capacity(loose.len());
-    let mut index_entries: Vec<[u8; 48]> = Vec::with_capacity(all_keys.len());
+    let mut index_entries: Vec<[u8; 48]> = Vec::with_capacity(total_keys);
     let mut skipped_invalid = 0usize;
     let mut cur_offset = header_and_index_len;
 
@@ -932,13 +1081,21 @@ pub fn pack_shader_cache(cache_dir: &Path, keep_loose: bool) -> Result<PackShade
         } else {
             None
         };
+        let mut batch_files: Vec<Option<File>> = batch_indexes
+            .iter()
+            .map(|(p, _)| File::open(p).ok())
+            .collect();
         let out_file = File::create(&tmp_path)
             .with_context(|| format!("create {}", tmp_path.display()))?;
         let mut writer = BufWriter::with_capacity(4 << 20, out_file);
         // Reserve header + index table space
         writer.write_all(&vec![0u8; header_and_index_len as usize])?;
 
-        for key in &all_keys {
+        for (ki, key) in all_keys.iter().enumerate() {
+            if ki > 0 && ki % 20_000 == 0 {
+                eprintln!("Packing shader-cache.pack: {ki}/{total_keys} entries...");
+                let _ = std::io::stderr().flush();
+            }
             let mut payload: Option<Vec<u8>> = None;
             if let Some(p) = loose.get(key)
                 && let Ok(bytes) = fs::read(p)
@@ -946,6 +1103,16 @@ pub fn pack_shader_cache(cache_dir: &Path, keep_loose: bool) -> Result<PackShade
             {
                 written_loose.push(p.clone());
                 payload = Some(bytes);
+            }
+            if payload.is_none()
+                && let Some(&(b_i, off, len)) = batch_entry_map.get(key)
+                && let Some(ref mut bf) = batch_files[b_i]
+                && bf.seek(SeekFrom::Start(off)).is_ok()
+            {
+                let mut buf = vec![0u8; len as usize];
+                if bf.read_exact(&mut buf).is_ok() && valid_pack_payload(key.0, &buf) {
+                    payload = Some(buf);
+                }
             }
             if payload.is_none()
                 && let Some(&(off, len)) = user_existing.get(key)
@@ -998,7 +1165,7 @@ pub fn pack_shader_cache(cache_dir: &Path, keep_loose: bool) -> Result<PackShade
         raw_file.sync_all()?;
     }
 
-    // Old pack handle is now closed — atomic replace on Windows & Unix.
+    // Old pack & batch handles are now closed — atomic replace on Windows & Unix.
     if let Err(first_err) = fs::rename(&tmp_path, &pack_path) {
         if pack_path.exists() {
             let _ = fs::remove_file(&pack_path);
@@ -1020,6 +1187,9 @@ pub fn pack_shader_cache(cache_dir: &Path, keep_loose: bool) -> Result<PackShade
         for p in &written_loose {
             let _ = fs::remove_file(p);
         }
+        for bp in &batch_pack_paths {
+            let _ = fs::remove_file(bp);
+        }
         let _ = fs::remove_file(&user_pack_path);
         let _ = fs::remove_dir(cache_dir.join("in"));
     }
@@ -1027,7 +1197,7 @@ pub fn pack_shader_cache(cache_dir: &Path, keep_loose: bool) -> Result<PackShade
     Ok(PackShaderCacheReport {
         pack_path,
         total_entries: index_entries.len(),
-        folded_loose_files: written_loose.len(),
+        folded_loose_files: written_loose.len() + batch_total_folded,
         skipped_invalid,
         pack_bytes: cur_offset,
         elapsed_ms: t0.elapsed().as_millis() as u64,
