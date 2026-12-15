@@ -337,7 +337,10 @@ PlatFiber *plat_fiber_new(size_t stack, void (*fn)(void *arg), void *arg) {
     mprotect(m, 4096, PROT_NONE);
     f->stack = m, f->size = stack;
     uint64_t *top = (uint64_t *)(((uintptr_t)m + stack) & ~(uintptr_t)15);
-    uint64_t *sp = top - 10;   // fpu state (2 words), r15, r14, r13, r12, rbx, rbp, return address, padding
+    // x86-64 SysV ABI: plat_fiber_swap pops 9 qwords (fpu+mxcsr, 6 GPRs, ret -> plat_fiber_entry),
+    // so `top - 11` leaves %rsp = top - 16 (% 16 == 0) before `callq *%r12`, entering fn(arg) with
+    // %rsp % 16 == 8 as required for 16-byte aligned SSE/AVX stack spills (movaps/vmovaps).
+    uint64_t *sp = top - 11;   // fpu state (2 words), r15..rbp (6), return address (1), 16B sentinel (2)
     sp[0] = 0x037f;            // x87 control word: the default
     sp[1] = 0x1f80;            // MXCSR: the default
     sp[2] = sp[3] = 0;         // r15, r14
@@ -345,7 +348,7 @@ PlatFiber *plat_fiber_new(size_t stack, void (*fn)(void *arg), void *arg) {
     sp[5] = (uint64_t)(uintptr_t)fn;    // r12
     sp[6] = sp[7] = 0;         // rbx, rbp
     sp[8] = (uint64_t)(uintptr_t)plat_fiber_entry;
-    sp[9] = 0;
+    sp[9] = sp[10] = 0;
     f->sp = sp;
     return f;
 }
