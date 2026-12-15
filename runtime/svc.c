@@ -21,6 +21,7 @@
 static uint64_t g_svcs;
 void (*volatile svc_test_exit_hook)(unsigned code);
 __attribute__((weak)) void vk_diag_report(void) {}
+__attribute__((weak)) void gfx_shader_fold_user_pack(void) {}
 
 RtStats rt_stats(void) {
     return (RtStats){__atomic_load_n(&g_svcs, __ATOMIC_RELAXED), kern_threads_created(), hostfn_calls()};
@@ -201,7 +202,7 @@ static void svc_body(Cpu *c, uint32_t imm, uint64_t pc) {
         uint32_t result = 0;
         if (x[1] && x[2] >= 4 && readable(x[1], 4)) memcpy(&result, (const void *)(uintptr_t)x[1], 4);
         char at[160];
-        rt_log("guest Break reason %#llx result %#x at %s", (unsigned long long)x[0], result,
+        rt_log("guest Break (svc #0x26) reason %#llx result %#x at %s", (unsigned long long)x[0], result,
                ldr_describe(pc, at, sizeof at));
         if (x[0] & 0x80000000ull) {
             x[0] = R_OK;
@@ -209,7 +210,15 @@ static void svc_body(Cpu *c, uint32_t imm, uint64_t pc) {
         }
         vk_diag_report();
         kern_dump_threads();
-        svc_fatal(c, imm, pc, "Break (the SDK aborted)");
+        fflush(stdout);
+        rt_logf("FATAL: guest Break (svc #0x26) at %s: reason %#llx result %#x (the guest SDK aborted)\n"
+                "  x0 %#llx x1 %#llx x2 %#llx x3 %#llx\n",
+                ldr_describe(pc, at, sizeof at), (unsigned long long)x[0], result,
+                (unsigned long long)c->x[0], (unsigned long long)c->x[1],
+                (unsigned long long)c->x[2], (unsigned long long)c->x[3]);
+        kern_backtrace(c);
+        rt_fatal("guest aborted via svcBreak (reason %#llx, result %#x) — see GPU breadcrumbs and compute dispatches above",
+                 (unsigned long long)x[0], result);
     }
     case 0x27: {   // OutputDebugString(x0 text, x1 size)
         uint64_t n = x[1];
@@ -228,6 +237,7 @@ static void svc_body(Cpu *c, uint32_t imm, uint64_t pc) {
         rt_log("guest ExitProcess at %s; exiting", ldr_describe(pc, at, sizeof at));
         fs_save_flush();
         vk_pipeline_save();
+        gfx_shader_fold_user_pack();
         prof_write();
         fflush(NULL);
         if (svc_test_exit_hook) return svc_test_exit_hook(0);

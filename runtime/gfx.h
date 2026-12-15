@@ -105,6 +105,9 @@ const GfxShader *gfx_shader_load_private(const uint8_t iid[32], int *owned);
 void gfx_shader_release_private(const GfxShader *s);
 const uint32_t *gfx_shader_spirv(const GfxShader *s, uint64_t *words);
 uint64_t gfx_shader_failures(void);                         // failed translations; feeds GfxStats.shader_failures
+// Clean-exit delta pack: logs pack/loose/translated hit summary and folds any loose shader-cache files into
+// <cache>/shader-cache-user.pack (leaving the large read-only shader-cache.pack untouched) before deleting them.
+void gfx_shader_fold_user_pack(void);
 // Reflection: parsed once per shader from the translator's .res.json and the SPIR-V before it enters the cache.
 enum { GFX_RES_UBO, GFX_RES_SSBO, GFX_RES_TEX, GFX_RES_IMG, GFX_RES_KINDS };
 // Version 1 requires guarded SSBOs to expose zero array elements when their address cannot be bound.

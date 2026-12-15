@@ -50,6 +50,8 @@ typedef struct VkCtx {
         has_hdr_metadata,                   // VK_EXT_hdr_metadata: the display learns the peak and paper white
         has_amd_antilag,
         gpu_is_nvidia,
+        gpu_is_nvidia_pre_turing,           // Kepler/Maxwell/Pascal/Volta (deviceID < 0x1e00, no uniform register file)
+        pascal_cta_guard,                   // guard >256-thread compute shaders exceeding 65536 regs/CTA (Xid 13 SKEDCHECK19)
         gpu_is_rtx40_plus,
         gpu_is_rtx50,
         gpu_is_rx9000,
@@ -143,7 +145,9 @@ void vk_crumbs_release(void);
 // Records crumb kind with number n (a timeline value, a batch number; the low 28 bits are kept) into cb. Only the
 // thread that records cb may call it: never into a replay part while the recorder thread owns it (vk_rec.h).
 void vk_crumb(VkCommandBuffer cb, int kind, uint64_t n);
-void vk_crumbs_report(void);         // logs the two codes and what they name, and the NVIDIA checkpoints
+void vk_crumb_note_dispatch(uint64_t fence, const uint8_t key[32], uint64_t origin, const uint32_t local[3],
+                            uint32_t gx, uint32_t gy, uint32_t gz, int indirect);
+void vk_crumbs_report(void);         // logs the two codes and what they name, recent compute dispatches, and NVIDIA checkpoints
 // NVIDIA: with DKB_GPU_CHECKPOINTS=1 and VK_NV_device_diagnostic_checkpoints, vk_checkpoint puts marker into cb (same
 // thread rule as vk_crumb; rec_checkpoint in vk_rec.h for replay parts) and vk_checkpoint_note tells the report which
 // NVN 2 stage names (vertex or compute, geometry, fragment; 0 unknown) the VkPipeline marker holds. All no-ops when off.

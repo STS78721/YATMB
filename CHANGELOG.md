@@ -1,5 +1,27 @@
 # Changelog
 
+## SteelTemple YATMB 0.6.1 — Pascal / GTX 10-Series CTA Register Guard, Resilient GPU Picker, Compute Breadcrumbs & Delta Shader User-Pack
+
+Targeted stability, compatibility, and storage patch resolving Pascal/GTX 10-series compute hangs, hybrid-GPU `gpu_name` vs `gpu_index` startup mismatches, and loose runtime shader-cache clutter alongside `shader-cache.pack`.
+
+### Fixes & Improvements
+
+- **Pascal / Pre-Turing NVIDIA CTA Register Budget Guard (addresses [#40](https://github.com/STS78721/YATMB/issues/40)):**
+  - Pre-Turing NVIDIA GPUs (Pascal GTX 10-series / Maxwell GTX 9-series, `deviceID < 0x1e00`) lack Turing+'s `UR0..UR63` uniform register file, allowing lifted `> 256`-thread UE5 compute shaders (such as `local=(512,1,1)` shader `11df27190d1e6e9b`, which sits at 127 regs/thread even on RTX 50-series) to exceed the 65,536-register CTA hardware limit and trigger `NVRM: Xid 13 (SKEDCHECK19_CTA_REGISTER_CONSUMPTION)`.
+  - Automatically enables `VK_KHR_pipeline_executable_properties` on pre-Turing NVIDIA GPUs (configurable via `TOTK_PASCAL_CTA_GUARD=0|1`), verifies warp-aligned CTA register consumption for `> 256`-thread compute shaders before dispatch (keeping driver optimization enabled), and safely guards any `> 65,536`-register compute pipeline instead of hanging the GPU.
+- **Always-On Lightweight Compute Dispatch Breadcrumbs & Clean `svcBreak` Diagnostics ([#40](https://github.com/STS78721/YATMB/issues/40)):**
+  - Adds a zero-overhead 64-entry compute dispatch ring in `vk_crumbs.c` so any GPU hang or abort logs the exact compute shader hash, NVN 2 origin, `LocalSize`, thread count, and dispatch grid for the hung submission without needing heavy diagnostic checkpoints.
+  - Cleans up `svcBreak (0x26)` crash output to print full guest backtrace and GPU diagnostics clearly instead of the misleading `svc #0x26 unknown is not implemented` message.
+- **Resilient `gpu_name` Priority & Fallback GPU Selection ([#40](https://github.com/STS78721/YATMB/issues/40)):**
+  - Fixes startup failures when both `gpu_name` and a stale `gpu_index` are saved in `yatmb.ini` and Vulkan device order changes between direct launch, Lutris, Steam, or PRIME (`0 = iGPU, 1 = dGPU` vs `0 = dGPU`). `gpu_name` now matches across all enumerated GPUs first, the F1 → Display GPU selector binds directly to `gpu_name`, and any unmatched/unusable saved override falls back cleanly to the best discrete GPU.
+- **Clean-Exit Delta Shader User-Pack (`shader-cache-user.pack`) (addresses [#41](https://github.com/STS78721/YATMB/issues/41)):**
+  - Adds dual-pack shader cache support in `runtime/gfx_shader.c`: `shader-cache.pack` (the large offline prewarm archive) remains strictly read-only, while newly translated runtime shader variants are automatically folded on clean exit into a compact `shader-cache-user.pack` delta archive (deleting loose `.spv`, `.res.json`, `.use`, and `in/*.in` files without rewriting the multi-GB base pack).
+  - Logs a clear pack/loose/newly-translated cache summary on exit, and updates `st-recomp pack-shader-cache` and `YATMBLauncher` stale-cache cleanup to fold/clear `shader-cache-user.pack` cleanly.
+- **Vulkan Validation Polish:**
+  - Added `VK_IMAGE_USAGE_TRANSFER_SRC_BIT` to the present-stage depth proxy in `runtime/vk_temporal.c` to eliminate Streamline depth-copy validation warnings.
+
+---
+
 ## SteelTemple YATMB 0.6.0 — Native HDR10, Stereoscopic 3D (SBS / OU / LeiaSR), 6K & 8K, 32:9 & Window Hor+/Vert+ HUD Docking, and Opt-In DLSS 5 Neural Rendering
 
 Major visual and display expansion bringing native Unreal Engine 5 HDR10 output, true dual-view stereoscopic 3D, 6K/8K resolutions, full ultrawide & arbitrary window Hor+/Vert+ projection with HUD edge docking, and opt-in BYO-DLL DLSS 5 Neural Rendering — all keeping clean zero-config defaults (`resolution = original`, `aspect = fit`, `hud_position = 16:9`, `hdr = off`, `dlss5 = off`, `stereo = off`).

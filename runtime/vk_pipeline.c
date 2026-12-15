@@ -4198,10 +4198,71 @@ static uint32_t *spirv_clamp_shared(const uint32_t *w, uint64_t n, uint32_t limi
     return o;
 }
 
+static int compute_pascal_cta_overflow(VkPipeline pipe, const GfxShader *cs, const uint32_t local[3], uint64_t wg_threads) {
+    VkCtx *c = vk_ctx();
+    if (!c || !c->pascal_cta_guard || !c->has_pipeline_exec_info || wg_threads <= 256) return 0;
+    PFN_vkGetPipelineExecutablePropertiesKHR get_props =
+        (PFN_vkGetPipelineExecutablePropertiesKHR)vkGetDeviceProcAddr(c->device, "vkGetPipelineExecutablePropertiesKHR");
+    PFN_vkGetPipelineExecutableStatisticsKHR get_stats =
+        (PFN_vkGetPipelineExecutableStatisticsKHR)vkGetDeviceProcAddr(c->device, "vkGetPipelineExecutableStatisticsKHR");
+    if (!get_props || !get_stats) return 0;
+    uint32_t ne = 0;
+    VkPipelineInfoKHR pinfo = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR, .pipeline = pipe};
+    if (get_props(c->device, &pinfo, &ne, NULL) != VK_SUCCESS || !ne) return 0;
+    uint64_t max_regs = 0;
+    for (uint32_t i = 0; i < ne; i++) {
+        VkPipelineExecutableInfoKHR ei = {.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR,
+                                          .pipeline = pipe, .executableIndex = i};
+        uint32_t ns = 0;
+        if (get_stats(c->device, &ei, &ns, NULL) != VK_SUCCESS || !ns) continue;
+        VkPipelineExecutableStatisticKHR *st = calloc(ns, sizeof *st);
+        if (!st) continue;
+        for (uint32_t j = 0; j < ns; j++) st[j].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+        if (get_stats(c->device, &ei, &ns, st) == VK_SUCCESS) {
+            for (uint32_t j = 0; j < ns; j++) {
+                if (!strcmp(st[j].name, "Register Count") || !strcmp(st[j].name, "Registers")) {
+                    uint64_t r = 0;
+                    if (st[j].format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR) r = st[j].value.u64;
+                    else if (st[j].format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR && st[j].value.i64 > 0)
+                        r = (uint64_t)st[j].value.i64;
+                    if (r > max_regs) max_regs = r;
+                }
+            }
+        }
+        free(st);
+    }
+    if (!max_regs) return 0;
+    // Pascal/Maxwell SM register file is 65,536 32-bit registers per CTA, allocated in 256-reg granules per 32-thread
+    // warp (8 regs/thread granularity). Launching a CTA above 65,536 regs faults Class 0xC1C0 with Xid 13 SKEDCHECK19.
+    uint64_t regs_aligned = (max_regs + 7ull) & ~7ull;
+    uint64_t warps = (wg_threads + 31ull) / 32ull;
+    uint64_t cta_regs = regs_aligned * (warps * 32ull);
+    const uint8_t *k = gfx_shader_key(cs);
+    char kh[17];
+    snprintf(kh, sizeof kh, "%02x%02x%02x%02x%02x%02x%02x%02x", k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]);
+    if (cta_regs > 65536ull) {
+        rt_log("vk_pipeline: GUARDED Pascal CTA register overflow on compute %s (origin %016llx, local=%ux%ux%u=%llu threads, "
+               "regs=%llu aligned=%llu, cta_regs=%llu > 65536): skipping fatal dispatch to prevent Xid 13 SKEDCHECK19",
+               kh, (unsigned long long)gfx_shader_origin(cs), local[0], local[1], local[2],
+               (unsigned long long)wg_threads, (unsigned long long)max_regs, (unsigned long long)regs_aligned,
+               (unsigned long long)cta_regs);
+        return 1;
+    }
+    rt_log("vk_pipeline: Pascal CTA check OK on compute %s (local=%ux%ux%u=%llu threads, regs=%llu aligned=%llu, cta_regs=%llu / 65536)",
+           kh, local[0], local[1], local[2], (unsigned long long)wg_threads, (unsigned long long)max_regs,
+           (unsigned long long)regs_aligned, (unsigned long long)cta_regs);
+    return 0;
+}
+
 // A compute pipeline for cs in layout l; VK_NULL_HANDLE on failure. No lock needed (P.cache is driver-synchronised).
 static VkPipeline compute_create(const GfxShader *cs, const Layout *l) {
     uint64_t words;
     const uint32_t *code = gfx_shader_spirv(cs, &words);
+    uint32_t local[3] = {1, 1, 1};
+    gfx_shader_local_size(cs, local);
+    uint64_t wg_threads = (uint64_t)local[0] * (uint64_t)local[1] * (uint64_t)local[2];
+    VkCtx *ctx = vk_ctx();
+    int pascal_check = ctx && ctx->pascal_cta_guard && wg_threads > 256;
     uint32_t from_b = 0, to_b = 0;
     uint64_t cw = words;
     uint32_t *clamped = P.smem_limit ? spirv_clamp_shared(code, words, P.smem_limit, &cw, &from_b, &to_b) : NULL;
@@ -4214,11 +4275,18 @@ static VkPipeline compute_create(const GfxShader *cs, const Layout *l) {
     PipeMod m = make_stage_mod(cs, code, words);
     free(clamped);
     if (!m.ok) return VK_NULL_HANDLE;
+    VkPipelineCreateFlags flags = vk_pipeline_capture_flags();
+    if (pascal_check) {
+        // Never disable driver optimization on >256-thread compute shaders under Pascal guard (inflates register pressure),
+        // and capture executable statistics so we can verify exact CTA register consumption before dispatch.
+        flags &= ~VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+        if (ctx->has_pipeline_exec_info) flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+    }
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rqc;
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .pName = "main"},
-                                      .flags = vk_pipeline_capture_flags(), .layout = l->layout};
+                                      .flags = flags, .layout = l->layout};
     pin_subgroup32(&ci.stage, &rqc, code, words);
     pipe_mod_attach(&m, &ci.stage);
     VkPipeline pipe = VK_NULL_HANDLE;
@@ -4226,6 +4294,10 @@ static VkPipeline compute_create(const GfxShader *cs, const Layout *l) {
     VkResult cr = vkCreateComputePipelines(P.device, P.cache, 1, &ci, NULL, &pipe);
     plat_mutex_unlock_shared(&cache_rw);
     if (cr != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+    if (pipe && pascal_check && compute_pascal_cta_overflow(pipe, cs, local, wg_threads)) {
+        vkDestroyPipeline(P.device, pipe, NULL);
+        pipe = VK_NULL_HANDLE;
+    }
     pipe_mod_free(&m);
     return pipe;
 }

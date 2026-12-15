@@ -234,9 +234,11 @@ pub fn sync_runtime_assets(
                 }
                 let sc_dir = root.join("shader-cache");
                 if sc_dir.is_dir() && !want_short.is_empty() {
-                    // Remove stale packed shader cache built with an older translator ID
-                    if fs::remove_file(sc_dir.join("shader-cache.pack")).is_ok() {
-                        rep.stale_caches_cleared += 1;
+                    // Remove stale packed shader caches built with an older translator ID
+                    for stale_pack in ["shader-cache.pack", "shader-cache-user.pack"] {
+                        if fs::remove_file(sc_dir.join(stale_pack)).is_ok() {
+                            rep.stale_caches_cleared += 1;
+                        }
                     }
                     if let Ok(entries) = fs::read_dir(&sc_dir) {
                         for entry in entries.flatten() {

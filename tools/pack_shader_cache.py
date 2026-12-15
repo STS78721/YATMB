@@ -23,6 +23,7 @@ from pathlib import Path
 
 MAGIC = b'TKSPACK1'
 PACK = 'shader-cache.pack'
+USER_PACK = 'shader-cache-user.pack'
 KINDS = {'.spv': 1, '.res.json': 2, '.use': 3, '.in': 4}
 NAME = re.compile(r'([0-9a-f]{64})(\.spv|\.res\.json|\.use|\.in)')
 USE_SIZE = 20   # gfx_shader.c use_store: magic, version, three masks
@@ -77,23 +78,26 @@ def valid(kind, data):
 def pack(cache, keep=False):
     cache = Path(cache)
     out = cache / PACK
+    user_out = cache / USER_PACK
     packed = read_pack(out)
+    user_packed = read_pack(user_out)
     loose = loose_files(cache)
-    if not loose:
+    if not loose and not user_packed:
         # Nothing to fold in: every file of the cache is already in the pack, so writing it again copies the same
         # bytes over the same entries (1.37 GiB here, 2.6 s, and a file system that then has the old pack's blocks to
         # release as well). The installer runs this after every prepare.
         return len(packed), 0, 0, out.stat().st_size if out.is_file() else 0
-    keys = sorted(set(packed) | set(loose))
+    keys = sorted(set(packed) | set(user_packed) | set(loose))
     tmp = out.with_name(PACK + '.tmp')
     index, written, skipped, offset = [], [], 0, 16 + 48 * len(keys)
     old = open(out, 'rb') if packed else None
+    user_old = open(user_out, 'rb') if user_packed else None
     try:
         with open(tmp, 'wb') as f:
             f.write(bytes(offset))   # header and index, written once the offsets are known
             for key in keys:
                 data = None
-                if key in loose:   # a valid loose file, else the packed copy, else nothing
+                if key in loose:   # a valid loose file, else the user delta pack, else the base pack
                     try:
                         data = loose[key].read_bytes()
                     except OSError:
@@ -102,6 +106,9 @@ def pack(cache, keep=False):
                         written.append(loose[key])
                     else:
                         data = None
+                if data is None and key in user_packed:
+                    user_old.seek(user_packed[key][0])
+                    data = user_old.read(user_packed[key][1])
                 if data is None and key in packed:
                     old.seek(packed[key][0])
                     data = old.read(packed[key][1])
@@ -118,10 +125,13 @@ def pack(cache, keep=False):
     finally:
         if old:
             old.close()
+        if user_old:
+            user_old.close()
     os.replace(tmp, out)
     if not keep:
         for p in written:
             p.unlink(missing_ok=True)
+        user_out.unlink(missing_ok=True)
         try:
             (cache / 'in').rmdir()   # only when empty
         except OSError:

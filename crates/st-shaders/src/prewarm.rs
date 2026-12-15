@@ -765,6 +765,7 @@ fn count_files_recursive(dir: &Path) -> usize {
 /// Magic header for `shader-cache/shader-cache.pack` (must match `runtime/gfx_shader.c` `pack_open`).
 pub const SHADER_PACK_MAGIC: &[u8; 8] = b"TKSPACK1";
 const SHADER_PACK_FILE: &str = "shader-cache.pack";
+const SHADER_USER_PACK_FILE: &str = "shader-cache-user.pack";
 const SHADER_USE_SIZE: usize = 20;
 
 /// Summary returned by [`pack_shader_cache`].
@@ -874,7 +875,9 @@ pub fn pack_shader_cache(cache_dir: &Path, keep_loose: bool) -> Result<PackShade
         bail!("shader-cache directory does not exist: {}", cache_dir.display());
     }
     let pack_path = cache_dir.join(SHADER_PACK_FILE);
+    let user_pack_path = cache_dir.join(SHADER_USER_PACK_FILE);
     let existing = read_existing_shader_pack(&pack_path);
+    let user_existing = read_existing_shader_pack(&user_pack_path);
 
     let mut loose: BTreeMap<(u32, [u8; 32]), PathBuf> = BTreeMap::new();
     for (dir, in_sub) in [(cache_dir.to_path_buf(), false), (cache_dir.join("in"), true)] {
@@ -892,7 +895,7 @@ pub fn pack_shader_cache(cache_dir: &Path, keep_loose: bool) -> Result<PackShade
         }
     }
 
-    if loose.is_empty() {
+    if loose.is_empty() && user_existing.is_empty() {
         let pack_bytes = fs::metadata(&pack_path).map(|m| m.len()).unwrap_or(0);
         return Ok(PackShaderCacheReport {
             pack_path,
@@ -904,8 +907,9 @@ pub fn pack_shader_cache(cache_dir: &Path, keep_loose: bool) -> Result<PackShade
         });
     }
 
-    let mut all_keys: Vec<(u32, [u8; 32])> = Vec::with_capacity(existing.len() + loose.len());
+    let mut all_keys: Vec<(u32, [u8; 32])> = Vec::with_capacity(existing.len() + user_existing.len() + loose.len());
     all_keys.extend(existing.keys().copied());
+    all_keys.extend(user_existing.keys().copied());
     all_keys.extend(loose.keys().copied());
     all_keys.sort_unstable();
     all_keys.dedup();
@@ -923,6 +927,11 @@ pub fn pack_shader_cache(cache_dir: &Path, keep_loose: bool) -> Result<PackShade
         } else {
             None
         };
+        let mut user_file = if !user_existing.is_empty() {
+            File::open(&user_pack_path).ok()
+        } else {
+            None
+        };
         let out_file = File::create(&tmp_path)
             .with_context(|| format!("create {}", tmp_path.display()))?;
         let mut writer = BufWriter::with_capacity(4 << 20, out_file);
@@ -937,6 +946,16 @@ pub fn pack_shader_cache(cache_dir: &Path, keep_loose: bool) -> Result<PackShade
             {
                 written_loose.push(p.clone());
                 payload = Some(bytes);
+            }
+            if payload.is_none()
+                && let Some(&(off, len)) = user_existing.get(key)
+                && let Some(ref mut uf) = user_file
+                && uf.seek(SeekFrom::Start(off)).is_ok()
+            {
+                let mut buf = vec![0u8; len as usize];
+                if uf.read_exact(&mut buf).is_ok() && valid_pack_payload(key.0, &buf) {
+                    payload = Some(buf);
+                }
             }
             if payload.is_none()
                 && let Some(&(off, len)) = existing.get(key)
@@ -1001,6 +1020,7 @@ pub fn pack_shader_cache(cache_dir: &Path, keep_loose: bool) -> Result<PackShade
         for p in &written_loose {
             let _ = fs::remove_file(p);
         }
+        let _ = fs::remove_file(&user_pack_path);
         let _ = fs::remove_dir(cache_dir.join("in"));
     }
 

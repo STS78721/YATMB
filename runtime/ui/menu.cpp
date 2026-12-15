@@ -540,15 +540,22 @@ static void row_window_size(void) {
 
 static void row_gpu(void) {
     const char *vals[MAX_GPUS + 1], *names[MAX_GPUS + 1];
-    char idx[MAX_GPUS][4];
     vals[0] = "";
     names[0] = menu_text(UI_MENU_GPU_AUTO);
     for (int i = 0; i < g_gpu_n; i++) {
-        snprintf(idx[i], sizeof idx[i], "%d", i);
-        vals[i + 1] = idx[i];
+        vals[i + 1] = g_gpu_names[i];
         names[i + 1] = g_gpu_names[i];
     }
-    opt_choice_list("NS2_GPU_INDEX", UI_MENU_GPU, vals, names, g_gpu_n + 1, UI_MENU_GPU_DESC);
+    int cur = -1;
+    const char *gn = cfg_get("NS2_GPU_NAME");
+    if (!gn || !*gn) {
+        const char *gi = cfg_get("NS2_GPU_INDEX");
+        if (gi && *gi) {
+            int idx = atoi(gi);
+            if (idx >= 0 && idx < g_gpu_n) cur = idx + 1;
+        }
+    }
+    opt_choice_list("NS2_GPU_NAME", UI_MENU_GPU, vals, names, g_gpu_n + 1, UI_MENU_GPU_DESC, cur);
 }
 
 // The game language: one entry per language TotK ships (a Switch code that names it), each under its own name. The

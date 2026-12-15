@@ -3864,6 +3864,12 @@ static void op_dispatch(VkExec *ex, const p_dispatch *d) {
     twin_dispatch = 1;
     bind_resources(ex, info);
     twin_dispatch = 0;
+    {
+        uint32_t loc[3] = {1, 1, 1};
+        gfx_shader_local_size(cs, loc);
+        vk_crumb_note_dispatch(ex->fence, gfx_shader_key(cs), gfx_shader_origin(cs), loc,
+                               (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z, 0);
+    }
     vkCmdDispatch(ex->cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
     ex->recorded++;
     note_work(ex, 2, (uint64_t)d->x * (uint64_t)d->y * (uint64_t)d->z);
@@ -3901,6 +3907,11 @@ static void op_dispatch_ind(VkExec *ex, const p_dispatch_ind *d) {
         ex->recorded++;
         vk_exec_barrier(ex);
         B.c0_valid[2] = 0;   // the range no longer holds B.c0[2]
+    }
+    {
+        uint32_t loc[3] = {1, 1, 1};
+        gfx_shader_local_size(cs, loc);
+        vk_crumb_note_dispatch(ex->fence, gfx_shader_key(cs), gfx_shader_origin(cs), loc, 0, 0, 0, 1);
     }
     vkCmdDispatchIndirect(ex->cb, ip.buffer, ip.offset);
     ex->recorded++;

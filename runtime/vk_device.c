@@ -183,8 +183,8 @@ static int name_has(const char *s, const char *sub) {
     return 0;
 }
 
-// Video memory of the GPU the game will most likely run on, before the renderer exists: the one TOTK_GPU_INDEX or
-// TOTK_GPU_NAME picks, else the largest of the discrete GPUs. 0 when there is none. An instance of its own answers it.
+// Video memory of the GPU the game will most likely run on, before the renderer exists: the one TOTK_GPU_NAME or
+// TOTK_GPU_INDEX picks, else the largest of the discrete GPUs. 0 when there is none. An instance of its own answers it.
 uint64_t vk_vram_bytes_early(void) {
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1};
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
@@ -195,25 +195,34 @@ uint64_t vk_vram_bytes_early(void) {
     if (vkEnumeratePhysicalDevices(inst, &n, pd) < 0) n = 0;   // VK_INCOMPLETE keeps the first 16
     const char *e = cfg_get("TOTK_GPU_INDEX"), *name = cfg_get("TOTK_GPU_NAME");
     int want = e && *e ? atoi(e) : -1;
+    int has_name = name && *name && strcasecmp(name, "auto") != 0;
     uint64_t best = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        VkPhysicalDeviceProperties p;
-        VkPhysicalDeviceMemoryProperties m;
-        vkGetPhysicalDeviceProperties(pd[i], &p);
-        if (p.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) continue;
-        if (want >= 0 && (int)i != want) continue;
-        if (name && *name && !name_has(p.deviceName, name)) continue;
-        vkGetPhysicalDeviceMemoryProperties(pd[i], &m);
-        for (uint32_t h = 0; h < m.memoryHeapCount; h++)
-            if ((m.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && m.memoryHeaps[h].size > best)
-                best = m.memoryHeaps[h].size;
+    for (int pass = 0; pass < 2 && !best; pass++) {
+        for (uint32_t i = 0; i < n; i++) {
+            VkPhysicalDeviceProperties p;
+            VkPhysicalDeviceMemoryProperties m;
+            vkGetPhysicalDeviceProperties(pd[i], &p);
+            if (p.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) continue;
+            if (pass == 0) {
+                if (has_name) {
+                    if (!name_has(p.deviceName, name)) continue;
+                } else if (want >= 0 && (int)i != want) {
+                    continue;
+                }
+            }
+            vkGetPhysicalDeviceMemoryProperties(pd[i], &m);
+            for (uint32_t h = 0; h < m.memoryHeapCount; h++)
+                if ((m.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && m.memoryHeaps[h].size > best)
+                    best = m.memoryHeaps[h].size;
+        }
     }
     vkDestroyInstance(inst, NULL);
     return best;
 }
 
-// First discrete GPU with Vulkan 1.3, the required extensions and a graphics+present queue; TOTK_GPU_INDEX (index) or
-// TOTK_GPU_NAME (case-insensitive part of the name) overrides.
+// First discrete GPU with Vulkan 1.3, the required extensions and a graphics+present queue; TOTK_GPU_NAME
+// (case-insensitive substring, prioritized over a stale index across launcher/Lutris GPU reordering) or
+// TOTK_GPU_INDEX overrides, with clean fallback to the best usable GPU when a saved override no longer matches.
 static int pick_device(void) {
     uint32_t n = 0;
     vkEnumeratePhysicalDevices(g_vk.instance, &n, NULL);
@@ -223,15 +232,16 @@ static int pick_device(void) {
     const char *e = cfg_get("TOTK_GPU_INDEX");   // no fixed default: the best device when unset
     int want = e && *e ? atoi(e) : -1;
     const char *name = cfg_get("TOTK_GPU_NAME");
+    int has_name = name && *name && strcasecmp(name, "auto") != 0;
     int best = -1, best_score = -1;
     VkPhysicalDeviceProperties best_p = {0};
+    int auto_best = -1, auto_score = -1;
+    VkPhysicalDeviceProperties auto_p = {0};
     for (uint32_t i = 0; i < n; i++) {
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(pd[i], &p);
         rt_log("vk: gpu %u: %s (type %d, api %u.%u.%u)", i, p.deviceName, (int)p.deviceType, VK_API_VERSION_MAJOR(p.apiVersion),
                VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion));
-        if (want >= 0 && (int)i != want) continue;
-        if (name && *name && !name_has(p.deviceName, name)) continue;
         if (p.apiVersion < VK_API_VERSION_1_3) { rt_log("vk: gpu %u skipped: Vulkan below 1.3", i); continue; }
         const char *miss = missing_required(pd[i]);
         if (miss) { rt_log("vk: gpu %u skipped: missing extension %s", i, miss); continue; }
@@ -242,8 +252,24 @@ static int pick_device(void) {
         uint32_t fam = find_gfx_family(pd[i], qp, nq);
         free(qp);
         if (fam == UINT32_MAX) { rt_log("vk: gpu %u skipped: no graphics+compute+present queue family", i); continue; }
-        int score = (int)i == want ? 100 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3
-                  : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 1;
+        int base_score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3
+                       : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 1;
+        // Track the best automatic fallback candidate across all usable GPUs.
+        int auto_dup = auto_best >= 0 && base_score == auto_score && p.vendorID == auto_p.vendorID &&
+                       p.deviceID == auto_p.deviceID;
+        if (base_score > auto_score || (auto_dup && p.driverVersion > auto_p.driverVersion)) {
+            auto_score = base_score; auto_best = (int)i; auto_p = p;
+        }
+        // Apply explicit user filter: gpu_name takes priority over gpu_index so changing Vulkan enumeration order
+        // (e.g. direct launch vs Lutris/PRIME) still selects the named GPU instead of failing startup.
+        if (has_name) {
+            if (!name_has(p.deviceName, name)) continue;
+        } else if (want >= 0 && (int)i != want) {
+            continue;
+        }
+        int score = base_score;
+        if (has_name) score += 200 + ((int)i == want ? 10 : 0);
+        else if ((int)i == want) score += 100;
         // The loader lists the same GPU twice when an old driver's ICD json is left behind, and the old driver can come
         // first. On a tie in score between entries with the same vendor and device ID, the newer driverVersion wins.
         // Follows ocarina-recomp runtime/vk_device.c (Hookshot, ef4c2b0), at 14566bd, GPL-3.0.
@@ -254,12 +280,22 @@ static int pick_device(void) {
             best_score = score; best = (int)i; best_p = p;
         }
     }
+    if (best < 0 && auto_best >= 0) {
+        if (has_name)
+            rt_log("vk: no usable gpu matches TOTK_GPU_NAME=%s; falling back to gpu %d (%s)", name, auto_best, auto_p.deviceName);
+        else if (want >= 0)
+            rt_log("vk: TOTK_GPU_INDEX=%d is not usable; falling back to gpu %d (%s)", want, auto_best, auto_p.deviceName);
+        best = auto_best;
+    }
     if (best < 0) {
-        if (want >= 0) rt_log("vk: TOTK_GPU_INDEX=%d is not usable (see above)", want);
-        else if (name && *name) rt_log("vk: no usable gpu matches TOTK_GPU_NAME=%s (see above)", name);
+        if (has_name) rt_log("vk: no usable gpu matches TOTK_GPU_NAME=%s (see above)", name);
+        else if (want >= 0) rt_log("vk: TOTK_GPU_INDEX=%d is not usable (see above)", want);
         else rt_log("vk: no device with Vulkan 1.3 and the required extensions (see above)");
         free(pd);
         return 0;
+    }
+    if (has_name && want >= 0 && best != want) {
+        rt_log("vk: gpu_name=\"%s\" matched gpu %d (overriding stale gpu_index=%d)", name, best, want);
     }
     g_vk.phys = pd[best];
     g_vk.device_index = best;
@@ -304,6 +340,14 @@ static int pick_device(void) {
         }
     free(qp);
     g_vk.gpu_is_nvidia = g_vk.props.vendorID == 0x10de;
+    // Pascal (GP10x: 0x15f0..0x1d80, e.g. GTX 1070 Ti 0x1b82) and Maxwell (GM20x: 0x1340..0x17ff) lack Turing+'s
+    // UR0..UR63 uniform register file (SM 7.5+ starts at deviceID 0x1e00), so >256-thread lifted UE5 compute shaders
+    // can exceed the 65,536-register CTA budget and fault Pascal hardware (Xid 13 SKEDCHECK19_CTA_REGISTER_CONSUMPTION).
+    g_vk.gpu_is_nvidia_pre_turing = g_vk.gpu_is_nvidia && g_vk.props.deviceID < 0x1e00;
+    {
+        const char *pg = cfg_get("TOTK_PASCAL_CTA_GUARD");
+        g_vk.pascal_cta_guard = (pg && *pg) ? (atoi(pg) != 0) : g_vk.gpu_is_nvidia_pre_turing;
+    }
     g_vk.gpu_is_rtx50 = g_vk.gpu_is_nvidia &&
                         (strstr(g_vk.props.deviceName, "RTX 50") != NULL || g_vk.props.deviceID >= 0x2b00);
     g_vk.gpu_is_rtx40_plus = g_vk.gpu_is_rtx50 ||
@@ -484,6 +528,12 @@ static int create_device(void) {
             OPTIONAL_EXT(has_pipeline_exec_info, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME, pei,
                          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR);
         }
+        // Also enable VK_KHR_pipeline_executable_properties on Pascal/pre-Turing NVIDIA (or TOTK_PASCAL_CTA_GUARD=1)
+        // so compute_create() can inspect exact driver Register Count on >256-thread compute shaders before dispatch.
+        if (!g_vk.has_pipeline_exec_info && g_vk.pascal_cta_guard) {
+            OPTIONAL_EXT(has_pipeline_exec_info, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME, pei,
+                         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR);
+        }
     }
     // Graphics pipeline library: chained last so it can be dropped again when vk_caps_gpl declines it.
     void **gpl_link = NULL;
@@ -533,6 +583,10 @@ static int create_device(void) {
     rt_log("vk: depth bias control %s", g_vk.has_depth_bias_control ? "FORCE_UNORM" : "off");
     if (g_vk.has_address_binding_report && !c->abr.reportAddressBinding) g_vk.has_address_binding_report = 0;
     if (g_vk.has_pipeline_exec_info && !c->pei.pipelineExecutableInfo) g_vk.has_pipeline_exec_info = 0;
+    if (g_vk.pascal_cta_guard) {
+        rt_log("vk: Pascal/pre-Turing CTA register guard on (exec_info=%d, budget=65536 regs/CTA)",
+               g_vk.has_pipeline_exec_info);
+    }
     if (g_vk.has_nv_reflex && !c->pid.presentId) g_vk.has_nv_reflex = 0;
     g_vk.has_buffer_device_address = c->f12.bufferDeviceAddress;
     g_vk.has_astc_ldr = h->textureCompressionASTC_LDR;

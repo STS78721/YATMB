@@ -157,31 +157,34 @@ static PlatOnce paths_once = PLAT_ONCE_INIT;
 #define read_file plat_file_read
 #define write_file plat_file_write
 
-// ---- cache pack (<cache>/shader-cache.pack, written by tools/pack_shader_cache.py)
+// ---- cache packs (<cache>/shader-cache.pack + <cache>/shader-cache-user.pack)
 // Little-endian: "TKSPACK1", u32 count, u32 0, then count entries sorted by (kind, name), then the data. name is the
-// 32 bytes the loose file's 64 hex digits spell. The index is read once (48 bytes a file: ~5.6 MB after an install);
-// the data is read per lookup with positioned reads on one handle, safe from every thread. A pack that fails a check is
-// ignored as a whole and the loose files are used.
+// 32 bytes the loose file's 64 hex digits spell. The base pack (shader-cache.pack, built by prewarm) stays read-only;
+// newly translated runtime shaders are folded on clean exit into the compact delta pack shader-cache-user.pack so loose
+// files never accumulate alongside a multi-GB prewarm pack and the base pack is never rewritten on exit.
 enum { PACK_SPV = 1, PACK_RES = 2, PACK_USE = 3, PACK_IN = 4 };
 typedef struct { uint8_t name[32]; uint32_t kind, size; uint64_t offset; } PackEnt;
 _Static_assert(sizeof(PackEnt) == 48, "shader-cache.pack entry layout");
-static PlatFile *pack_file;
-static PackEnt *pack_ix;
-static uint32_t pack_n;
+typedef struct {
+    PlatFile *file;
+    PackEnt *ix;
+    uint32_t n;
+} ShaderPack;
+static ShaderPack base_pack;
+static ShaderPack user_pack;
+static PlatMutex user_pack_lock = PLAT_MUTEX_INIT;
+static volatile int64_t n_pack_hits, n_loose_hits;
 
 static int pack_cmp(const PackEnt *a, uint32_t kind, const uint8_t name[32]) {
     if (a->kind != kind) return a->kind < kind ? -1 : 1;
     return memcmp(a->name, name, 32);
 }
 
-static int pack_read_at(uint64_t offset, void *out, uint32_t n) {
-    return plat_file_pread(pack_file, out, n, offset) == (int64_t)n;
+static int pack_read_at_from(const ShaderPack *pk, uint64_t offset, void *out, uint32_t n) {
+    return pk->file && plat_file_pread(pk->file, out, n, offset) == (int64_t)n;
 }
 
-// Opens <cache>/shader-cache.pack and reads its index (init_paths). Nothing happens when there is none.
-static void pack_open(void) {
-    char p[PATH_CAP + 32];
-    snprintf(p, sizeof p, "%s/shader-cache.pack", cache_dir);
+static void pack_open_one(ShaderPack *pk, const char *p) {
     PlatFile *h = plat_file_open(p);
     if (!h) return;
     PlatFileId id;
@@ -189,14 +192,14 @@ static void pack_open(void) {
     uint32_t n = 0;
     const char *why = NULL;
     PackEnt *ix = NULL;
-    pack_file = h;
-    if (!plat_file_id(h, &id) || !pack_read_at(0, head, sizeof head) || memcmp(head, "TKSPACK1", 8)) why = "header";
+    pk->file = h;
+    if (!plat_file_id(h, &id) || !pack_read_at_from(pk, 0, head, sizeof head) || memcmp(head, "TKSPACK1", 8)) why = "header";
     if (!why) {
         memcpy(&n, head + 8, 4);
         if (n > (1u << 24) || (uint64_t)n * sizeof *ix + sizeof head > id.size ||
             !(ix = malloc((size_t)n * sizeof *ix + 1)))
             why = "index size";
-        else if (!pack_read_at(sizeof head, ix, n * (uint32_t)sizeof *ix)) why = "index read";
+        else if (!pack_read_at_from(pk, sizeof head, ix, n * (uint32_t)sizeof *ix)) why = "index read";
     }
     for (uint32_t i = 0; !why && i < n; i++) {
         if (ix[i].offset + ix[i].size > id.size) why = "entry out of bounds";
@@ -206,31 +209,72 @@ static void pack_open(void) {
         rt_log("gfx_shader: %s is not a usable cache pack (%s); reading the loose files", p, why);
         free(ix);
         plat_file_close(h);
-        pack_file = NULL;
+        pk->file = NULL;
+        pk->ix = NULL;
+        pk->n = 0;
         return;
     }
-    pack_ix = ix, pack_n = n;
+    pk->ix = ix, pk->n = n;
     rt_log("gfx_shader: cache pack %s: %u files", p, n);
 }
 
-static const PackEnt *pack_find(uint32_t kind, const uint8_t name[32]) {
-    size_t lo = 0, hi = pack_n;
+// Opens <cache>/shader-cache.pack and <cache>/shader-cache-user.pack (init_paths).
+static void pack_open(void) {
+    char p[PATH_CAP + 48];
+    snprintf(p, sizeof p, "%s/shader-cache.pack", cache_dir);
+    pack_open_one(&base_pack, p);
+    snprintf(p, sizeof p, "%s/shader-cache-user.pack", cache_dir);
+    pack_open_one(&user_pack, p);
+}
+
+static const PackEnt *pack_find_in(const ShaderPack *pk, uint32_t kind, const uint8_t name[32]) {
+    size_t lo = 0, hi = pk->n;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        int c = pack_cmp(&pack_ix[mid], kind, name);
-        if (!c) return &pack_ix[mid];
+        int c = pack_cmp(&pk->ix[mid], kind, name);
+        if (!c) return &pk->ix[mid];
         if (c < 0) lo = mid + 1;
         else hi = mid;
     }
     return NULL;
 }
 
+static int pack_any(void) {
+    if (base_pack.n) return 1;
+    plat_mutex_lock_shared(&user_pack_lock);
+    int any = user_pack.n != 0;
+    plat_mutex_unlock_shared(&user_pack_lock);
+    return any;
+}
+
+static int pack_has(uint32_t kind, const uint8_t name[32]) {
+    if (base_pack.n && pack_find_in(&base_pack, kind, name)) return 1;
+    plat_mutex_lock_shared(&user_pack_lock);
+    int found = user_pack.n && pack_find_in(&user_pack, kind, name) != NULL;
+    plat_mutex_unlock_shared(&user_pack_lock);
+    return found;
+}
+
 // A packed file as plat_file_read returns a loose one: malloc'd, NUL after the last byte; NULL when absent or empty.
+// Checks shader-cache-user.pack first (newest runtime variants), then shader-cache.pack.
 static uint8_t *pack_read(uint32_t kind, const uint8_t name[32], uint64_t *size) {
-    const PackEnt *e = pack_find(kind, name);
+    plat_mutex_lock_shared(&user_pack_lock);
+    const PackEnt *e = user_pack.n ? pack_find_in(&user_pack, kind, name) : NULL;
+    if (e && e->size) {
+        uint8_t *buf = malloc((size_t)e->size + 1);
+        if (buf && pack_read_at_from(&user_pack, e->offset, buf, e->size)) {
+            buf[e->size] = 0;
+            *size = e->size;
+            plat_mutex_unlock_shared(&user_pack_lock);
+            return buf;
+        }
+        free(buf);
+    }
+    plat_mutex_unlock_shared(&user_pack_lock);
+    e = base_pack.n ? pack_find_in(&base_pack, kind, name) : NULL;
     uint8_t *buf = e && e->size ? malloc((size_t)e->size + 1) : NULL;
     if (!buf) return NULL;
-    if (!pack_read_at(e->offset, buf, e->size)) {
+    if (!pack_read_at_from(&base_pack, e->offset, buf, e->size)) {
         free(buf);
         return NULL;
     }
@@ -673,11 +717,16 @@ static GfxShader *disk_load_from(const uint8_t key[32], const uint8_t *iid, int 
     return s;
 }
 
-// The pack, then the loose files (a newer translation of a key the pack holds a bad copy of); NULL when neither has a
-// valid pair (the caller translates again and writes loose files).
+// The packs (shader-cache-user.pack then shader-cache.pack), then the loose files; NULL when neither has a valid pair.
 static GfxShader *disk_load(const uint8_t key[32], const uint8_t *iid, int flags) {
-    GfxShader *s = pack_n ? disk_load_from(key, iid, 1, flags) : NULL;
-    return s ? s : disk_load_from(key, iid, 0, flags);
+    GfxShader *s = (base_pack.n || user_pack.n) ? disk_load_from(key, iid, 1, flags) : NULL;
+    if (s) {
+        plat_inc64(&n_pack_hits);
+        return s;
+    }
+    s = disk_load_from(key, iid, 0, flags);
+    if (s) plat_inc64(&n_loose_hits);
+    return s;
 }
 
 // ---- request building
@@ -1349,17 +1398,34 @@ static void use_preload(void *arg) {
     plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
     uint64_t t0 = plat_now_ns();
     int n = 0, bad = 0;
-    for (uint32_t i = 0; i < pack_n; i++) {   // the packed masks; the loose files below add the masks found since
+    plat_mutex_lock_shared(&user_pack_lock);
+    for (uint32_t i = 0; i < user_pack.n; i++) {
         uint32_t u[5];
         UseFile **slot, *x;
-        if (pack_ix[i].kind != PACK_USE) continue;
-        if (pack_ix[i].size != sizeof u || !pack_read_at(pack_ix[i].offset, u, sizeof u) || u[0] != USE_MAGIC ||
-            u[1] != USE_VERSION) {
+        if (user_pack.ix[i].kind != PACK_USE) continue;
+        if (user_pack.ix[i].size != sizeof u || !pack_read_at_from(&user_pack, user_pack.ix[i].offset, u, sizeof u) ||
+            u[0] != USE_MAGIC || u[1] != USE_VERSION) {
             bad++;
             continue;
         }
-        if (!*(slot = use_file_slot(pack_ix[i].name)) && (x = malloc(sizeof *x))) {
-            memcpy(x->name, pack_ix[i].name, 32);
+        if (!*(slot = use_file_slot(user_pack.ix[i].name)) && (x = malloc(sizeof *x))) {
+            memcpy(x->name, user_pack.ix[i].name, 32);
+            x->next = NULL, x->m.slots = u[2], x->m.attrs = u[3], x->m.fouts = u[4];
+            *slot = x, n++;
+        }
+    }
+    plat_mutex_unlock_shared(&user_pack_lock);
+    for (uint32_t i = 0; i < base_pack.n; i++) {   // the packed masks; the loose files below add the masks found since
+        uint32_t u[5];
+        UseFile **slot, *x;
+        if (base_pack.ix[i].kind != PACK_USE) continue;
+        if (base_pack.ix[i].size != sizeof u || !pack_read_at_from(&base_pack, base_pack.ix[i].offset, u, sizeof u) ||
+            u[0] != USE_MAGIC || u[1] != USE_VERSION) {
+            bad++;
+            continue;
+        }
+        if (!*(slot = use_file_slot(base_pack.ix[i].name)) && (x = malloc(sizeof *x))) {
+            memcpy(x->name, base_pack.ix[i].name, 32);
             x->next = NULL, x->m.slots = u[2], x->m.attrs = u[3], x->m.fouts = u[4];
             *slot = x, n++;
         }
@@ -2642,11 +2708,15 @@ static int shader_matches_request(const GfxShader *s, const Req *r) {
 }
 
 static GfxShader *request_disk_load(const Req *r, const uint8_t key[32], const uint8_t *iid) {
-    for (int packed = pack_n ? 1 : 0; packed >= 0; packed--) {
+    for (int packed = pack_any() ? 1 : 0; packed >= 0; packed--) {
         GfxShader *s = disk_load_from(key, iid, packed, (r->require_c0 ? REFLECT_REQUIRE_C0 : 0) |
                                                         (r->lowered_body ? REFLECT_LOWERED_BODY : 0));
         if (!s) continue;
-        if (shader_matches_request(s, r)) return s;
+        if (shader_matches_request(s, r)) {
+            if (packed) plat_inc64(&n_pack_hits);
+            else plat_inc64(&n_loose_hits);
+            return s;
+        }
         shader_free(s);
     }
     return NULL;
@@ -2724,7 +2794,7 @@ static void in_store(const uint8_t iid[32], int stage, const uint8_t *control, c
     if (nvn_geometry_control_get(control, CONTROL_SIZE, code, r->length, NULL) < 0) return;
     char p[PATH_CAP + 80], tmp[PATH_CAP + 120];
     in_path(iid, p);
-    if (pack_find(PACK_IN, iid) || file_exists(p)) return;
+    if (pack_has(PACK_IN, iid) || file_exists(p)) return;
     int gs = stage == GFX_STAGE_GS;
     InHeader h = {IN_MAGIC, gs ? GS_IN_VERSION : IN_VERSION, (uint32_t)stage, r->length, r->c1_len,
                   gs ? GS_ANS_PACKED : LEGACY_ANS_SIZE};
@@ -2775,7 +2845,7 @@ static int in_load_from(const uint8_t iid[32], Inputs *in, int packed) {
 }
 
 static int in_load(const uint8_t iid[32], Inputs *in) {
-    return (pack_n && in_load_from(iid, in, 1)) || in_load_from(iid, in, 0);
+    return (pack_any() && in_load_from(iid, in, 1)) || in_load_from(iid, in, 0);
 }
 
 // Portable v2 caches must retain their original inputs, even on the memory fast
@@ -2783,7 +2853,7 @@ static int in_load(const uint8_t iid[32], Inputs *in) {
 static int input_matches_cached(const GfxShader *s, const uint8_t iid[32]) {
     int portable = s->stage == GFX_STAGE_GS && s->geometry.version == GFX_GEOMETRY_PASSTHROUGH_VERSION;
     int requires_provenance = portable;
-    for (int packed = pack_n ? 1 : 0; packed >= 0; packed--) {
+    for (int packed = pack_any() ? 1 : 0; packed >= 0; packed--) {
         Inputs in;
         if (!in_load_from(iid, &in, packed)) continue;
         // Classify the source as well as the output: a wrong-stage/v1 cached
@@ -2824,7 +2894,7 @@ static GfxShader *input_disk_load(const uint8_t key[32], const uint8_t iid[32]) 
     shader_free(s);
     // A valid JSON/SPIR-V pair in the pack may still describe different inputs.
     // Preserve loose replacement fallback after the stronger v2 admission check.
-    s = pack_n ? disk_load_from(key, iid, 0, REFLECT_LOWERED_BODY) : NULL;
+    s = pack_any() ? disk_load_from(key, iid, 0, REFLECT_LOWERED_BODY) : NULL;
     if (s && !input_matches_cached(s, iid)) { shader_free(s); s = NULL; }
     return s;
 }
@@ -3171,7 +3241,7 @@ static void warm_worker(void *arg) {
             key_of_input(iid, key);
             key_hex(key, hex);
             snprintf(p, PATH_CAP + 80, "%s/%s.spv", cache_dir, hex);
-            if (pack_find(PACK_SPV, key) || file_exists(p)) plat_inc32(&w->other_cached);
+            if (pack_has(PACK_SPV, key) || file_exists(p)) plat_inc32(&w->other_cached);
             else gfx_shader_load_input(iid, 1);
         }
         plat_inc64(&w->done);
@@ -3210,12 +3280,21 @@ static size_t other_inputs(const uint8_t (*named)[32], size_t n_named, uint8_t (
     snprintf(dir, sizeof dir, "%s/in", cache_dir);
     InList l = {.named = named, .n_named = n_named};
     char name[68];
-    for (uint32_t i = 0; i < pack_n; i++) {   // the packed inputs, under the name their loose file would have
-        if (pack_ix[i].kind != PACK_IN) continue;
-        key_hex(pack_ix[i].name, name);
+    for (uint32_t i = 0; i < base_pack.n; i++) {   // the packed inputs, under the name their loose file would have
+        if (base_pack.ix[i].kind != PACK_IN) continue;
+        key_hex(base_pack.ix[i].name, name);
         memcpy(name + 64, ".in", 4);
         if (!in_collect(name, &l)) break;
     }
+    plat_mutex_lock_shared(&user_pack_lock);
+    for (uint32_t i = 0; i < user_pack.n; i++) {
+        if (user_pack.ix[i].kind != PACK_IN) continue;
+        if (base_pack.n && pack_find_in(&base_pack, PACK_IN, user_pack.ix[i].name)) continue;
+        key_hex(user_pack.ix[i].name, name);
+        memcpy(name + 64, ".in", 4);
+        if (!in_collect(name, &l)) break;
+    }
+    plat_mutex_unlock_shared(&user_pack_lock);
     plat_file_list(dir, ".in", in_collect, &l);   // in_store writes no loose file for a packed input: no duplicates
     return *out = l.v, l.n;
 }
@@ -3771,4 +3850,204 @@ size_t gfx_shader_warm_list(GfxWarmEnt **out) {
     rt_log("gfx_shader: warm list: %zu variants (%zu met in play, %zu prepared)", n, na, np);
     *out = e;
     return n;
+}
+
+// ---- clean-exit delta user pack (<cache>/shader-cache-user.pack)
+typedef struct {
+    uint8_t name[32];
+    uint32_t kind;
+    int from_loose;          // 1: read from loose file path; 0: read from existing user_pack[old_idx]
+    uint32_t old_idx;
+    char *path;              // heap path for from_loose == 1
+} FoldItem;
+
+typedef struct {
+    FoldItem *v;
+    size_t n, cap;
+    uint32_t kind;
+    const char *dir;
+    size_t ext_len;
+} FoldScan;
+
+static int fold_scan_cb(const char *file, void *ctx) {
+    FoldScan *fs = ctx;
+    size_t fl = strlen(file);
+    if (fl != 64 + fs->ext_len) return 1;
+    char h[65];
+    memcpy(h, file, 64);
+    h[64] = 0;
+    uint8_t name[32];
+    if (!hex32(h, name)) return 1;
+    if (fs->n == fs->cap) {
+        size_t nc = fs->cap ? fs->cap * 2 : 256;
+        FoldItem *nv = realloc(fs->v, nc * sizeof *nv);
+        if (!nv) return 0;
+        fs->v = nv;
+        fs->cap = nc;
+    }
+    size_t pl = strlen(fs->dir) + 1 + fl + 1;
+    char *path = malloc(pl);
+    if (!path) return 0;
+    snprintf(path, pl, "%s/%s", fs->dir, file);
+    FoldItem *it = &fs->v[fs->n++];
+    memcpy(it->name, name, 32);
+    it->kind = fs->kind;
+    it->from_loose = 1;
+    it->old_idx = 0;
+    it->path = path;
+    return 1;
+}
+
+static int fold_cmp(const void *pa, const void *pb) {
+    const FoldItem *a = pa, *b = pb;
+    if (a->kind != b->kind) return a->kind < b->kind ? -1 : 1;
+    int c = memcmp(a->name, b->name, 32);
+    if (c) return c;
+    // Loose file wins over existing user_pack entry for the same (kind, name).
+    return b->from_loose - a->from_loose;
+}
+
+void gfx_shader_fold_user_pack(void) {
+    static volatile int32_t once;
+    if (plat_xchg32(&once, 1)) return;
+    if (!cache_dir[0]) return;
+    if (n_pack_hits || n_loose_hits || n_xlated) {
+        rt_log("gfx_shader: cache summary: %lld pack hits, %lld loose hits, %lld newly translated",
+               (long long)n_pack_hits, (long long)n_loose_hits, (long long)n_xlated);
+    }
+    const char *en = cfg_get("TOTK_SHADER_USER_PACK");
+    if (en && !strcmp(en, "0")) return;
+
+    double t0 = (double)plat_now_ms();
+    FoldScan sc = {0};
+    char in_dir[PATH_CAP + 16];
+    snprintf(in_dir, sizeof in_dir, "%s/in", cache_dir);
+    sc.dir = cache_dir;
+    sc.kind = PACK_SPV; sc.ext_len = 4; plat_file_list(cache_dir, ".spv", fold_scan_cb, &sc);
+    sc.kind = PACK_RES; sc.ext_len = 9; plat_file_list(cache_dir, ".res.json", fold_scan_cb, &sc);
+    sc.kind = PACK_USE; sc.ext_len = 4; plat_file_list(cache_dir, ".use", fold_scan_cb, &sc);
+    sc.dir = in_dir;
+    sc.kind = PACK_IN;  sc.ext_len = 3; plat_file_list(in_dir, ".in", fold_scan_cb, &sc);
+    size_t n_loose = sc.n;
+    if (!n_loose) {
+        free(sc.v);
+        return;
+    }
+
+    plat_mutex_lock(&user_pack_lock);
+    // Merge existing shader-cache-user.pack entries (leaving the large read-only shader-cache.pack untouched).
+    if (user_pack.n) {
+        size_t need = sc.n + user_pack.n;
+        if (need > sc.cap) {
+            FoldItem *nv = realloc(sc.v, need * sizeof *nv);
+            if (nv) { sc.v = nv; sc.cap = need; }
+        }
+        if (sc.cap >= need) {
+            for (uint32_t i = 0; i < user_pack.n; i++) {
+                if (base_pack.n && pack_find_in(&base_pack, user_pack.ix[i].kind, user_pack.ix[i].name)) continue;
+                FoldItem *it = &sc.v[sc.n++];
+                memcpy(it->name, user_pack.ix[i].name, 32);
+                it->kind = user_pack.ix[i].kind;
+                it->from_loose = 0;
+                it->old_idx = i;
+                it->path = NULL;
+            }
+        }
+    }
+
+    qsort(sc.v, sc.n, sizeof *sc.v, fold_cmp);
+    // Deduplicate sorted entries (loose entry precedes old user_pack entry on tie).
+    size_t uniq = 0;
+    for (size_t i = 0; i < sc.n; i++) {
+        if (uniq && sc.v[uniq - 1].kind == sc.v[i].kind && !memcmp(sc.v[uniq - 1].name, sc.v[i].name, 32)) {
+            free(sc.v[i].path);
+            continue;
+        }
+        sc.v[uniq++] = sc.v[i];
+    }
+
+    char out_path[PATH_CAP + 48], tmp_path[PATH_CAP + 64];
+    snprintf(out_path, sizeof out_path, "%s/shader-cache-user.pack", cache_dir);
+    snprintf(tmp_path, sizeof tmp_path, "%s/shader-cache-user.pack.%u.tmp", cache_dir, (unsigned)plat_process_id());
+
+    FILE *f = fopen(tmp_path, "wb");
+    PackEnt *ix = f ? calloc(uniq ? uniq : 1, sizeof *ix) : NULL;
+    char **to_del = f && ix ? calloc(n_loose ? n_loose : 1, sizeof *to_del) : NULL;
+    size_t n_del = 0, out_n = 0;
+    uint64_t off = 16ull + (uint64_t)uniq * sizeof(PackEnt);
+    int ok = f && ix && to_del;
+    if (ok) {
+        uint8_t zero[4096] = {0};
+        uint64_t rem = off;
+        while (rem && ok) {
+            size_t chunk = rem > sizeof zero ? sizeof zero : (size_t)rem;
+            if (fwrite(zero, 1, chunk, f) != chunk) ok = 0;
+            rem -= chunk;
+        }
+    }
+    for (size_t i = 0; ok && i < uniq; i++) {
+        uint8_t *data = NULL;
+        uint64_t sz = 0;
+        if (sc.v[i].from_loose) {
+            data = read_file(sc.v[i].path, &sz);
+            if (data && (sc.v[i].kind == PACK_USE ? sz == 20 : sz > 0) && sz <= 0xffffffffull) {
+                to_del[n_del++] = sc.v[i].path;
+            } else {
+                free(data);
+                data = NULL;
+            }
+        } else if (sc.v[i].old_idx < user_pack.n) {
+            const PackEnt *oe = &user_pack.ix[sc.v[i].old_idx];
+            if (oe->size && (sc.v[i].kind == PACK_USE ? oe->size == 20 : 1)) {
+                data = malloc(oe->size);
+                if (data && pack_read_at_from(&user_pack, oe->offset, data, oe->size)) sz = oe->size;
+                else { free(data); data = NULL; }
+            }
+        }
+        if (!data) continue;
+        if (fwrite(data, 1, (size_t)sz, f) != (size_t)sz) { ok = 0; free(data); break; }
+        memcpy(ix[out_n].name, sc.v[i].name, 32);
+        ix[out_n].kind = sc.v[i].kind;
+        ix[out_n].size = (uint32_t)sz;
+        ix[out_n].offset = off;
+        off += sz;
+        out_n++;
+        free(data);
+    }
+    if (ok) {
+        uint8_t head[16] = {'T', 'K', 'S', 'P', 'A', 'C', 'K', '1', 0, 0, 0, 0, 0, 0, 0, 0};
+        uint32_t cnt = (uint32_t)out_n;
+        memcpy(head + 8, &cnt, 4);
+        if (plat_fseek64(f, 0, SEEK_SET) != 0 || fwrite(head, 1, sizeof head, f) != sizeof head ||
+            (out_n && fwrite(ix, sizeof *ix, out_n, f) != out_n) || !plat_file_sync(f))
+            ok = 0;
+    }
+    if (f) fclose(f);
+
+    if (ok && out_n) {
+        if (user_pack.file) {
+            plat_file_close(user_pack.file);
+            user_pack.file = NULL;
+        }
+        free(user_pack.ix);
+        user_pack.ix = NULL;
+        user_pack.n = 0;
+        if (plat_file_replace(tmp_path, out_path)) {
+            for (size_t i = 0; i < n_del; i++) plat_file_delete(to_del[i]);
+            plat_fs_rmdir(in_dir);   // removes in/ only if empty
+            rt_log("gfx_shader: folded %zu loose files into shader-cache-user.pack (%zu entries, %.1f MiB) in %.0f ms",
+                   n_del, out_n, (double)off / (1024.0 * 1024.0), (double)plat_now_ms() - t0);
+        } else {
+            plat_file_delete(tmp_path);
+            rt_log("gfx_shader: could not replace %s; loose files kept", out_path);
+        }
+    } else {
+        plat_file_delete(tmp_path);
+    }
+    plat_mutex_unlock(&user_pack_lock);
+
+    for (size_t i = 0; i < uniq; i++) free(sc.v[i].path);
+    free(sc.v);
+    free(ix);
+    free(to_del);
 }

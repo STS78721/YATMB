@@ -79,6 +79,7 @@ void gfx_window_closed(void) {
     rt_log("gfx: window closed; exiting");
     fs_save_flush();
     vk_pipeline_save();
+    gfx_shader_fold_user_pack();
     prof_write();   // plat_exit runs no atexit handlers
     plat_exit(0);
 }
