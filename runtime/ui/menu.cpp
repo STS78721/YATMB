@@ -509,7 +509,7 @@ static const int kSizes[][2] = {{1280, 720}, {1366, 768}, {1600, 900}, {1920, 10
 enum { MAX_SIZES = sizeof kSizes / sizeof *kSizes + 1 };
 
 static void row_window_size(void) {
-    if (cfg_bool("NS2_FULLSCREEN")) opt_disable_next(UI_MENU_WINDOWED_ONLY);
+    if (strcmp(cfg_value("NS2_FULLSCREEN"), "0") != 0) opt_disable_next(UI_MENU_WINDOWED_ONLY);
     int sz[MAX_SIZES][2], n = 0, mw = 0, mh = 0, cw = 0, ch = 0;
     int have = gfx_window_monitor_size(&mw, &mh);
     int cur_ok = sscanf(cfg_value("NS2_WINDOW_SIZE"), "%dx%d", &cw, &ch) == 2;
@@ -711,7 +711,9 @@ static void tab_display(float scale) {
         res_apply_live();
         cfg_save();
     }
-    opt_toggle("NS2_FULLSCREEN", UI_MENU_FULLSCREEN, UI_MENU_FULLSCREEN_DESC);
+    static const char *const fs_vals[] = {"0", "1", "2"};
+    static const char *const fs_names[] = {"Windowed", "Fullscreen", "Borderless (DWM-Safe)"};
+    opt_choice_list("NS2_FULLSCREEN", UI_MENU_FULLSCREEN, fs_vals, fs_names, 3, UI_MENU_FULLSCREEN_DESC);
     row_window_size();
     static const UiTextId present[] = {UI_MENU_PRESENT_MAILBOX, UI_MENU_PRESENT_VSYNC, UI_MENU_PRESENT_IMMEDIATE};
     opt_choice("NS2_VK_PRESENT", UI_MENU_PRESENT, present, 3, UI_MENU_PRESENT_DESC, present_note());

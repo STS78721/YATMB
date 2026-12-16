@@ -3078,6 +3078,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "st-sm86",
+ "st-sm86-spirv",
  "zip",
  "zstd",
  "zstd-safe",

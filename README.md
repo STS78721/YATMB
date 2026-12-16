@@ -9,13 +9,13 @@
 *A 100% Pure-Rust static recompilation of the Nintendo Switch 2 game, not an emulator.*
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux%20%26%20Steam%20Deck-0078D6?style=for-the-badge&logo=linux&logoColor=white)](#-requirements)
-[![Toolchain](https://img.shields.io/badge/toolchain-Pure%20Rust%200.6.2-CE422B?style=for-the-badge&logo=rust&logoColor=white)](#-under-the-hood)
+[![Toolchain](https://img.shields.io/badge/toolchain-Pure%20Rust%200.6.3-CE422B?style=for-the-badge&logo=rust&logoColor=white)](#-under-the-hood)
 [![Vulkan](https://img.shields.io/badge/Vulkan-1.3%20%2F%201.4%20Auto-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#-under-the-hood)
 [![Game version](https://img.shields.io/badge/game-1.0.2-60E244?style=for-the-badge&labelColor=0C1E12)](#-quick-start)
-[![Release](https://img.shields.io/badge/release-0.6.2-FFE060?style=for-the-badge&labelColor=0C1E12)](https://github.com/STS78721/YATMB/releases/tag/0.6.2)
+[![Release](https://img.shields.io/badge/release-0.6.3-FFE060?style=for-the-badge&labelColor=0C1E12)](https://github.com/STS78721/YATMB/releases/tag/0.6.3)
 [![License](https://img.shields.io/badge/license-GPL--3.0%2B-blue?style=for-the-badge)](#-credits--licence)
 
-**[Quick start](#-quick-start)** · **[Upgrading](#-upgrading-from-earlier-versions)** · **[Features](#-highlights)** · **[Status](#-status-062)** · **[How it works](#-under-the-hood)** · **[Changelog](CHANGELOG.md)** · **[Credits](#-credits--licence)**
+**[Quick start](#-quick-start)** · **[Upgrading](#-upgrading-from-earlier-versions)** · **[Features](#-highlights)** · **[Status](#-status-063)** · **[How it works](#-under-the-hood)** · **[Changelog](CHANGELOG.md)** · **[Credits](#-credits--licence)**
 
 </div>
 
@@ -25,7 +25,7 @@
 > **No game files are included.** You need your own legally dumped copy of **Yoshi and the Mysterious Book (1.0.2)** (either a `.nup` container or `ExeFS` and `RomFS` dump folders). This repository contains only the recompiler, runtime, launcher, and setup tools.
 
 > [!NOTE]
-> **What's New in `0.6.2`:** Fixes offline **PREWARM SHADERS** timeouts and loose-file buildup ([#41](https://github.com/STS78721/YATMB/issues/41)) by folding each batch's loose shaders incrementally into temporary batch archives (20× fewer peak files on NTFS/Defender), replacing recursive directory scans with an O(1) timestamp watchdog, and streaming live packing progress into a single `shader-cache.pack` — building on `0.6.1`'s Pascal CTA register guard, resilient `gpu_name`-first GPU picker, compute breadcrumbs, and `shader-cache-user.pack` delta packing, plus `0.6.0`'s Native UE5 HDR10, Stereoscopic 3D / LeiaSR, 6K/8K, 32:9 / `Window` Hor+/Vert+ HUD docking, and BYO-DLL DLSS 5 Neural Rendering!
+> **What's New in `0.6.3`:** Direct in-process Rayon shader prewarming with Zstd-compressed **`TKSPACK2`** shader packs cuts full 84,505-shader offline prewarm from **`~11.2 min` → `~2.0 min` (`63 s` pure compile + pack)** with **zero loose files**, **zero GPU driver cache overflow**, and **`3.5×` smaller disk usage (`7.04 GiB → 2.00 GiB`)** ([#41](https://github.com/STS78721/YATMB/issues/41)). Adds UE5 vertex-attribute inference (**`99.5%` first-boot pack hit rate**, **`100%` warm-boot**), **`32 ms` synchronous recorded compute prewarm** (down from `23.4 s / 6.1 GB`), Chapter 6 Ampere opcodes (`UIMAD.WIDE`, `USHF.L`, `REDUX.AND`/`XOR`, unlocking `+31` compute shaders, [#43](https://github.com/STS78721/YATMB/issues/43)), Windows 11 **3-mode Fullscreen (`Borderless DWM-Safe`) + automatic virtual-display guard**, and the Linux x86-64 fiber stack alignment fix!
 
 > [!TIP]
 > **Clean Zero-Config Defaults:** SteelTemple YATMB launches on a safe, hardware-agnostic baseline (`1920x1080` windowed, Original internal resolution, `16:9 / Fit`, `hud_position = 16:9`, V-Sync `FIFO`, Storybook Meadow `F1` menu, `16x` anisotropic filtering, AMD FSR, Frame Generation Off, Reflex/Anti-Lag 2 Off, Experimental Frame Warp Off, HDR10 Off, Stereoscopic 3D Off, DLSS 5 Off, `memory = auto`, `60 FPS` limit, Auto system language & GPU) with no personal `.ini` settings bundled. Customize resolution up to native `8K (4320p)`, ultrawide `21:9` / `32:9` / `Window`, HDR10, Stereoscopic 3D, DLSS / FSR 4 / FSR 3.1 / XeSS 2 / NIS / MAKO, Frame Generation, themes, and controls anytime in **YATMBLauncher** or in-game (`F1`).
@@ -60,7 +60,7 @@ Zero Python runtime, zero `.NET` / C# shader translator. All 5 ARM64 modules (`m
 Press **F1** or **Esc** (or **Back + Y** on a controller) for the native settings overlay in the **Storybook Meadow** theme, with live switching to **Light (White)** and **Dark (Black)** themes, live telemetry (`F10`), hardware-aware options (unsupported vendor features stay hidden), and config saving to `yatmb.ini`.
 
 ### 🖥️ Native Setup Wizard, Linux / Steam Deck AppImage & 1-Click Updates
-Install cleanly on Windows with **`SteelTemple-YATMB-0.6.2-Full-Setup-Wizard.exe`** or the portable archive, or run **`SteelTemple-YATMB-0.6.2-x86_64.AppImage`** directly on Linux & Steam Deck (SteamOS 3.x / glibc 2.31+, zero system compilers required). The native Rust **YATMBLauncher** verifies your `1.0.2` `.nup` or dump folders, builds `yatmb` locally with bundled LLVM & Ninja, pre-warms shaders, and checks GitHub Releases for 1-click updates.
+Install cleanly on Windows with **`SteelTemple-YATMB-0.6.3-Full-Setup-Wizard.exe`** or the portable archive, or run **`SteelTemple-YATMB-0.6.3-x86_64.AppImage`** directly on Linux & Steam Deck (SteamOS 3.x / glibc 2.31+, zero system compilers required). The native Rust **YATMBLauncher** verifies your `1.0.2` `.nup` or dump folders, builds `yatmb` locally with bundled LLVM & Ninja, pre-warms all 84,505 shaders directly in-process into a compact `2.0 GiB` Zstd `TKSPACK2` archive, and checks GitHub Releases for 1-click updates.
 
 ### 🕹️ Controllers, 5.1 Surround & 14 Official Locales
 Supports Xbox, DualSense, Steam Deck / Steam Controller, Nintendo Switch / Switch 2 Pro controllers, and keyboard in both Docked and Handheld modes, discrete **5.1 Surround** and Stereo audio, native H.264 movies (Media Foundation on Windows; bundled LGPL FFmpeg H.264 on Linux/Steam Deck), and all **14 official game languages** (`Auto` + `en-US`, `en-GB`, `ja`, `fr`, `fr-CA`, `de`, `it`, `es`, `es-419`, `nl`, `pt-BR`, `ko`, `zh-Hans`, `zh-Hant`) with safe locale fallback.
@@ -69,7 +69,7 @@ Supports Xbox, DualSense, Steam Deck / Steam Controller, Nintendo Switch / Switc
 </tr>
 </table>
 
-## 📊 Status (`0.6.2`)
+## 📊 Status (`0.6.3`)
 
 | Area | State |
 |---|---|
@@ -93,10 +93,10 @@ Supports Xbox, DualSense, Steam Deck / Steam Controller, Nintendo Switch / Switc
 
 ### Windows
 
-**1. Install SteelTemple YATMB `0.6.2`**
+**1. Install SteelTemple YATMB `0.6.3`**
 
-Download **`0.6.2`** from the **[Releases page](https://github.com/STS78721/YATMB/releases/tag/0.6.2)**:
-- Run **`SteelTemple-YATMB-0.6.2-Full-Setup-Wizard.exe`** (no administrator rights required), or extract **`SteelTemple-YATMB-0.6.2-Portable-StandAlone.zip`**.
+Download **`0.6.3`** from the **[Releases page](https://github.com/STS78721/YATMB/releases/tag/0.6.3)**:
+- Run **`SteelTemple-YATMB-0.6.3-Full-Setup-Wizard.exe`** (no administrator rights required), or extract **`SteelTemple-YATMB-0.6.3-Portable-StandAlone.zip`**.
 
 **2. Build `yatmb.exe` from your Yoshi and the Mysterious Book 1.0.2 dump**
 
@@ -109,29 +109,29 @@ YATMBLauncher verifies all 7 `1.0.2` ExeFS SHA-256 hashes, indexes RomFS (readin
 
 **1. Download the self-contained AppImage**
 
-Download **`SteelTemple-YATMB-0.6.2-x86_64.AppImage`** from the **[Releases page](https://github.com/STS78721/YATMB/releases/tag/0.6.2)** (includes bundled LLVM Clang, pruned Steam Runtime 3 `sniper` sysroot, Ninja, SDL3, FFmpeg H.264, `st-recomp`, `ns2_xlate`, and `YATMBLauncher` — zero Python, zero `.NET`, no system compilers required):
+Download **`SteelTemple-YATMB-0.6.3-x86_64.AppImage`** from the **[Releases page](https://github.com/STS78721/YATMB/releases/tag/0.6.3)** (includes bundled LLVM Clang, pruned Steam Runtime 3 `sniper` sysroot, Ninja, SDL3, FFmpeg H.264, `st-recomp`, `ns2_xlate`, and `YATMBLauncher` — zero Python, zero `.NET`, no system compilers required):
 
 ```bash
-chmod +x SteelTemple-YATMB-0.6.2-x86_64.AppImage
-./SteelTemple-YATMB-0.6.2-x86_64.AppImage
+chmod +x SteelTemple-YATMB-0.6.3-x86_64.AppImage
+./SteelTemple-YATMB-0.6.3-x86_64.AppImage
 ```
 
 **2. Build & play (Desktop Mode on Steam Deck)**
 
 - Open **Setup & Build** in **YATMBLauncher**, select your `1.0.2` `.nup` or `exefs/` + `romfs/` dump folder, and click **RUN SETUP & BUILD GAME**.
 - All writable data (built `yatmb` binary, `romfs_packed/`, `yatmb.ini`, shader cache, and `profile/` saves) is stored cleanly under **`~/.local/share/SteelTemple-YATMB`** (override anytime with `YATMB_DATA_DIR=/path/to/dir`).
-- Click **PLAY YOSHI AND THE MYSTERIOUS BOOK**, or run **`./SteelTemple-YATMB-0.6.2-x86_64.AppImage --play`** directly.
+- Click **PLAY YOSHI AND THE MYSTERIOUS BOOK**, or run **`./SteelTemple-YATMB-0.6.3-x86_64.AppImage --play`** directly.
 
 **3. SteamOS Gaming Mode (optional)**
 
-- In Desktop Mode, right-click `SteelTemple-YATMB-0.6.2-x86_64.AppImage` → **Add to Steam** (or add `~/.local/share/SteelTemple-YATMB/yatmb` directly after first-time build).
+- In Desktop Mode, right-click `SteelTemple-YATMB-0.6.3-x86_64.AppImage` → **Add to Steam** (or add `~/.local/share/SteelTemple-YATMB/yatmb` directly after first-time build).
 - Under **Properties → Launch Options**, add `--play` on the AppImage entry to jump straight into the game from Gaming Mode, and set **Compatibility** OFF (it runs natively on Linux Vulkan without Proton).
-- If FUSE is unavailable on your distro, run with `APPIMAGE_EXTRACT_AND_RUN=1 ./SteelTemple-YATMB-0.6.2-x86_64.AppImage`.
+- If FUSE is unavailable on your distro, run with `APPIMAGE_EXTRACT_AND_RUN=1 ./SteelTemple-YATMB-0.6.3-x86_64.AppImage`.
 
 ## 🔄 Upgrading from earlier versions
 
-- **From `0.3.0+` / `0.5.x` / `0.6.x` (Windows & Linux):** Click **Check Updates** right inside **YATMBLauncher** for 1-click in-app updates, then click **Update & Relink v0.6.2** to link the updated `0.6.2` runtime into your existing built game (your saves, `yatmb.ini`, dumps, and mods are preserved).
-- **From `0.1.x` / `0.2.0` (Windows):** Run **`SteelTemple-YATMB-0.6.2-Full-Setup-Wizard.exe`** over your existing folder (or extract **`SteelTemple-YATMB-0.6.2-Update.zip`**). Legacy Python files are cleaned automatically while preserving `profile/`, `yatmb.ini`, `exefs/`, `romfs_packed/`, and `mods/`.
+- **From `0.3.0+` / `0.5.x` / `0.6.x` (Windows & Linux):** Click **Check Updates** right inside **YATMBLauncher** for 1-click in-app updates, then click **Update & Relink v0.6.3** to link the updated `0.6.3` runtime into your existing built game (your saves, `yatmb.ini`, dumps, and mods are preserved).
+- **From `0.1.x` / `0.2.0` (Windows):** Run **`SteelTemple-YATMB-0.6.3-Full-Setup-Wizard.exe`** over your existing folder (or extract **`SteelTemple-YATMB-0.6.3-Update.zip`**). Legacy Python files are cleaned automatically while preserving `profile/`, `yatmb.ini`, `exefs/`, `romfs_packed/`, and `mods/`.
 
 ## 🖥️ Requirements
 

@@ -3,7 +3,7 @@
   "short_name": "yatmb",
   "display_name": "Yoshi and the Mysterious Book",
   "subtitle": "SteelTemple YATMB  \u00b7  Native PC Recompilation",
-  "port_version": "0.6.2",
+  "port_version": "0.6.3",
   "display_version": "1.0.2",
   "exe_name": "yatmb.exe",
   "ini_name": "yatmb.ini",
@@ -133,8 +133,8 @@
   "shaders": {
     "separate_samplers": false,
     "no_iostore": false,
-    "batch_size": 4000,
-    "max_code_bytes": 32768,
+    "batch_size": 10000,
+    "max_code_bytes": 131072,
     "idle_timeout_secs": 90,
     "batch_timeout_secs": 600,
     "skip_stalled_batches": true

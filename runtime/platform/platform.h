@@ -252,9 +252,13 @@ void plat_file_mkdir_p(const char *path);                 // creates every missi
 uint8_t *plat_file_read(const char *path, uint64_t *size);
 int plat_file_write(const char *path, const void *data, size_t n);   // create or truncate; 1 when all n bytes landed
 int plat_file_replace(const char *from, const char *to);  // rename, replacing to (write-through); 1 on success
+int plat_file_replace_nosync(const char *from, const char *to); // atomic rename without fsync/write-through (for recomputable caches)
 // Writes path.<pid>.<tid>.tmp, flushes it to the disk and renames it over path: a crash leaves the old file or the new
 // one, never a torn or zero-filled one. 1 on success.
 int plat_file_write_atomic(const char *path, const void *data, size_t n);
+// Atomic temp+rename without FlushFileBuffers/fsync: safe against partial reads by concurrent threads/processes while
+// avoiding NVMe fsync barriers on recomputable shader caches.
+int plat_file_write_cache(const char *path, const void *data, size_t n);
 int plat_file_flush(const char *path);                   // flushes a written file's data to the disk; 1 on success
 int plat_file_sync(FILE *f);                              // fflush, then the file's data to the disk; 1 on success
 // fseek and ftell with 64-bit offsets (a long is 32 bits on Windows).

@@ -1838,11 +1838,7 @@ impl<'a> LowerCtx<'a> {
                 let bitwise_or = insn.words[2] == 0x4000;
                 let bitwise_xor = insn.words[2] == 0x8000;
                 let sum = insn.words[2] == 0xc000;
-                let supported = if self.options.native_redux {
-                    sum || maximum || minimum || bitwise_or || bitwise_and || bitwise_xor
-                } else {
-                    sum || maximum || minimum || bitwise_or
-                };
+                let supported = sum || maximum || minimum || bitwise_or || bitwise_and || bitwise_xor;
                 if target == u32::MAX
                     || target == 255
                     || insn.words[1] != 0
@@ -1882,8 +1878,11 @@ impl<'a> LowerCtx<'a> {
                         | (7u64 << 45)
                         | (1u64 << 48),
                 );
+                let all_ones_id = (minimum && !is_signed) || bitwise_and;
                 let identity = if minimum {
                     if is_signed { 0x7fff_ffffu32 } else { u32::MAX }
+                } else if bitwise_and {
+                    u32::MAX
                 } else if maximum && is_signed {
                     0x8000_0000u32
                 } else {
@@ -1931,7 +1930,7 @@ impl<'a> LowerCtx<'a> {
                                 | (251u64 << 8)
                                 | (252u64 << 20)
                                 | (7u64 << 48)
-                                | (if minimum {
+                                | (if all_ones_id {
                                     (1u64 << 41) | (1u64 << 40)
                                 } else {
                                     0
@@ -1947,6 +1946,14 @@ impl<'a> LowerCtx<'a> {
                                 | ((if minimum { 7u64 } else { 15u64 }) << 39)
                                 | ((u64::from(is_signed)) << 48),
                         );
+                    } else if bitwise_and {
+                        self.emit(
+                            0x5c40_0000_0007_0000u64
+                                | (target as u64)
+                                | ((target as u64) << 8)
+                                | (251u64 << 20)
+                                | (7u64 << 48),
+                        );
                     } else if bitwise_or {
                         self.emit(
                             0x5c40_0000_0007_0000u64
@@ -1954,6 +1961,15 @@ impl<'a> LowerCtx<'a> {
                                 | ((target as u64) << 8)
                                 | (251u64 << 20)
                                 | (1u64 << 41)
+                                | (7u64 << 48),
+                        );
+                    } else if bitwise_xor {
+                        self.emit(
+                            0x5c40_0000_0007_0000u64
+                                | (target as u64)
+                                | ((target as u64) << 8)
+                                | (251u64 << 20)
+                                | (2u64 << 41)
                                 | (7u64 << 48),
                         );
                     } else {

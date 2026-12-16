@@ -10,7 +10,10 @@ romfs = ./romfs_packed
 [display]
 window_size = 1920x1080
 output_res = 1920x1080
+# fullscreen = 0 (0 = Windowed, 1 = Fullscreen, 2 = Borderless [DWM-Safe])
 fullscreen = 0
+# dwm_safe_fullscreen = auto (auto = DWM-safe on virtual/indirect displays like ParsecVDA/IddCx, 1 = always, 0 = off)
+# dwm_safe_fullscreen = auto
 # aspect = fit (also supports auto, window [Hor+/Vert+], 16:9, 21:9 ultrawide, 32:9 super ultrawide, 16:10, or stretch).
 # The resolution setting counts lines: 2160 at 32:9 is 7680x2160.
 aspect = fit

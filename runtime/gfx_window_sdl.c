@@ -110,7 +110,7 @@ static void apply_settings(void) {
         set_pixel_size(w, h);
         if (is_fullscreen() || (fs && !fs_changed)) SDL_SetWindowFullscreen(g_win, true);
     }
-    if (fs_changed && fs != is_fullscreen()) set_fullscreen(fs);
+    if (fs_changed && (fs != 0) != is_fullscreen()) set_fullscreen(fs != 0);
 }
 
 void gfx_window_apply_settings(void) {

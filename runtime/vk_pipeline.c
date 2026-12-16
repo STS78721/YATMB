@@ -1777,9 +1777,11 @@ static PipeMod make_stage_mod_linked(const GfxShader *src, const uint32_t *w, ui
         fmz = spirv_fmz(w, words, fmz_mode, &fmz_n, &nm, &nf);
         if (fmz) {
             w = fmz, words = fmz_n;
-            uint64_t h = 0xcbf29ce484222325ull;
-            for (uint64_t i = 0; i < words * 4; i++) h = (h ^ ((const uint8_t *)w)[i]) * 0x100000001b3ull;
-            rt_log("vk: FMZ rewrite %016llx mul=%u fma=%u", (unsigned long long)h, nm, nf);
+            if (rt_trace & RT_TRACE_GFX) {
+                uint64_t h = 0xcbf29ce484222325ull;
+                for (uint64_t i = 0; i < words * 4; i++) h = (h ^ ((const uint8_t *)w)[i]) * 0x100000001b3ull;
+                rt_log("vk: FMZ rewrite %016llx mul=%u fma=%u", (unsigned long long)h, nm, nf);
+            }
         }
     }
     spv_dump(w, words, src);
@@ -4331,7 +4333,7 @@ static Layout *compute_layout(const GfxShader *cs, Bindings *B, const char **why
 // A draw that meets such a variant in a new pipeline then gets its libraries from libs[] or the driver cache and
 // fast-links (gpl_link). TOTK_LIB_PREBUILD=0 turns the boot part off, =N stops it after N variants;
 // TOTK_LIB_PREBUILD_THREADS sets its thread count.
-#define LB_MAX_THREADS 16
+#define LB_MAX_THREADS 24
 
 static struct {
     GfxWarmEnt *e;
@@ -4553,13 +4555,13 @@ static void lb_report(const char *how) {
 // Boot: compute pipelines and kept libraries, all entered for the process.
 static void lb_worker(void *arg) {
     (void)arg;
-    plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
+    if (LB.idle) plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
     for (;;) {
         size_t i = (size_t)plat_inc64(&LB.next) - 1;
         if (i >= LB.n || LB.stop) break;
-        plat_thread_priority(PLAT_PRIO_NORMAL);   // gfx_shader's cache lock, disk reads
+        if (LB.idle) plat_thread_priority(PLAT_PRIO_NORMAL);   // gfx_shader's cache lock, disk reads
         const GfxShader *sh = gfx_shader_load_input(LB.e[i].iid, 0);
-        plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
+        if (LB.idle) plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
         if (!sh) {
             plat_mutex_lock(&LB.stat);
             LB.noshader++;
@@ -4595,11 +4597,17 @@ static void lb_start(const uint32_t pr_hist[16], const uint32_t fs_hist[4]) {
     const char *te = cfg_get("TOTK_LIB_PREBUILD_THREADS");   // no fixed default: a quarter of the CPUs when unset
     if (!A.on || !cfg_bool("TOTK_LIB_PREBUILD")) return;
     GfxWarmEnt *all = NULL;
-    size_t total = gfx_shader_warm_list(&all), n = 0, n_cs = 0;
+    size_t total = gfx_shader_warm_list(&all), n = 0, n_cs = 0, n_cs_all = 0;
+    for (size_t i = 0; i < total; i++)
+        if (all[i].stage == GFX_STAGE_CS) n_cs_all++;
+    // On UE5-scale shader libraries (thousands of offline-prepared compute shaders), prebuilding every unused compute
+    // pipeline at boot spends 20+ seconds and 5+ GiB of RAM competing with live gameplay. Prebuild recorded (prio == 0)
+    // compute shaders unconditionally, and include speculative offline-prepared compute shaders only on compact sets.
+    int cs_recorded_only = n_cs_all > 512;
     LB.keep_n = ke && *ke ? atoi(ke) : 0;
     LB.e = malloc((total + 1) * sizeof *LB.e);
     for (size_t i = 0; LB.e && i < total; i++)
-        if (all[i].stage == GFX_STAGE_CS) LB.e[n++] = all[i];
+        if (all[i].stage == GFX_STAGE_CS && (!cs_recorded_only || all[i].prio == 0)) LB.e[n++] = all[i];
     n_cs = n;
     for (size_t i = 0; LB.e && i < total && (int32_t)(n - n_cs) < LB.keep_n; i++)
         if (all[i].stage != GFX_STAGE_CS && all[i].prio == 0) LB.e[n++] = all[i];
@@ -4611,9 +4619,13 @@ static void lb_start(const uint32_t pr_hist[16], const uint32_t fs_hist[4]) {
     }
     LB.n = n;
     lb_state(pr_hist, fs_hist);
-    LB.idle = 1;
     int cpus = (int)plat_cpu_usable();
-    int t = te && *te ? atoi(te) : cpus / 4;
+    // When only a compact recorded set of compute pipelines is queued (<= 512, typical on UE5 titles where
+    // ~100-300 compute shaders are used in play), build them synchronously across all cores at normal priority
+    // right here (~20-50 ms) instead of racing frames 1-60 on idle-priority threads (eliminates replay-thread stalls).
+    int sync_cs = (n == n_cs && n_cs <= 512);
+    LB.idle = !sync_cs;
+    int t = te && *te ? atoi(te) : (sync_cs ? cpus : cpus / 4);
     t = t < 1 ? 1 : t > LB_MAX_THREADS ? LB_MAX_THREADS : t;
     if ((size_t)t > n) t = (int)n;
     LB.t0 = now_ms();
@@ -4623,10 +4635,22 @@ static void lb_start(const uint32_t pr_hist[16], const uint32_t fs_hist[4]) {
         if ((LB.th[started] = plat_thread_new(lb_worker, NULL, "lib prebuild"))) started++;
     plat_add32(&LB.running, started - t);
     LB.threads = started;
-    rt_log("vk_pipeline: stage library prebuild: %zu compute pipelines and %zu recorded variants' libraries "
-           "(TOTK_LIB_PREBUILD_KEEP %d) on %d idle-priority threads; library state clamp %u, polygon mode %u, depth "
-           "-w..w %u, samples %u", n_cs < n ? n_cs : n, n > n_cs ? n - n_cs : 0, LB.keep_n, started, LB.clamp, LB.poly,
-           LB.minus_w, LB.samples);
+    if (sync_cs) {
+        if (!started) {
+            LB.running = 1;
+            lb_worker(NULL);
+        } else {
+            for (int i = 0; i < started; i++)
+                if (LB.th[i]) plat_thread_join(LB.th[i]), LB.th[i] = NULL;
+            LB.threads = 0;
+        }
+        free(LB.e), LB.e = NULL;
+    } else {
+        rt_log("vk_pipeline: stage library prebuild: %zu compute pipelines and %zu recorded variants' libraries "
+               "(TOTK_LIB_PREBUILD_KEEP %d) on %d idle-priority threads; library state clamp %u, polygon mode %u, depth "
+               "-w..w %u, samples %u", n_cs < n ? n_cs : n, n > n_cs ? n - n_cs : 0, LB.keep_n, started, LB.clamp, LB.poly,
+               LB.minus_w, LB.samples);
+    }
 }
 
 static void lb_stop(void) {
@@ -4716,10 +4740,13 @@ int vk_pipeline_prepare_shaders(void) {
     if (!cut) return 1;
     *cut = 0;
     int cpus = (int)plat_cpu_usable();
-    const char *pe = cfg_get("TOTK_PREWARM_XLATE");   // no fixed default: half the CPUs, at most 16, when unset
-    int procs = pe && *pe ? atoi(pe) : cpus / 2 > 16 ? 16 : cpus / 2;
+    const char *pe = cfg_get("TOTK_PREWARM_XLATE");   // default clamp(cpus, 2, 24) when unset
+    int def_procs = cpus < 2 ? 2 : cpus > 24 ? 24 : cpus;
+    int procs = pe && *pe ? atoi(pe) : def_procs;
     int rc = gfx_shader_prepare_seed(dir, cpus, procs < 1 ? 1 : procs);
-    if (!rc) lb_warm_prepared(dir);
+    const char *warm = cfg_get("TOTK_PREPARE_WARM_DRIVER");
+    int do_warm = !(warm && !strcmp(warm, "0"));
+    if (!rc && do_warm) lb_warm_prepared(dir);
     return rc;
 }
 
@@ -4744,6 +4771,15 @@ int vk_pipeline_warm_shaders(void) {
         return vk_pipeline_prepare_shaders();
     }
     lb_warm_prepared(dir);
+    return 0;
+}
+
+int vk_pipeline_print_shader_host(void) {
+    if (!ensure_init()) {
+        fprintf(stderr, "print-shader-host: no Vulkan device\n");
+        return 1;
+    }
+    gfx_shader_print_host();
     return 0;
 }
 

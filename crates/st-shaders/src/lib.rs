@@ -2,6 +2,7 @@
 //! lowerer, and precompile orchestrator for Switch / Switch 2 recompilations.
 
 pub mod containers;
+pub mod direct_prewarm;
 pub mod formats;
 pub mod prewarm;
 
@@ -341,9 +342,9 @@ mod tests {
         assert!(!cache.join(format!("{h1}.spv")).exists());
         assert!(!cache.join("in").exists());
 
-        // Verify exact TKSPACK1 layout (runtime/gfx_shader.c)
+        // Verify exact TKSPACK2 layout (runtime/gfx_shader.c)
         let bytes = fs::read(&r1.pack_path).unwrap();
-        assert_eq!(&bytes[0..8], SHADER_PACK_MAGIC);
+        assert_eq!(&bytes[0..8], direct_prewarm::SHADER_PACK_MAGIC_V2);
         let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         assert_eq!(count, 4);
         // Entries must be sorted by (kind, name): 1=.spv, 2=.res.json, 3=.use, 4=.in
@@ -366,6 +367,94 @@ mod tests {
         assert!(bytes2.windows(8).any(|w| w == br#"{"ok":2}"#));
         assert!(bytes2.windows(6).any(|w| w == b"SPIRV1"));
         assert!(bytes2.windows(6).any(|w| w == b"SPIRV2"));
+    }
+
+    #[test]
+    fn test_direct_prewarm_tkspack2_roundtrip_and_incremental() {
+        let tmp = TempDir::new("direct-prewarm");
+        let mut code = Vec::new();
+        code.extend_from_slice(&0u64.to_le_bytes()); // Maxwell sched word
+        let mov32i: u64 = (0b00000001000000u64 << 50) | (42u64 << 20) | (7u64 << 16);
+        let exit: u64 = (0b11100011000000u64 << 50) | (7u64 << 16) | 15;
+        code.extend_from_slice(&mov32i.to_le_bytes());
+        code.extend_from_slice(&exit.to_le_bytes());
+        code.extend_from_slice(&exit.to_le_bytes());
+
+        let mut ctl = [0u8; CONTROL_SIZE];
+        ctl[0x700..0x704].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        ctl[0x704..0x708].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        ctl[0x714..0x718].copy_from_slice(&(5u32).to_le_bytes());
+        ctl[0x748..0x74C].copy_from_slice(&(64u32).to_le_bytes());
+        ctl[0x74C..0x750].copy_from_slice(&(1u32).to_le_bytes());
+        ctl[0x750..0x754].copy_from_slice(&(1u32).to_le_bytes());
+
+        let prog = ProgramRecord::new(GfxStage::Cs, ctl, code, Vec::new(), 0);
+        let ans = GfxShaderAnswers::default_for_stage(GfxStage::Cs, &ctl, 0);
+        let ans_rec = SeedAnswerRecord {
+            stage: GfxStage::Cs,
+            code_hash: prog.code_hash,
+            input_id: [0u8; 32],
+            answers: ans,
+            priority: 2,
+        };
+        let host = direct_prewarm::ResolvedHost {
+            xlate_id: [0x5Au8; 32],
+            f64: true,
+            sbuf: 16,
+            sg: [32, 32, 32],
+            gs_sg: 32,
+            gather: 0,
+        };
+
+        let r1 = direct_prewarm::run_direct_prewarm(
+            tmp.path(),
+            std::slice::from_ref(&prog),
+            std::slice::from_ref(&ans_rec),
+            &host,
+            false,
+        )
+        .expect("direct prewarm 1");
+        assert_eq!(r1.prepared_variants, 1);
+        assert_eq!(r1.compiled_new, 1);
+        assert_eq!(r1.reused_cached, 0);
+        assert_eq!(r1.failed, 0);
+        assert_eq!(r1.pack_entries, 4);
+
+        let pack_bytes = fs::read(tmp.path().join("shader-cache/shader-cache.pack")).unwrap();
+        assert_eq!(&pack_bytes[0..8], direct_prewarm::SHADER_PACK_MAGIC_V2);
+        // Verify PACK_USE (kind 3) is stored uncompressed (20 bytes) and PACK_SPV (kind 1) decompresses to SPIR-V magic
+        for i in 0..4usize {
+            let ent = &pack_bytes[16 + i * 48..16 + (i + 1) * 48];
+            let kind = u32::from_le_bytes(ent[32..36].try_into().unwrap());
+            let sz = u32::from_le_bytes(ent[36..40].try_into().unwrap()) as usize;
+            let off = u64::from_le_bytes(ent[40..48].try_into().unwrap()) as usize;
+            let slice = &pack_bytes[off..off + sz];
+            if kind == 3 {
+                assert_eq!(sz, 20);
+                assert!(direct_prewarm::decode_use_mask(slice).is_some());
+            } else if kind == 1 {
+                let raw = if slice.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+                    zstd::bulk::decompress(slice, 1 << 20).unwrap()
+                } else {
+                    slice.to_vec()
+                };
+                assert_eq!(&raw[0..4], &[0x03, 0x02, 0x23, 0x07]);
+            }
+        }
+
+        // Second run must hit 100% cache reuse with 0 recompiles
+        let r2 = direct_prewarm::run_direct_prewarm(
+            tmp.path(),
+            std::slice::from_ref(&prog),
+            std::slice::from_ref(&ans_rec),
+            &host,
+            false,
+        )
+        .expect("direct prewarm 2");
+        assert_eq!(r2.prepared_variants, 1);
+        assert_eq!(r2.compiled_new, 0);
+        assert_eq!(r2.reused_cached, 1);
+        assert_eq!(r2.failed, 0);
     }
 
     #[test]

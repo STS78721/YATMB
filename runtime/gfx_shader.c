@@ -39,6 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zstd.h>
 
 #include "cfg.h"
 #include "game_profile.h"
@@ -169,6 +170,7 @@ typedef struct {
     PlatFile *file;
     PackEnt *ix;
     uint32_t n;
+    int zstd;   // 1: TKSPACK2 (individual non-PACK_USE entries may be Zstd frames)
 } ShaderPack;
 static ShaderPack base_pack;
 static ShaderPack user_pack;
@@ -193,7 +195,15 @@ static void pack_open_one(ShaderPack *pk, const char *p) {
     const char *why = NULL;
     PackEnt *ix = NULL;
     pk->file = h;
-    if (!plat_file_id(h, &id) || !pack_read_at_from(pk, 0, head, sizeof head) || memcmp(head, "TKSPACK1", 8)) why = "header";
+    pk->zstd = 0;
+    int is_zstd = 0;
+    if (!plat_file_id(h, &id) || !pack_read_at_from(pk, 0, head, sizeof head)) {
+        why = "header";
+    } else if (!memcmp(head, "TKSPACK2", 8)) {
+        is_zstd = 1;
+    } else if (memcmp(head, "TKSPACK1", 8)) {
+        why = "header";
+    }
     if (!why) {
         memcpy(&n, head + 8, 4);
         if (n > (1u << 24) || (uint64_t)n * sizeof *ix + sizeof head > id.size ||
@@ -212,10 +222,11 @@ static void pack_open_one(ShaderPack *pk, const char *p) {
         pk->file = NULL;
         pk->ix = NULL;
         pk->n = 0;
+        pk->zstd = 0;
         return;
     }
-    pk->ix = ix, pk->n = n;
-    rt_log("gfx_shader: cache pack %s: %u files", p, n);
+    pk->ix = ix, pk->n = n, pk->zstd = is_zstd;
+    rt_log("gfx_shader: cache pack %s: %u files%s", p, n, is_zstd ? " (zstd)" : "");
 }
 
 // Opens <cache>/shader-cache.pack and <cache>/shader-cache-user.pack (init_paths).
@@ -255,32 +266,50 @@ static int pack_has(uint32_t kind, const uint8_t name[32]) {
     return found;
 }
 
+static uint8_t *pack_read_entry(const ShaderPack *pk, const PackEnt *e, uint64_t *size) {
+    if (!e || !e->size) return NULL;
+    uint8_t *buf = malloc((size_t)e->size + 1);
+    if (!buf) return NULL;
+    if (!pack_read_at_from(pk, e->offset, buf, e->size)) {
+        free(buf);
+        return NULL;
+    }
+    if (pk->zstd && e->size >= 4 && buf[0] == 0x28 && buf[1] == 0xb5 && buf[2] == 0x2f && buf[3] == 0xfd) {
+        unsigned long long raw = ZSTD_getFrameContentSize(buf, e->size);
+        if (raw == ZSTD_CONTENTSIZE_ERROR || raw == ZSTD_CONTENTSIZE_UNKNOWN || !raw || raw > (128ull << 20)) {
+            free(buf);
+            return NULL;
+        }
+        uint8_t *out = malloc((size_t)raw + 1);
+        if (!out) {
+            free(buf);
+            return NULL;
+        }
+        size_t got = ZSTD_decompress(out, (size_t)raw, buf, e->size);
+        free(buf);
+        if (ZSTD_isError(got) || got != (size_t)raw) {
+            free(out);
+            return NULL;
+        }
+        out[got] = 0;
+        *size = (uint64_t)got;
+        return out;
+    }
+    buf[e->size] = 0;
+    *size = e->size;
+    return buf;
+}
+
 // A packed file as plat_file_read returns a loose one: malloc'd, NUL after the last byte; NULL when absent or empty.
 // Checks shader-cache-user.pack first (newest runtime variants), then shader-cache.pack.
 static uint8_t *pack_read(uint32_t kind, const uint8_t name[32], uint64_t *size) {
     plat_mutex_lock_shared(&user_pack_lock);
     const PackEnt *e = user_pack.n ? pack_find_in(&user_pack, kind, name) : NULL;
-    if (e && e->size) {
-        uint8_t *buf = malloc((size_t)e->size + 1);
-        if (buf && pack_read_at_from(&user_pack, e->offset, buf, e->size)) {
-            buf[e->size] = 0;
-            *size = e->size;
-            plat_mutex_unlock_shared(&user_pack_lock);
-            return buf;
-        }
-        free(buf);
-    }
+    uint8_t *buf = e ? pack_read_entry(&user_pack, e, size) : NULL;
     plat_mutex_unlock_shared(&user_pack_lock);
+    if (buf) return buf;
     e = base_pack.n ? pack_find_in(&base_pack, kind, name) : NULL;
-    uint8_t *buf = e && e->size ? malloc((size_t)e->size + 1) : NULL;
-    if (!buf) return NULL;
-    if (!pack_read_at_from(&base_pack, e->offset, buf, e->size)) {
-        free(buf);
-        return NULL;
-    }
-    buf[e->size] = 0;
-    *size = e->size;
-    return buf;
+    return e ? pack_read_entry(&base_pack, e, size) : NULL;
 }
 
 // Appends a UTF-8 string as a JSON string body: ASCII as is, quotes and backslashes escaped, the rest as \uXXXX
@@ -437,6 +466,19 @@ void gfx_shader_set_geometry_host(uint32_t subgroup) {
     rt_sha256(buf, sizeof buf, xlate_id);
 }
 
+void gfx_shader_print_host(void) {
+    paths();
+    static const char hx[] = "0123456789abcdef";
+    char hex[65];
+    for (int i = 0; i < 32; i++) hex[i * 2] = hx[xlate_id[i] >> 4], hex[i * 2 + 1] = hx[xlate_id[i] & 15];
+    hex[64] = 0;
+    printf("{\"xlate_id\":\"%s\",\"f64\":%d,\"sbuf\":%u,\"sg\":[%u,%u,%u],\"gs_sg\":%u,\"gather\":%u,"
+           "\"key_version\":%u,\"in_version\":%u,\"use_version\":%u}\n",
+           hex, host_f64, host_sbuf, host_sg[0], host_sg[1], host_sg[2],
+           host_gs_sg ? host_gs_sg : 32u, host_gather,
+           (unsigned)KEY_VERSION, (unsigned)IN_VERSION, (unsigned)USE_VERSION);
+}
+
 // ---- the translator children
 
 static void child_stop(Svc *v) {
@@ -506,13 +548,13 @@ static int child_exchange(Svc *v, const char *line, char *reply, size_t reply_si
     return ok;
 }
 
-// Children allowed at run time: TOTK_XLATE_PROCS, default clamp(cpus / 4, 2, 4).
+// Children allowed at run time: TOTK_XLATE_PROCS, default clamp(cpus / 2, 2, 12).
 static int svc_runtime_limit(void) {
     static volatile int32_t n;
     if (!n) {
         const char *e = cfg_get("TOTK_XLATE_PROCS");
         int cpus = (int)plat_cpu_usable();
-        int def = cpus / 4 < 2 ? 2 : cpus / 4 > 4 ? 4 : cpus / 4;
+        int def = cpus / 2 < 2 ? 2 : cpus / 2 > 12 ? 12 : cpus / 2;
         int v = e && *e ? atoi(e) : def;
         plat_xchg32(&n, v < 1 ? 1 : v > MAX_SVC ? MAX_SVC : v);
     }
@@ -1491,7 +1533,7 @@ static void use_store(const uint8_t h[32], const UseMask *m) {
     char p[PATH_CAP + 80];
     use_path(h, p);
     uint32_t f[5] = {USE_MAGIC, USE_VERSION, m->slots, m->attrs, m->fouts};
-    plat_file_write_atomic(p, f, sizeof f);
+    plat_file_write_cache(p, f, sizeof f);
     plat_mutex_lock(&cache_lock);
     use_put(h, 1, m);
     plat_mutex_unlock(&cache_lock);
@@ -2810,7 +2852,7 @@ static void in_store(const uint8_t iid[32], int stage, const uint8_t *control, c
     if (r->c1_len) memcpy(o, r->c1, r->c1_len);
     snprintf(tmp, PATH_CAP + 120, "%s/in", cache_dir);
     mkdir_p(tmp);
-    plat_file_write_atomic(p, buf, n);
+    plat_file_write_cache(p, buf, n);
     free(buf);
 }
 
@@ -2974,7 +3016,6 @@ static const GfxShader *translate_one(const Req *r, int stage, const uint8_t *co
         plat_file_delete(spv_path), plat_file_delete(res_path);
         return fail(reply, hex);
     }
-    plat_file_flush(spv_path), plat_file_flush(res_path);   // the translator wrote them; on disk before use or rename
     if (!(s = request_disk_load(r, key, r->iid))) return fail("translator output missing or malformed", hex);
     if (!r->final) {                                       // name the files after the cache key, remember the mask
         m = use_of(s);
@@ -2982,9 +3023,9 @@ static const GfxShader *translate_one(const Req *r, int stage, const uint8_t *co
         char mhex[65], to[PATH_CAP + 80];
         key_hex(mk, mhex);
         snprintf(to, PATH_CAP + 80, "%s/%s.spv", cache_dir, mhex);
-        int moved = plat_file_replace(spv_path, to);
+        int moved = plat_file_replace_nosync(spv_path, to);
         snprintf(to, PATH_CAP + 80, "%s/%s.res.json", cache_dir, mhex);
-        moved = moved && plat_file_replace(res_path, to);
+        moved = moved && plat_file_replace_nosync(res_path, to);
         if (moved) {
             use_store(r->code_hash, &m);
         } else {                                           // keep the mask for this run only
@@ -3988,6 +4029,7 @@ void gfx_shader_fold_user_pack(void) {
     for (size_t i = 0; ok && i < uniq; i++) {
         uint8_t *data = NULL;
         uint64_t sz = 0;
+        int already_zstd = 0;
         if (sc.v[i].from_loose) {
             data = read_file(sc.v[i].path, &sz);
             if (data && (sc.v[i].kind == PACK_USE ? sz == 20 : sz > 0) && sz <= 0xffffffffull) {
@@ -4000,11 +4042,31 @@ void gfx_shader_fold_user_pack(void) {
             const PackEnt *oe = &user_pack.ix[sc.v[i].old_idx];
             if (oe->size && (sc.v[i].kind == PACK_USE ? oe->size == 20 : 1)) {
                 data = malloc(oe->size);
-                if (data && pack_read_at_from(&user_pack, oe->offset, data, oe->size)) sz = oe->size;
-                else { free(data); data = NULL; }
+                if (data && pack_read_at_from(&user_pack, oe->offset, data, oe->size)) {
+                    sz = oe->size;
+                    already_zstd = user_pack.zstd && sz >= 4 &&
+                                   data[0] == 0x28 && data[1] == 0xb5 && data[2] == 0x2f && data[3] == 0xfd;
+                } else {
+                    free(data);
+                    data = NULL;
+                }
             }
         }
         if (!data) continue;
+        if (!already_zstd && sc.v[i].kind != PACK_USE && sz >= 128) {
+            size_t cap = ZSTD_compressBound((size_t)sz);
+            uint8_t *cbuf = malloc(cap);
+            if (cbuf) {
+                size_t csz = ZSTD_compress(cbuf, cap, data, (size_t)sz, 1);
+                if (!ZSTD_isError(csz) && csz > 0 && csz < (size_t)sz) {
+                    free(data);
+                    data = cbuf;
+                    sz = (uint64_t)csz;
+                } else {
+                    free(cbuf);
+                }
+            }
+        }
         if (fwrite(data, 1, (size_t)sz, f) != (size_t)sz) { ok = 0; free(data); break; }
         memcpy(ix[out_n].name, sc.v[i].name, 32);
         ix[out_n].kind = sc.v[i].kind;
@@ -4015,7 +4077,7 @@ void gfx_shader_fold_user_pack(void) {
         free(data);
     }
     if (ok) {
-        uint8_t head[16] = {'T', 'K', 'S', 'P', 'A', 'C', 'K', '1', 0, 0, 0, 0, 0, 0, 0, 0};
+        uint8_t head[16] = {'T', 'K', 'S', 'P', 'A', 'C', 'K', '2', 0, 0, 0, 0, 0, 0, 0, 0};
         uint32_t cnt = (uint32_t)out_n;
         memcpy(head + 8, &cnt, 4);
         if (plat_fseek64(f, 0, SEEK_SET) != 0 || fwrite(head, 1, sizeof head, f) != sizeof head ||
@@ -4032,6 +4094,7 @@ void gfx_shader_fold_user_pack(void) {
         free(user_pack.ix);
         user_pack.ix = NULL;
         user_pack.n = 0;
+        user_pack.zstd = 0;
         if (plat_file_replace(tmp_path, out_path)) {
             for (size_t i = 0; i < n_del; i++) plat_file_delete(to_del[i]);
             plat_fs_rmdir(in_dir);   // removes in/ only if empty

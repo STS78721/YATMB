@@ -730,6 +730,10 @@ int plat_file_replace(const char *from, const char *to) {
     return 1;
 }
 
+int plat_file_replace_nosync(const char *from, const char *to) {
+    return rename(from, to) == 0;
+}
+
 int plat_file_write_atomic(const char *path, const void *data, size_t n) {
     // A rename replaces a read-only file here (only the folder's permission counts) but not on Windows: a file the
     // player made read-only stays as it is on both.
@@ -745,6 +749,20 @@ int plat_file_write_atomic(const char *path, const void *data, size_t n) {
         sync_dir_of(path);
         return 1;
     }
+    unlink(tmp);
+    return 0;
+}
+
+int plat_file_write_cache(const char *path, const void *data, size_t n) {
+    if (access(path, W_OK) && errno != ENOENT) return 0;
+    char tmp[PATH_MAX + 48];
+    int len = snprintf(tmp, sizeof tmp, "%s.%u.%u.tmp", path, plat_process_id(), plat_thread_id());
+    if (len < 0 || len >= (int)sizeof tmp) return 0;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return 0;
+    int ok = write_all(fd, data, n);
+    ok = close(fd) == 0 && ok;
+    if (ok && !rename(tmp, path)) return 1;
     unlink(tmp);
     return 0;
 }

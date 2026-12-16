@@ -84,9 +84,14 @@ void gfx_window_closed(void) {
     plat_exit(0);
 }
 
-// NS2_FULLSCREEN=1: borderless window over the monitor. NS2_WINDOW_SIZE=<w>x<h>: client area of the window (the
-// swapchain follows the window; the game image is scaled to it).
-int gfx_cfg_fullscreen(void) { return cfg_bool("NS2_FULLSCREEN"); }
+// NS2_FULLSCREEN: 0 = Windowed, 1 = Fullscreen, 2 / borderless = Borderless (DWM-Safe).
+// NS2_WINDOW_SIZE=<w>x<h>: client area of the window (the swapchain follows the window; the game image is scaled to it).
+int gfx_cfg_fullscreen(void) {
+    const char *v = cfg_value("NS2_FULLSCREEN");
+    if (!v || !*v || !strcmp(v, "0") || !strcmp(v, "false") || !strcmp(v, "off") || !strcmp(v, "windowed")) return 0;
+    if (!strcmp(v, "2") || !strcmp(v, "borderless")) return 2;
+    return 1;
+}
 
 void gfx_cfg_window_size(int *w, int *h) {
     int x = 0, y = 0;

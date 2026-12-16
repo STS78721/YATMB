@@ -1,5 +1,32 @@
 # Changelog
 
+## SteelTemple YATMB 0.6.3 — Direct In-Process Rayon Prewarm (5.5× Faster), Zstd `TKSPACK2` Shader Packs (3.5× Smaller), 99.5% First-Boot Cache Hits, Chapter 6 Ampere Opcodes & Win11 DWM-Safe Borderless
+
+Major performance, storage, shader-compiler, and display stability update resolving offline prewarm speed/bloat and gameplay shader stalls ([#41](https://github.com/STS78721/YATMB/issues/41)), unlocking missing Chapter 6 Ampere compute opcodes ([#43](https://github.com/STS78721/YATMB/issues/43)), and bringing full Windows 11 DWM-safe fullscreen and Linux fiber-stack stability parity.
+
+### Highlights & Verified Improvements
+
+- **Direct In-Process Rayon Prewarm & Zstd `TKSPACK2` Shader Packs (`#41`):**
+  - `st-recomp prewarm-shaders` now compiles all 84,505 UE5 shaders directly in-process across all CPU cores using `st-sm86-spirv`, compresses `.spv` / `.res.json` / `.in` payloads with Zstd level 1 in parallel (keeping 20-byte `.use` masks raw for fast startup preloading), and streams directly into `shader-cache/shader-cache.pack` (`TKSPACK2`) with **zero loose NTFS files** and **zero child-process IPC overhead**.
+  - **Measured end-to-end prewarm speedup:** Drops full 84,505-shader prewarm from **`~11.2 min` (`0.6.2`) → `2.03 min` (`121.8 s` total; `63.25 s` pure compile + pack)** on a 24-thread CPU, with **`0` failures** and **`+0.00 MiB` NVIDIA `GLCache` overflow** (previously `+4.10 GiB` eviction churn). Incremental re-prewarms reuse cached entries in **`~9.7 s`** (`0` recompiles).
+  - **Measured disk savings:** Shrinks `shader-cache.pack` from **`7.04 GiB` → `2.005 GiB` (`3.48×` Zstd compression, saving ~5.0 GiB on disk)**. `runtime/gfx_shader.c` reads both `TKSPACK2` and legacy `TKSPACK1` packs seamlessly and folds new runtime shaders into Zstd `shader-cache-user.pack` on clean exit (`~4 ms`).
+- **99.5% First-Boot Shader Pack Hit Rate & Stutter Elimination (`#41`):**
+  - Added UE5 Maxwell SPH `ImapGenericVector` vertex-attribute type inference (`attr[3/13/14/16]`) during offline prewarm and raised the lowered shader size cap from `32 KiB` → `128 KiB` (`+6,035` large UE5 shaders prewarmed), lifting first-run in-level shader pack hit rate from **`70.3%` (`455/647`) → `99.5%` (`644/647`, only 3 dynamic misses)** and cutting first-run pre-rasterization GPL build averages from `59.0 ms` → **`2.25 ms`**.
+  - Fixed multi-buffer/ping-pong render target classification (`tfr_recent()` window `<= 4` frames) and excluded large `>= 640×360` depth+stencil 3D scene mesh draws (`count > 6`) from synchronous `one-shot` pipeline stalls.
+  - Replaced `8` hardware `FlushFileBuffers` / `fsync` barriers per newly translated shader with non-sync cache writes (retaining full atomic `fsync` on saves and configs), raised runtime translator parallelism (`clamp(cpus/2, 2, 12)`), and gated verbose `FMZ rewrite` log spam behind `TOTK_TRACE=gfx`.
+- **Instant Warm-Boot Compute Prewarm (`23.4 s / 6.1 GB` → `32 ms`):**
+  - Caps UE5 boot compute prebuilding (`> 512` compute shaders) to recorded gameplay compute variants (`prio == 0`) and builds compact recorded sets synchronously across up to 24 normal-priority threads right inside `vk_pipeline_prewarm()` — cutting warm-boot compute prebuild from **`23,357 ms` / `6,066 MB` RAM → `32 ms`** (`103/103` recorded compute pipelines ready before frame 1, **`647/647 = 100%`** warm-boot pack hits).
+- **Chapter 6 Ampere Opcodes & Failed-Shader Negative Caching (addresses [#43](https://github.com/STS78721/YATMB/issues/43)):**
+  - Implemented Ampere SM86 lowering for `0x8a5` (`UIMAD.WIDE.U32` immediate), `0x499` (`USHF.L.U32.HI` immediate), and `0x3c4` (`REDUX.AND` / `REDUX.XOR`) in both Eglantine (`lower_to_maxwell.h`) and Pure-Rust `st-sm86` (`lower_alu.rs`), verified against all 5 failing instructions from `#43`'s log and unlocking **`+31` previously failing UE5 compute shaders** (`5,848 → 5,879 CS`, `0` failures).
+  - Cached failed `NULL` shader lookups in `vk_exec_draw.c` so any unsupported shader logs once instead of stalling frames with thousands of repeated error writes.
+- **Windows 11 DWM-Safe 3-Mode Fullscreen & Virtual Display Guard:**
+  - Added true 3-mode `FULLSCREEN` (`0 = Windowed`, `1 = Fullscreen`, `2 = Borderless (DWM-Safe)`) across `cfg.c`, `gfx_present.c`, `gfx_window_win.c`, `gfx_window_sdl.c`, and the `F1` Display menu, plus `DWM_SAFE_FULLSCREEN=auto|0|1` (default `auto`).
+  - Automatically detects Windows 11 indirect/virtual display drivers (`ParsecVDA`, `IddCx`, `VDD`, `Spacedesk`, etc.) via `monitor_is_virtual_idd()` and engages pixel-exact `WS_EX_LAYERED` + `LWA_ALPHA = 255` before `WS_POPUP` to prevent `dwmcore.dll` (`0x889800d3`) focus crash loops without breaking swapchain resolution.
+- **Linux / Steam Deck x86-64 Fiber Stack Alignment Fix:**
+  - Fixed `plat_fiber_new()` stack alignment in `runtime/platform/linux.c` (`top - 10` → `top - 11`) so every Linux guest fiber enters x86-64 SysV ABI-compliant (`%rsp % 16 == 8`), preventing `#GP` / `SIGSEGV` faults on `vmovaps` / `movaps`.
+
+---
+
 ## SteelTemple YATMB 0.6.2 — Fast Incremental Per-Batch Shader Prewarm Packing & Zero-Timeout Watchdog
 
 Resolves the `PREWARM SHADERS` step 10/10 timeout and massive loose-file buildup reported in [#41](https://github.com/STS78721/YATMB/issues/41).

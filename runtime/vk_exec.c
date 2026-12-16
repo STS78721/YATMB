@@ -515,7 +515,11 @@ static void tfr_note(const VkExecTarget *t, uint64_t stamp) {
 
 static int tfr_recent(const VkExecTarget *t, uint64_t stamp) {
     const TargetFrames *e = tfr_slot(t);
-    return tfr_match(e, t) && (e->last == stamp ? e->prev : e->last) == stamp - 1;
+    if (!tfr_match(e, t)) return 0;
+    uint64_t prev = e->last == stamp ? e->prev : e->last;
+    // Double- and triple-buffered swapchains and ping-pong render targets are rendered every 2-4 frames;
+    // treating only stamp-1 as recent misclassified them as one-shot LUTs and forced synchronous stalls.
+    return prev > 0 && stamp > prev && (stamp - prev) <= 4;
 }
 
 int vk_exec_targets_recent(VkExec *ex, int any) {

@@ -1359,7 +1359,7 @@ static const GfxShader *shader_for(VkExec *ex, int st, int *present, int *pendin
                 memmove(&set[1], &set[0], w * sizeof *set);
                 set[0] = hit;
             }
-            return shader_with_int_img(ex, st, set[0].s);
+            return set[0].s ? shader_with_int_img(ex, st, set[0].s) : NULL;
         }
     }
     int gs = st == NVN_STAGE_VS ? GFX_STAGE_VS : st == NVN_STAGE_TCS ? GFX_STAGE_TCS :
@@ -1373,7 +1373,7 @@ static const GfxShader *shader_for(VkExec *ex, int st, int *present, int *pendin
     if (s) slot_mask_learn(serial, st, s);
     if (!s) warn_once(W_SHADER, "a stage %d shader of program %llu failed to translate: draws with it are skipped", st,
                       (unsigned long long)serial);
-    else if (set) {   // in front, the least recently used way drops out
+    if (set) {   // in front, the least recently used way drops out (cache NULL failures too so failing shaders don't re-enter gfx_shader and spam logs)
         memmove(&set[1], &set[0], (SHADER_WAYS - 1) * sizeof *set);
         set[0] = (ShaderEnt){.serial = serial, .stage = st, .used = 1, .a = a, .s = s};
     }
@@ -3466,8 +3466,14 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     static uint64_t oneshot_frame;
     static uint64_t oneshot_left_ns;
     int oneshot = -1, skip = pipe_skip_mode();   // -1: not looked up
+    // Main-scene 3D geometry draws (non-square >=640x360 depth+stencil pass, >6 mesh vertices) re-render every frame;
+    // when UE5 loads a level or scales dynamic resolution, treating their freshly-sized G-buffer/depth target as a
+    // one-shot LUT would stall the render thread for 150+ ms across dozens of scene meshes. Keep <=6-vertex LUT/baking
+    // quads, square reflection cubemaps, and non-stencil static shadow atlases as one-shot.
+    int scene_3d_mesh = skip >= 1 && count > 6 && ex->pass_w >= 640 && ex->pass_h >= 360 && ex->pass_w > ex->pass_h &&
+                        ex->depth.image && (ex->depth.aspect & VK_IMAGE_ASPECT_STENCIL_BIT);
     if (vs_wait || fs_wait || gs_wait || tcs_wait || tes_wait) {
-        if (!(oneshot = !vk_exec_targets_recent(ex, skip >= 1)))
+        if (scene_3d_mesh || !(oneshot = !vk_exec_targets_recent(ex, skip >= 1)))
             return perf_count(PERF_CNT_SHADER_SKIP), 0;   // skipped until ready
         uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
         if (f != oneshot_frame) oneshot_frame = f, oneshot_left_ns = 150000000;
@@ -3541,7 +3547,7 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
             wait_left_ns = spent < wait_left_ns ? wait_left_ns - spent : 0;
         }
         why = oneshot > 0 ? "one-shot, shader" : wait_ms ? "full-screen" : NULL;
-        if (pending && oneshot < 0 && !vk_exec_targets_recent(ex, skip >= 1)) {
+        if (pending && !scene_3d_mesh && oneshot < 0 && !vk_exec_targets_recent(ex, skip >= 1)) {
             uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
             if (f != oneshot_frame) oneshot_frame = f, oneshot_left_ns = 150000000;
             uint32_t ow_ms = (uint32_t)(oneshot_left_ns / 1000000);

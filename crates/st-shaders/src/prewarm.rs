@@ -12,6 +12,9 @@
 //!   records in priority order
 //! - Optional `max_code_bytes` cap to skip pathological multi-MB SPIR-V engine megakernels
 
+use crate::direct_prewarm::{
+    SHADER_PACK_MAGIC_V2, maybe_compress_pack_payload, query_shader_host, run_direct_prewarm,
+};
 use crate::formats::nvn2::LoweredShader;
 use crate::formats::totksprg::{
     GfxShaderAnswers, GfxStage, PreparedRecord, ProgramRecord, SeedAnswerRecord, read_answers_file,
@@ -215,7 +218,30 @@ fn build_seed_set(scanned: &[LoweredShader], opts: &PrewarmOptions) -> Result<Se
         progs_by_hash
             .entry(chash)
             .or_insert_with(|| sh.program.clone());
-        let ans = GfxShaderAnswers::default_for_stage(stage, &sh.program.control, sh.geometry_input);
+        let mut ans = GfxShaderAnswers::default_for_stage(stage, &sh.program.control, sh.geometry_input);
+        if stage == GfxStage::Vs && sh.origin.starts_with("ue5_") && sh.program.code.len() >= 0x80 {
+            // SPH ImapGenericVector sits at lowered code[0x30 + 0x18 .. 0x30 + 0x28] (4 bits per attribute 0..31).
+            // UE5 full vertex factories (attrs 14 & 16 present) bind attrs 3, 14, 16 as UINT (2) and attr 13 as FLOAT;
+            // LocalVertexFactory depth/shadow shaders reading attr 13 without attrs 14 & 16 bind attr 13 as UINT (2).
+            let sph = &sh.program.code[0x30..0x80];
+            let mut sph_mask = 0u32;
+            for a in 0..32usize {
+                let off = 0x18 + (a / 8) * 4;
+                let w = u32::from_le_bytes(sph[off..off + 4].try_into().unwrap());
+                if ((w >> ((a % 8) * 4)) & 0xf) != 0 {
+                    sph_mask |= 1u32 << a;
+                }
+            }
+            if (sph_mask & 0x14000) == 0x14000 {
+                ans.attr_type[14] = 2;
+                ans.attr_type[16] = 2;
+                if (sph_mask & (1u32 << 3)) != 0 {
+                    ans.attr_type[3] = 2;
+                }
+            } else if (sph_mask & (1u32 << 13)) != 0 {
+                ans.attr_type[13] = 2;
+            }
+        }
         let packed = ans.pack_v2();
         if seen_ans.insert((chash, packed)) {
             ans_list.push(SeedAnswerRecord {
@@ -589,6 +615,99 @@ pub fn run_prewarm(scanned: &[LoweredShader], opts: &PrewarmOptions) -> Result<P
     let mut batches_run = 0usize;
     let mut last_code = 0i32;
 
+    // For UE5-scale shader sets (>16k variants), compiling every offline shader into the GPU driver
+    // disk cache takes 6-10+ minutes and writes 4+ GiB into NVIDIA GLCache, evicting earlier shaders
+    // before prewarm even completes. Translate all variants into shader-cache.pack at full CPU speed
+    // and only driver-warm smaller sets.
+    let skip_driver_warm = set.ans.len() > 16_000;
+
+    // Fast path: direct in-process Rayon compilation via `st-sm86-spirv` + Zstd `TKSPACK2` streaming.
+    // Eliminates child process IPC and hundreds of thousands of loose NTFS files while maintaining
+    // 100% byte-for-byte cache key parity with `runtime/gfx_shader.c`.
+    let force_legacy = std::env::var("ST_PREWARM_LEGACY").ok().as_deref() == Some("1");
+    if !force_legacy
+        && let Ok(Some(host)) = query_shader_host(&exe, &opts.build_dir)
+    {
+        if skip_driver_warm && opts.verbose_progress {
+            eprintln!(
+                "Large shader set ({} variants): direct in-process Rayon prewarm into Zstd TKSPACK2 shader-cache.pack (skipping GPU driver disk cache overflow).",
+                set.ans.len()
+            );
+        }
+        let direct = run_direct_prewarm(
+            &opts.build_dir,
+            &set.progs,
+            &set.ans,
+            &host,
+            opts.verbose_progress,
+        )?;
+        let _ = fs::remove_file(&seed_programs_path);
+        let _ = fs::remove_file(&seed_answers_path);
+
+        if !skip_driver_warm && direct.prepared_variants > 0 {
+            if opts.verbose_progress {
+                eprintln!(
+                    "Warming GPU driver cache via {} --warm-shaders ({} variants)...",
+                    exe.file_name().unwrap_or_default().to_string_lossy(),
+                    direct.prepared_variants
+                );
+            }
+            let mut cmd = Command::new(&exe);
+            cmd.arg("--warm-shaders").current_dir(&opts.build_dir);
+            let outcome = run_monitored_command(
+                &mut cmd,
+                Some(&cache_dir),
+                idle_timeout,
+                hard_timeout,
+                opts.verbose_progress,
+                1,
+                1,
+                direct.prepared_variants,
+            )?;
+            all_stdout.extend(outcome.stdout_lines);
+            all_stderr.extend(outcome.stderr_lines);
+            if let Some(trip) = outcome.tripped {
+                watchdog_trips.push(trip);
+            }
+            last_code = outcome.exit_code.unwrap_or(0);
+        }
+
+        let shader_cache_files = if cache_dir.is_dir() {
+            Some(count_files_recursive(&cache_dir))
+        } else {
+            None
+        };
+        return Ok(PrewarmReport {
+            seed_programs_path,
+            seed_answers_path,
+            seed_programs_count: set.progs.len(),
+            seed_answers_count: set.ans.len(),
+            seed_programs_bytes: 0,
+            seed_answers_bytes: 0,
+            skipped_oversize: set.skipped_oversize,
+            merged_existing_programs: set.merged_existing_programs,
+            merged_existing_answers: set.merged_existing_answers,
+            batches_run: 1,
+            batches_stalled: watchdog_trips.len(),
+            watchdog_trips,
+            exe_path: Some(exe),
+            exit_code: Some(last_code),
+            prepared_variants_count: Some(direct.prepared_variants),
+            shader_cache_files,
+            seed_write_ms,
+            prepare_ms: t_prep.elapsed().as_millis() as u64,
+            stdout_lines: all_stdout,
+            stderr_lines: all_stderr,
+        });
+    }
+
+    if skip_driver_warm && opts.verbose_progress {
+        eprintln!(
+            "Large shader set ({} variants): translating all SPIR-V into shader-cache.pack without overflowing GPU driver disk cache.",
+            set.ans.len()
+        );
+    }
+
     for (bi, ans_chunk) in chunks.iter().enumerate() {
         let mut batch_progs = Vec::new();
         let mut seen_ch = HashSet::new();
@@ -616,6 +735,10 @@ pub fn run_prewarm(scanned: &[LoweredShader], opts: &PrewarmOptions) -> Result<P
 
         let mut cmd = Command::new(&exe);
         cmd.arg("--prepare-shaders").current_dir(&opts.build_dir);
+        if skip_driver_warm {
+            cmd.env("TOTK_PREPARE_WARM_DRIVER", "0");
+            cmd.env("NS2_PREPARE_WARM_DRIVER", "0");
+        }
         if let Some(procs) = opts.xlate_procs {
             cmd.env("TOTK_PREWARM_XLATE", procs.to_string());
         }
@@ -857,7 +980,9 @@ fn read_existing_shader_pack(path: &Path) -> BTreeMap<(u32, [u8; 32]), (u64, u32
     };
     let file_size = meta.len();
     let mut head = [0u8; 16];
-    if f.read_exact(&mut head).is_err() || &head[0..8] != SHADER_PACK_MAGIC {
+    if f.read_exact(&mut head).is_err()
+        || (&head[0..8] != SHADER_PACK_MAGIC && &head[0..8] != SHADER_PACK_MAGIC_V2)
+    {
         return out;
     }
     let count = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
@@ -1134,10 +1259,11 @@ pub fn pack_shader_cache(cache_dir: &Path, keep_loose: bool) -> Result<PackShade
                     payload = Some(buf);
                 }
             }
-            let Some(data) = payload else {
+            let Some(raw_data) = payload else {
                 skipped_invalid += 1;
                 continue;
             };
+            let data = maybe_compress_pack_payload(key.0, raw_data);
             let Ok(len_u32) = u32::try_from(data.len()) else {
                 skipped_invalid += 1;
                 continue;
@@ -1156,7 +1282,7 @@ pub fn pack_shader_cache(cache_dir: &Path, keep_loose: bool) -> Result<PackShade
         let mut raw_file = writer.into_inner()?;
         raw_file.seek(SeekFrom::Start(0))?;
         let mut head = [0u8; 16];
-        head[0..8].copy_from_slice(SHADER_PACK_MAGIC);
+        head[0..8].copy_from_slice(SHADER_PACK_MAGIC_V2);
         head[8..12].copy_from_slice(&(index_entries.len() as u32).to_le_bytes());
         raw_file.write_all(&head)?;
         for ent in &index_entries {
