@@ -116,9 +116,22 @@ void add(const char **list, uint32_t &n, uint32_t cap, const char *const *ext, u
 
 extern "C" int sl_shim_init(const wchar_t *dir, int want_fg) {
     if (g_init) return 1;
+    static wchar_t plugins_dir[MAX_PATH];
     wchar_t path[MAX_PATH];
-    _snwprintf(path, MAX_PATH, L"%ls\\sl.interposer.dll", dir);
+    _snwprintf(plugins_dir, MAX_PATH, L"%ls", dir);
+    _snwprintf(path, MAX_PATH, L"%ls\\sl.interposer.dll", plugins_dir);
     if (!g_mod) g_mod = LoadLibraryW(path);
+    if (!g_mod) {
+        // Fallback for external updaters (e.g. RecompLauncher) that extract bin/ without running root DLL sync.
+        wchar_t bin_dir[MAX_PATH];
+        _snwprintf(bin_dir, MAX_PATH, L"%ls\\bin", dir);
+        _snwprintf(path, MAX_PATH, L"%ls\\sl.interposer.dll", bin_dir);
+        g_mod = LoadLibraryW(path);
+        if (g_mod) {
+            _snwprintf(plugins_dir, MAX_PATH, L"%ls", bin_dir);
+            rt_log("dlss: loaded sl.interposer.dll from bin\\ fallback (run Update & Relink in launcher to sync root DLLs)");
+        }
+    }
     if (!g_mod) {
         rt_log("dlss: sl.interposer.dll not found beside executable: Streamline DLSS unavailable");
         return 0;
@@ -140,16 +153,16 @@ extern "C" int sl_shim_init(const wchar_t *dir, int want_fg) {
         static const wchar_t *need[] = {L"sl.dlss_g.dll", L"nvngx_dlssg.dll", L"sl.reflex.dll", L"sl.pcl.dll"};
         g_want_fg = true;
         for (const wchar_t *n : need) {
-            _snwprintf(path, MAX_PATH, L"%ls\\%ls", dir, n);
+            _snwprintf(path, MAX_PATH, L"%ls\\%ls", plugins_dir, n);
             if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
-                rt_log("dlss: %ls not found beside executable: DLSS frame generation unavailable", n);
+                rt_log("dlss: %ls not found in Streamline plugin directory: DLSS frame generation unavailable", n);
                 g_want_fg = false;
             }
         }
     }
     static const sl::Feature features[] = {sl::kFeatureDLSS, sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL};
     static const wchar_t *paths[1];
-    paths[0] = dir;
+    paths[0] = plugins_dir;
     sl::Preferences pref{};
     pref.showConsole = false;
     pref.logLevel = sl::LogLevel::eDefault;

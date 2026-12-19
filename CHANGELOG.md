@@ -1,5 +1,27 @@
 # Changelog
 
+## SteelTemple YATMB 0.6.4 — Chapter 6 White Background Fix, Creature Naming Keyboard Dialog & External-Updater DLSS Safety
+
+Bundled weekly fix release resolving the Chapter 6 Jam Guy Habitat white-background rendering bug ([#46](https://github.com/STS78721/YATMB/issues/46)), fixing keyboard text entry for naming creatures in the book on Windows and Linux / Steam Deck ([#47](https://github.com/STS78721/YATMB/issues/47)), hardening Streamline DLSS discovery after external launcher updates ([#48](https://github.com/STS78721/YATMB/issues/48)), and improving compressed texture format compatibility.
+
+### Fixes & Improvements
+
+- **Chapter 6 Jam Guy Habitat White Textures Fixed ([#46](https://github.com/STS78721/YATMB/issues/46)):**
+  - Fixed `spirv_fmz()` in `runtime/vk_pipeline.c` failing to propagate `OpDecorate NoContraction` to the newly allocated inner `OpFMul` / `Fma` helper result inside `OpSelect`.
+  - Without `NoContraction`, driver constant folding in `pass 0053` collapsed `(-finite) * (-inf)` from `+inf` (`1.0`) down to `0.0`, turning dark-blue shrine walls and background props paper-white under both default NVIDIA and AMD `fmz = graphics` modes.
+  - Verified 1:1 in the Chapter 6 Jam Guy Habitat shrine room against the reported bug screenshot (`0` shader/pipeline errors, `0` non-Streamline validation errors, no shader-cache rebuild required).
+- **Creature Naming Keyboard Input — Windows & Linux / Bazzite ([#47](https://github.com/STS78721/YATMB/issues/47)):**
+  - Fixed `nn::swkbd::ShowKeyboard` reading `ShowKeyboardArg`'s work buffer from the pre-20.5 offset (`0x4d0` → `0x518`) via `GAME_QUIRK_SWKBD_SDK205` in `runtime/game_profile.c` / `swkbd.c`.
+  - Updated the Windows text-entry dialog (`swkbd_win.c`) with `WS_EX_TOPMOST`, `ClipCursor(NULL)`, and `BringWindowToTop` so it never opens behind fullscreen/borderless windows or traps the cursor.
+  - Added `kdialog` and `zenity` text-entry dialog support for Linux / Steam Deck / Bazzite (`swkbd_sdl.c`) using direct `fork`/`execvp` with safe fallback to the default name if neither dialog helper is installed.
+- **Streamline DLSS `bin\` Fallback & Stale-Executable Warning ([#48](https://github.com/STS78721/YATMB/issues/48)):**
+  - Updated `sl_shim_init()` (`runtime/sl_shim.cpp`) to fall back to `bin\sl.interposer.dll` (and load all Streamline plugins consistently from `bin\`) if an external updater extracts `Update.zip` without running root DLL sync.
+  - Added a startup version mismatch warning in `runtime/main.c` that logs clearly if `yatmb.exe` is older than the `VERSION` file beside it, reminding players to run **Update & Relink** in `YATMBLauncher`.
+- **Compressed Texture Format Compatibility (`vk_exec_draw.c`):**
+  - Added `vk_fmt_compressed_compat()` helper and `vf.astc_bw` handling to prevent format mismatches on compressed texture draws.
+
+---
+
 ## SteelTemple YATMB 0.6.3 — Direct In-Process Rayon Prewarm (5.5× Faster), Zstd `TKSPACK2` Shader Packs (3.5× Smaller), 99.5% First-Boot Cache Hits, Chapter 6 Ampere Opcodes & Win11 DWM-Safe Borderless
 
 Major performance, storage, shader-compiler, and display stability update resolving offline prewarm speed/bloat and gameplay shader stalls ([#41](https://github.com/STS78721/YATMB/issues/41)), unlocking missing Chapter 6 Ampere compute opcodes ([#43](https://github.com/STS78721/YATMB/issues/43)), and bringing full Windows 11 DWM-safe fullscreen and Linux fiber-stack stability parity.

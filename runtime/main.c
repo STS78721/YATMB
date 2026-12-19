@@ -510,6 +510,32 @@ static void portable_paths(RtConfig *c) {
     c->profile = portable_path(exe, "TOTK_PROFILE_DIR", "profile", NULL, pp_profile, sizeof pp_profile, c->profile);
 }
 
+static void check_stale_runtime_version(void) {
+    if (!rt_port_version[0]) return;
+    char path[PLAT_PATH_MAX * 3], disk[64], built[64];
+    if (!plat_exe_path(path, sizeof path)) return;
+    char *cut = plat_last_sep(path);
+    if (!cut || (size_t)(cut + 1 - path) + sizeof "VERSION" > sizeof path) return;
+    memcpy(cut + 1, "VERSION", sizeof "VERSION");
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    size_t n = fread(disk, 1, sizeof disk - 1, f);
+    fclose(f);
+    disk[n] = 0;
+    // Strip trailing whitespace and any "+commit" build metadata from both sides before comparing.
+    while (n && (disk[n - 1] == '\r' || disk[n - 1] == '\n' || disk[n - 1] == ' ' || disk[n - 1] == '\t'))
+        disk[--n] = 0;
+    if (!disk[0]) return;
+    char *dp = strchr(disk, '+');
+    if (dp) *dp = 0;
+    snprintf(built, sizeof built, "%s", rt_port_version);
+    char *bp = strchr(built, '+');
+    if (bp) *bp = 0;
+    if (strcmp(built, disk) != 0)
+        rt_log("WARN: executable was built for v%s, but VERSION beside it is v%s — run Update & Relink in the launcher so new features and DLLs take effect",
+               built, disk);
+}
+
 int main(int argc, char **argv) {
     mem_init();   // first: claim the guest address space before anything else can land there; reads totk.ini
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -552,7 +578,10 @@ int main(int argc, char **argv) {
     if (cfg.shot && !cfg.seconds) return usage(argv[0]);
     if (cfg.seconds && mode) return usage(argv[0]);
     log_open(!mode);
-    if (!mode || !strcmp(mode, "--boot")) game_profile_log();
+    if (!mode || !strcmp(mode, "--boot")) {
+        check_stale_runtime_version();
+        game_profile_log();
+    }
     if (!mode) {
         cfg.boot = cfg.seconds > 0;   // --seconds starts the game like --boot, with its checkpoints
         rt_boot();
