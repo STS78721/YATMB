@@ -23,7 +23,7 @@ use clap::Parser;
 use crate::app::{LauncherApp, LauncherConfig, Tab, load_window_icon};
 use crate::ini::{read_ini_settings, save_ini_settings};
 use crate::manifest::TitleManifest;
-use crate::pipeline::find_expected_json;
+use crate::pipeline::{find_expected_json, run_prepare_headless};
 use crate::vulkan::enumerate_vulkan_adapters;
 
 #[derive(Parser, Debug)]
@@ -56,6 +56,14 @@ struct Cli {
     /// Render the live animated GUI window, capture ~20th frame to PNG, and exit cleanly
     #[arg(long)]
     screenshot: Option<PathBuf>,
+
+    /// Build the game from --game with no window, printing progress for RecompLauncher's prepare step, then exit
+    #[arg(long)]
+    prepare: bool,
+
+    /// With --prepare: the game's .nup file or a dump folder holding exefs/ and romfs/
+    #[arg(long)]
+    game: Option<PathBuf>,
 }
 
 fn resolve_title_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
@@ -276,6 +284,11 @@ fn run() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    if cli.prepare {
+        let game = cli.game.as_deref().filter(|g| !g.as_os_str().is_empty());
+        return Ok(ExitCode::from(run_prepare_headless(&manifest, &root_dir, &bundle_dir, game)));
+    }
+
     let mut search_roots = vec![root_dir.clone(), bundle_dir.clone()];
     if let Some(mp) = title_path.parent() {
         search_roots.push(mp.to_path_buf());
@@ -324,7 +337,7 @@ fn attach_parent_console_if_cli() {
     let wants_console = std::env::args().skip(1).any(|a| {
         matches!(
             a.as_str(),
-            "--selftest" | "--help" | "-h" | "--version" | "-V"
+            "--selftest" | "--prepare" | "--help" | "-h" | "--version" | "-V"
         )
     });
     if !wants_console {

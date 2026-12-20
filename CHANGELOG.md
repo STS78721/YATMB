@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **RecompLauncher fixes ([#45](https://github.com/STS78721/YATMB/issues/45)):**
+  - Play in RecompLauncher now starts `yatmb.exe` instead of opening YATMBLauncher.
+  - RecompLauncher now builds `yatmb.exe` by itself after the player picks their copy: `recomplauncher.json` gained a `prepare` step that runs the new `YATMBLauncher.exe --prepare --game <copy>` (`crates/st-launcher`), the SETUP / BUILD GAME pipeline and shader pre-warm without a window, reporting `progress` lines and rejecting a wrong dump with `wrong-input game`. With the copy gone it rebuilds from the files staged in the install folder, like UPDATE & RELINK.
+  - Settings picked in RecompLauncher now reach `yatmb.ini`: the keys use RecompLauncher's INI `Section/Key` form (`display/upscaler`) instead of `display.upscaler`.
+  - The deprecated `game` block is now an `inputs` entry that accepts a `.nup` file or a dump folder.
+
 ## SteelTemple YATMB 0.6.5 — Zero-Copy Loose RomFS (`TOTKRFS3`), Instant Clean Exit, Zero-RAM Compute Cache Warming & RecompLauncher Support
 
 Bundled weekly fix release adding zero-copy loose-folder (`romfs/`) support ([#49](https://github.com/STS78721/YATMB/issues/49)), fixing process exit hangs after closing the window ([#50](https://github.com/STS78721/YATMB/issues/50)), eliminating new-effect compute and shadow-atlas gameplay stutters ([#41](https://github.com/STS78721/YATMB/issues/41), [#51](https://github.com/STS78721/YATMB/issues/51)), adding RecompLauncher manifest support ([#45](https://github.com/STS78721/YATMB/issues/45)), and hardening video decoder queue/teardown stability.

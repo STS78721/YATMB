@@ -3,13 +3,29 @@
   "format": 1,
   "name": "SteelTemple YATMB",
   "repo": "STS78721/YATMB",
-  "game": {
-    "kind": "file",
-    "label": "Your legally dumped Yoshi and the Mysterious Book (1.0.2) .nup file, or a folder holding its exefs/ and romfs/."
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "Your legally dumped Yoshi and the Mysterious Book (1.0.2) .nup file, or a folder holding its exefs/ and romfs/.",
+      "formats": [
+        { "type": "file", "extensions": ["nup"] },
+        { "type": "folder" }
+      ]
+    }
+  ],
+  "prepare": {
+    "program": [
+      "YATMBLauncher.exe"
+    ],
+    "args": ["--prepare", "--game", "{input:game}"],
+    "label": "Building yatmb.exe from your copy",
+    "done": ["{install}/yatmb.exe"],
+    "keeps_copy": true
   },
   "start": {
     "program": [
-      "YATMBLauncher.exe",
+      "yatmb.exe",
       "YATMBLauncher"
     ],
     "args": []
@@ -47,146 +63,146 @@
       "help": "Internal 3D rendering target. Higher resolutions require more VRAM.",
       "group": "Graphics",
       "choices": [
-        { "label": "Original (Game Default)", "set": { "graphics.resolution": "original" } },
-        { "label": "720p (1280×720)", "set": { "graphics.resolution": "720" } },
-        { "label": "1080p (1920×1080)", "set": { "graphics.resolution": "1080" } },
-        { "label": "1440p (2560×1440)", "set": { "graphics.resolution": "1440" } },
-        { "label": "4K (3840×2160)", "set": { "graphics.resolution": "2160" } },
-        { "label": "6K (6144×3456)", "set": { "graphics.resolution": "3456" } },
-        { "label": "8K (7680×4320)", "set": { "graphics.resolution": "4320" } }
+        { "label": "Original (Game Default)", "set": { "graphics/resolution": "original" } },
+        { "label": "720p (1280×720)", "set": { "graphics/resolution": "720" } },
+        { "label": "1080p (1920×1080)", "set": { "graphics/resolution": "1080" } },
+        { "label": "1440p (2560×1440)", "set": { "graphics/resolution": "1440" } },
+        { "label": "4K (3840×2160)", "set": { "graphics/resolution": "2160" } },
+        { "label": "6K (6144×3456)", "set": { "graphics/resolution": "3456" } },
+        { "label": "8K (7680×4320)", "set": { "graphics/resolution": "4320" } }
       ],
-      "defaults": { "graphics.resolution": "original" }
+      "defaults": { "graphics/resolution": "original" }
     },
     {
       "id": "fullscreen",
       "label": "Window mode",
       "group": "Display",
       "choices": [
-        { "label": "Windowed", "set": { "display.fullscreen": "0" } },
-        { "label": "Fullscreen", "set": { "display.fullscreen": "1" } },
-        { "label": "Borderless (DWM-Safe)", "set": { "display.fullscreen": "2" } }
+        { "label": "Windowed", "set": { "display/fullscreen": "0" } },
+        { "label": "Fullscreen", "set": { "display/fullscreen": "1" } },
+        { "label": "Borderless (DWM-Safe)", "set": { "display/fullscreen": "2" } }
       ],
-      "defaults": { "display.fullscreen": "0" }
+      "defaults": { "display/fullscreen": "0" }
     },
     {
       "id": "vk_present",
       "label": "Present mode (V-Sync)",
       "group": "Display",
       "choices": [
-        { "label": "V-Sync (FIFO, tear-free)", "set": { "display.vk_present": "fifo" } },
-        { "label": "Mailbox", "set": { "display.vk_present": "mailbox" } },
-        { "label": "Immediate (V-Sync Off)", "set": { "display.vk_present": "immediate" } }
+        { "label": "V-Sync (FIFO, tear-free)", "set": { "display/vk_present": "fifo" } },
+        { "label": "Mailbox", "set": { "display/vk_present": "mailbox" } },
+        { "label": "Immediate (V-Sync Off)", "set": { "display/vk_present": "immediate" } }
       ],
-      "defaults": { "display.vk_present": "fifo" }
+      "defaults": { "display/vk_present": "fifo" }
     },
     {
       "id": "fps_limit",
       "label": "Frame rate limit",
       "group": "Display",
       "choices": [
-        { "label": "30 FPS", "set": { "frame rate.fps_limit": "30" } },
-        { "label": "40 FPS", "set": { "frame rate.fps_limit": "40" } },
-        { "label": "60 FPS", "set": { "frame rate.fps_limit": "60" } },
-        { "label": "90 FPS", "set": { "frame rate.fps_limit": "90" } },
-        { "label": "120 FPS", "set": { "frame rate.fps_limit": "120" } },
-        { "label": "144 FPS", "set": { "frame rate.fps_limit": "144" } },
-        { "label": "240 FPS", "set": { "frame rate.fps_limit": "240" } },
-        { "label": "Display refresh rate", "set": { "frame rate.fps_limit": "display" } }
+        { "label": "30 FPS", "set": { "frame rate/fps_limit": "30" } },
+        { "label": "40 FPS", "set": { "frame rate/fps_limit": "40" } },
+        { "label": "60 FPS", "set": { "frame rate/fps_limit": "60" } },
+        { "label": "90 FPS", "set": { "frame rate/fps_limit": "90" } },
+        { "label": "120 FPS", "set": { "frame rate/fps_limit": "120" } },
+        { "label": "144 FPS", "set": { "frame rate/fps_limit": "144" } },
+        { "label": "240 FPS", "set": { "frame rate/fps_limit": "240" } },
+        { "label": "Display refresh rate", "set": { "frame rate/fps_limit": "display" } }
       ],
-      "defaults": { "frame rate.fps_limit": "60" }
+      "defaults": { "frame rate/fps_limit": "60" }
     },
     {
       "id": "upscaler",
       "label": "Upscaler",
       "group": "Graphics",
       "choices": [
-        { "label": "AMD FSR 1.0", "set": { "display.upscaler": "fsr" } },
-        { "label": "AMD FSR 4 (4.1.2)", "set": { "display.upscaler": "fsr4" } },
-        { "label": "AMD FSR 3.1", "set": { "display.upscaler": "fsr3" } },
-        { "label": "NVIDIA DLSS (Streamline)", "set": { "display.upscaler": "dlss" } },
-        { "label": "Intel XeSS 2", "set": { "display.upscaler": "xess" } },
-        { "label": "NVIDIA NIS", "set": { "display.upscaler": "nis" } },
-        { "label": "MAKO Scaler", "set": { "display.upscaler": "mako" } },
-        { "label": "Bilinear", "set": { "display.upscaler": "bilinear" } },
-        { "label": "Off", "set": { "display.upscaler": "off" } }
+        { "label": "AMD FSR 1.0", "set": { "display/upscaler": "fsr" } },
+        { "label": "AMD FSR 4 (4.1.2)", "set": { "display/upscaler": "fsr4" } },
+        { "label": "AMD FSR 3.1", "set": { "display/upscaler": "fsr3" } },
+        { "label": "NVIDIA DLSS (Streamline)", "set": { "display/upscaler": "dlss" } },
+        { "label": "Intel XeSS 2", "set": { "display/upscaler": "xess" } },
+        { "label": "NVIDIA NIS", "set": { "display/upscaler": "nis" } },
+        { "label": "MAKO Scaler", "set": { "display/upscaler": "mako" } },
+        { "label": "Bilinear", "set": { "display/upscaler": "bilinear" } },
+        { "label": "Off", "set": { "display/upscaler": "off" } }
       ],
-      "defaults": { "display.upscaler": "fsr" }
+      "defaults": { "display/upscaler": "fsr" }
     },
     {
       "id": "upscaler_preset",
       "label": "Upscaler preset",
       "group": "Graphics",
       "choices": [
-        { "label": "Native AA / DLAA (100%)", "set": { "display.upscaler_preset": "native" } },
-        { "label": "Ultra Quality (77%)", "set": { "display.upscaler_preset": "ultra_quality" } },
-        { "label": "Quality (67%)", "set": { "display.upscaler_preset": "quality" } },
-        { "label": "Balanced (58%)", "set": { "display.upscaler_preset": "balanced" } },
-        { "label": "Performance (50%)", "set": { "display.upscaler_preset": "performance" } },
-        { "label": "Ultra Performance (33%)", "set": { "display.upscaler_preset": "ultra_performance" } }
+        { "label": "Native AA / DLAA (100%)", "set": { "display/upscaler_preset": "native" } },
+        { "label": "Ultra Quality (77%)", "set": { "display/upscaler_preset": "ultra_quality" } },
+        { "label": "Quality (67%)", "set": { "display/upscaler_preset": "quality" } },
+        { "label": "Balanced (58%)", "set": { "display/upscaler_preset": "balanced" } },
+        { "label": "Performance (50%)", "set": { "display/upscaler_preset": "performance" } },
+        { "label": "Ultra Performance (33%)", "set": { "display/upscaler_preset": "ultra_performance" } }
       ],
-      "defaults": { "display.upscaler_preset": "quality" }
+      "defaults": { "display/upscaler_preset": "quality" }
     },
     {
       "id": "fg_mode",
       "label": "Frame generation",
       "group": "Graphics",
       "choices": [
-        { "label": "Off", "set": { "display.fg_mode": "off" } },
-        { "label": "NVIDIA DLSS FG (RTX 40/50)", "set": { "display.fg_mode": "dlss_fg" } },
-        { "label": "AMD FSR Frame Gen", "set": { "display.fg_mode": "fsr4_fg" } },
-        { "label": "Intel XeSS-FG", "set": { "display.fg_mode": "xess_fg" } },
-        { "label": "Optical Flow (Universal GPU)", "set": { "display.fg_mode": "optical_flow" } }
+        { "label": "Off", "set": { "display/fg_mode": "off" } },
+        { "label": "NVIDIA DLSS FG (RTX 40/50)", "set": { "display/fg_mode": "dlss_fg" } },
+        { "label": "AMD FSR Frame Gen", "set": { "display/fg_mode": "fsr4_fg" } },
+        { "label": "Intel XeSS-FG", "set": { "display/fg_mode": "xess_fg" } },
+        { "label": "Optical Flow (Universal GPU)", "set": { "display/fg_mode": "optical_flow" } }
       ],
-      "defaults": { "display.fg_mode": "off" }
+      "defaults": { "display/fg_mode": "off" }
     },
     {
       "id": "hdr",
       "label": "HDR10",
       "group": "Display",
       "choices": [
-        { "label": "Off", "set": { "display.hdr": "off" } },
-        { "label": "On (ST 2084)", "set": { "display.hdr": "on" } }
+        { "label": "Off", "set": { "display/hdr": "off" } },
+        { "label": "On (ST 2084)", "set": { "display/hdr": "on" } }
       ],
-      "defaults": { "display.hdr": "off" }
+      "defaults": { "display/hdr": "off" }
     },
     {
       "id": "aspect",
       "label": "Aspect ratio",
       "group": "Display",
       "choices": [
-        { "label": "16:9 (Fit)", "set": { "display.aspect": "fit" } },
-        { "label": "Auto (Display)", "set": { "display.aspect": "auto" } },
-        { "label": "Window (Hor+/Vert+)", "set": { "display.aspect": "window" } },
-        { "label": "16:9", "set": { "display.aspect": "16:9" } },
-        { "label": "21:9 Ultrawide", "set": { "display.aspect": "21:9" } },
-        { "label": "32:9 Super Ultrawide", "set": { "display.aspect": "32:9" } },
-        { "label": "16:10", "set": { "display.aspect": "16:10" } },
-        { "label": "Stretch", "set": { "display.aspect": "stretch" } }
+        { "label": "16:9 (Fit)", "set": { "display/aspect": "fit" } },
+        { "label": "Auto (Display)", "set": { "display/aspect": "auto" } },
+        { "label": "Window (Hor+/Vert+)", "set": { "display/aspect": "window" } },
+        { "label": "16:9", "set": { "display/aspect": "16:9" } },
+        { "label": "21:9 Ultrawide", "set": { "display/aspect": "21:9" } },
+        { "label": "32:9 Super Ultrawide", "set": { "display/aspect": "32:9" } },
+        { "label": "16:10", "set": { "display/aspect": "16:10" } },
+        { "label": "Stretch", "set": { "display/aspect": "stretch" } }
       ],
-      "defaults": { "display.aspect": "fit" }
+      "defaults": { "display/aspect": "fit" }
     },
     {
       "id": "lang",
       "label": "Game language",
       "group": "Language",
       "choices": [
-        { "label": "Auto (System)", "set": { "language.lang": "auto" } },
-        { "label": "English (US)", "set": { "language.lang": "en-US" } },
-        { "label": "English (UK)", "set": { "language.lang": "en-GB" } },
-        { "label": "Japanese", "set": { "language.lang": "ja" } },
-        { "label": "French", "set": { "language.lang": "fr" } },
-        { "label": "French (Canada)", "set": { "language.lang": "fr-CA" } },
-        { "label": "German", "set": { "language.lang": "de" } },
-        { "label": "Italian", "set": { "language.lang": "it" } },
-        { "label": "Spanish", "set": { "language.lang": "es" } },
-        { "label": "Spanish (Latin America)", "set": { "language.lang": "es-419" } },
-        { "label": "Dutch", "set": { "language.lang": "nl" } },
-        { "label": "Portuguese (Brazil)", "set": { "language.lang": "pt-BR" } },
-        { "label": "Korean", "set": { "language.lang": "ko" } },
-        { "label": "Chinese (Simplified)", "set": { "language.lang": "zh-Hans" } },
-        { "label": "Chinese (Traditional)", "set": { "language.lang": "zh-Hant" } }
+        { "label": "Auto (System)", "set": { "language/lang": "auto" } },
+        { "label": "English (US)", "set": { "language/lang": "en-US" } },
+        { "label": "English (UK)", "set": { "language/lang": "en-GB" } },
+        { "label": "Japanese", "set": { "language/lang": "ja" } },
+        { "label": "French", "set": { "language/lang": "fr" } },
+        { "label": "French (Canada)", "set": { "language/lang": "fr-CA" } },
+        { "label": "German", "set": { "language/lang": "de" } },
+        { "label": "Italian", "set": { "language/lang": "it" } },
+        { "label": "Spanish", "set": { "language/lang": "es" } },
+        { "label": "Spanish (Latin America)", "set": { "language/lang": "es-419" } },
+        { "label": "Dutch", "set": { "language/lang": "nl" } },
+        { "label": "Portuguese (Brazil)", "set": { "language/lang": "pt-BR" } },
+        { "label": "Korean", "set": { "language/lang": "ko" } },
+        { "label": "Chinese (Simplified)", "set": { "language/lang": "zh-Hans" } },
+        { "label": "Chinese (Traditional)", "set": { "language/lang": "zh-Hant" } }
       ],
-      "defaults": { "language.lang": "auto" }
+      "defaults": { "language/lang": "auto" }
     }
   ]
 }

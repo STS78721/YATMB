@@ -1390,6 +1390,124 @@ fn run_setup_pipeline_inner(
     Ok(())
 }
 
+/// println! for the prepare step's output, minus its panic: RecompLauncher may close the pipe it reads (or a shell may
+/// not attach one), and losing a progress line must not stop the build.
+macro_rules! emit {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout().lock(), $($arg)*);
+    }};
+}
+
+/// Prints a pipeline's progress to stdout the way RecompLauncher's prepare step reads it (recomplauncher.json,
+/// "prepare"): `progress <0-1> <text>` whenever the stage or the whole percent changes, and every log line as it is.
+/// `base` and `span` place this pipeline's 0..1 inside the whole step's 0..1. Stops when `done` is set, after a last pass.
+fn spawn_progress_printer(
+    prog: SharedProgress,
+    base: f32,
+    span: f32,
+    done: Arc<std::sync::atomic::AtomicBool>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut last_line = (u32::MAX, String::new());
+        loop {
+            let finished = done.load(Ordering::Acquire);
+            // The lines are taken out, not indexed: push_log trims the log to its last 2000 lines.
+            let (logs, stage, progress) = match prog.lock() {
+                Ok(mut p) => (std::mem::take(&mut p.logs), p.stage.clone(), p.progress),
+                Err(_) => (Vec::new(), String::new(), 0.0),
+            };
+            let overall = (base + span * progress.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            for line in &logs {
+                // set_stage logs "==> <stage>" where the stage starts: its progress line goes out there, so the
+                // stage comes before the lines its step prints.
+                if let Some(stage_here) = line.strip_prefix("==> ") {
+                    let key = ((overall * 100.0) as u32, stage_here.to_owned());
+                    if key != last_line {
+                        emit!("progress {overall:.2} {}", key.1);
+                        last_line = key;
+                    }
+                } else {
+                    emit!("{line}");
+                }
+            }
+            let key = ((overall * 100.0) as u32, stage);
+            if key != last_line && !key.1.is_empty() {
+                emit!("progress {overall:.2} {}", key.1);
+                last_line = key;
+            }
+            if finished {
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    })
+}
+
+/// RecompLauncher's prepare step (`st-launcher --prepare --game <copy>`): builds the game with no window by running the
+/// same pipeline as SETUP / BUILD GAME, then the shader pre-warm, printing progress for RecompLauncher. With no copy, or
+/// one that is gone, it rebuilds from the `exefs/` and RomFS an earlier run staged in `root`, like UPDATE & RELINK.
+/// A copy rejected while it is found or verified prints `wrong-input game <reason>`. Returns the process exit code.
+pub fn run_prepare_headless(
+    manifest: &TitleManifest,
+    root: &Path,
+    bundle_dir: &Path,
+    game: Option<&Path>,
+) -> u8 {
+    let dump_source = match game {
+        Some(g) if g.exists() => g.to_path_buf(),
+        _ if root.join("exefs").join("main").is_file() => {
+            emit!("No copy given or it was moved; rebuilding from the files staged in {}", root.display());
+            root.to_path_buf()
+        }
+        _ => {
+            let shown = game.map(|g| g.display().to_string()).unwrap_or_else(|| "(none)".to_owned());
+            emit!("wrong-input game The selected copy was not found: {shown}");
+            return 1;
+        }
+    };
+
+    let prog: SharedProgress = Arc::new(Mutex::new(PipelineProgress {
+        running: true,
+        progress: 0.02,
+        stage: "Starting setup".to_owned(),
+        ..Default::default()
+    }));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let printer = spawn_progress_printer(Arc::clone(&prog), 0.0, 0.9, Arc::clone(&done));
+    let res = run_setup_pipeline_inner(manifest, root, bundle_dir, &dump_source, &prog);
+    let failed_stage = prog.lock().map(|p| p.stage.clone()).unwrap_or_default();
+    done.store(true, Ordering::Release);
+    let _ = printer.join();
+    if let Err(err) = res {
+        let msg = format!("{err:#}").split_whitespace().collect::<Vec<_>>().join(" ");
+        // Steps 1/5 and 2/5 find and verify the player's copy; a failure there means the copy is not the right one.
+        if failed_stage.starts_with("1/5") || failed_stage.starts_with("2/5") || failed_stage.starts_with("Starting") {
+            emit!("wrong-input game {msg}");
+        }
+        emit!("Setup failed: {msg}");
+        return 1;
+    }
+
+    // Shader pre-warm, as the PREWARM SHADERS button runs it. Not fatal: the game translates the rest while it plays.
+    let warm: SharedProgress = Arc::new(Mutex::new(PipelineProgress {
+        running: true,
+        progress: 0.0,
+        stage: "Pre-warming shader cache".to_owned(),
+        ..Default::default()
+    }));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let printer = spawn_progress_printer(Arc::clone(&warm), 0.9, 0.1, Arc::clone(&done));
+    let warm_res = run_prewarm_inner(manifest, root, bundle_dir, &warm);
+    done.store(true, Ordering::Release);
+    let _ = printer.join();
+    if let Err(err) = warm_res {
+        emit!("Shader pre-warm did not finish ({err:#}); the game translates the rest while you play.");
+    }
+    emit!("progress 1 {} is ready to play", manifest.platform_exe_name());
+    0
+}
+
 /// Fast 1-click relink using existing `exefs/` + `romfs_packed/` (or `romfs/romfs.bin`) in `root`.
 /// Ideal after upgrading the launcher/runtime to a new version (0.1.x / 0.2.0 / Alpha-1g -> 0.3.0).
 pub fn spawn_relink_pipeline(
