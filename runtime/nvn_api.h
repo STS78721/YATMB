@@ -67,6 +67,7 @@ int codec_native_image_query(uint32_t handle, uint32_t *w, uint32_t *h, uint8_t 
 void codec_native_image_attach(uint32_t handle, uint8_t *mem, size_t size, uint32_t w, uint32_t h, uint32_t stride,
                                int format);
 void codec_native_image_detach(uint32_t handle, const uint8_t *mem);
+int codec_video_active(void);
 // TOTK_TRACE=perf: MemoryPoolFlushMappedRange [0] and BufferFlushMappedRange [1] calls [0] and bytes [1] by the pool's
 // CPU class (0 CPU_CACHED, 1 CPU_UNCACHED, 2 other) since the previous call.
 void nvn_flush_stats(uint64_t out[2][3][2]);

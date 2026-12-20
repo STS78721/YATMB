@@ -3919,6 +3919,9 @@ static int fold_scan_cb(const char *file, void *ctx) {
     h[64] = 0;
     uint8_t name[32];
     if (!hex32(h, name)) return 1;
+    // Skip stale loose files already present in the read-only shader-cache.pack so legacy pre-0.6.3 installs never
+    // re-compress hundreds of thousands of duplicate files on window close (YATMB #50).
+    if (base_pack.n && pack_find_in(&base_pack, fs->kind, name)) return 1;
     if (fs->n == fs->cap) {
         size_t nc = fs->cap ? fs->cap * 2 : 256;
         FoldItem *nv = realloc(fs->v, nc * sizeof *nv);
@@ -3958,6 +3961,9 @@ void gfx_shader_fold_user_pack(void) {
     }
     const char *en = cfg_get("TOTK_SHADER_USER_PACK");
     if (en && !strcmp(en, "0")) return;
+    // Fast exit when this session neither translated nor loaded any loose shader files (avoids scanning tens of
+    // thousands of legacy loose files on window close, YATMB #50).
+    if (!n_xlated && !n_loose_hits) return;
 
     double t0 = (double)plat_now_ms();
     FoldScan sc = {0};
@@ -4026,7 +4032,13 @@ void gfx_shader_fold_user_pack(void) {
             rem -= chunk;
         }
     }
+    int timed_out = 0;
     for (size_t i = 0; ok && i < uniq; i++) {
+        if ((i & 31u) == 0 && (double)plat_now_ms() - t0 > 2500.0) {
+            timed_out = 1;
+            ok = 0;
+            break;
+        }
         uint8_t *data = NULL;
         uint64_t sz = 0;
         int already_zstd = 0;
@@ -4106,6 +4118,8 @@ void gfx_shader_fold_user_pack(void) {
         }
     } else {
         plat_file_delete(tmp_path);
+        if (timed_out)
+            rt_log("gfx_shader: deferred folding %zu loose files (exit time budget reached)", n_loose);
     }
     plat_mutex_unlock(&user_pack_lock);
 

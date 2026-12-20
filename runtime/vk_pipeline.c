@@ -106,6 +106,9 @@ static struct {
     PFN_vkCmdSetAlphaToCoverageEnableEXT set_a2c;
     char cache_path[PLAT_PATH_MAX * 2];
     int skip_cache_save;               // skip vkGetPipelineCacheData (Intel driver safety or PIPELINE_CACHE=off)
+    int cache_loaded;                  // 1 when an existing device-matching pipeline-cache.bin loaded at boot
+    uint32_t vendor_id, device_id, driver_version;
+    uint8_t cache_uuid[VK_UUID_SIZE];
     VkPipeStats stats;
 } P = {.lock = PLAT_MUTEX_INIT};
 
@@ -192,6 +195,11 @@ static void cache_path_init(const VkCtx *c) {
 // Cache data whose header names another device or driver is dropped before Vulkan sees it.
 static void cache_load(VkCtx *c) {
     cache_path_init(c);
+    P.vendor_id = c->props.vendorID;
+    P.device_id = c->props.deviceID;
+    P.driver_version = c->props.driverVersion;
+    memcpy(P.cache_uuid, c->props.pipelineCacheUUID, VK_UUID_SIZE);
+    P.cache_loaded = 0;
     void *data = NULL;
     size_t size = 0;
     FILE *f = (!P.skip_cache_save && P.cache_path[0]) ? fopen(P.cache_path, "rb") : NULL;
@@ -216,6 +224,8 @@ static void cache_load(VkCtx *c) {
     if (vkCreatePipelineCache(c->device, &ci, NULL, &P.cache) != VK_SUCCESS) {
         ci.initialDataSize = 0, ci.pInitialData = NULL;
         if (vkCreatePipelineCache(c->device, &ci, NULL, &P.cache) != VK_SUCCESS) P.cache = VK_NULL_HANDLE;
+    } else if (size > 0) {
+        P.cache_loaded = 1;
     }
     free(data);
 }
@@ -4614,6 +4624,8 @@ static void lb_state(const uint32_t pr_hist[16], const uint32_t fs_hist[4]) {
     LB.samples = (uint8_t)(1u << bf);
 }
 
+static void cs_warm_start(GfxWarmEnt *e, size_t n, uint32_t cs_total);
+
 // Boot: compute shaders of the warm list (recorded and prepared), then the first KEEP recorded graphics variants.
 static void lb_start(const uint32_t pr_hist[16], const uint32_t fs_hist[4]) {
     const char *e = cfg_value("TOTK_LIB_PREBUILD"), *ke = cfg_get("TOTK_LIB_PREBUILD_KEEP");
@@ -4629,8 +4641,14 @@ static void lb_start(const uint32_t pr_hist[16], const uint32_t fs_hist[4]) {
     int cs_recorded_only = n_cs_all > 512;
     LB.keep_n = ke && *ke ? atoi(ke) : 0;
     LB.e = malloc((total + 1) * sizeof *LB.e);
-    for (size_t i = 0; LB.e && i < total; i++)
-        if (all[i].stage == GFX_STAGE_CS && (!cs_recorded_only || all[i].prio == 0)) LB.e[n++] = all[i];
+    GfxWarmEnt *csw_e = cs_recorded_only ? malloc((n_cs_all + 1) * sizeof *csw_e) : NULL;
+    size_t n_csw = 0;
+    for (size_t i = 0; LB.e && i < total; i++) {
+        if (all[i].stage == GFX_STAGE_CS) {
+            if (!cs_recorded_only || all[i].prio == 0) LB.e[n++] = all[i];
+            else if (csw_e) csw_e[n_csw++] = all[i];
+        }
+    }
     n_cs = n;
     for (size_t i = 0; LB.e && i < total && (int32_t)(n - n_cs) < LB.keep_n; i++)
         if (all[i].stage != GFX_STAGE_CS && all[i].prio == 0) LB.e[n++] = all[i];
@@ -4638,6 +4656,7 @@ static void lb_start(const uint32_t pr_hist[16], const uint32_t fs_hist[4]) {
     if (atoi(e) > 1 && (size_t)atoi(e) < n) n = (size_t)atoi(e);   // a count above 1 caps the list; 1 is plain on
     if (!n) {
         free(LB.e), LB.e = NULL;
+        if (csw_e) cs_warm_start(csw_e, n_csw, (uint32_t)n_cs_all);
         return;
     }
     LB.n = n;
@@ -4674,6 +4693,7 @@ static void lb_start(const uint32_t pr_hist[16], const uint32_t fs_hist[4]) {
                "-w..w %u, samples %u", n_cs < n ? n_cs : n, n > n_cs ? n - n_cs : 0, LB.keep_n, started, LB.clamp, LB.poly,
                LB.minus_w, LB.samples);
     }
+    if (csw_e) cs_warm_start(csw_e, n_csw, (uint32_t)n_cs_all);
 }
 
 static void lb_stop(void) {
@@ -4681,6 +4701,176 @@ static void lb_stop(void) {
     for (int i = 0; i < LB.threads; i++)
         if (LB.th[i]) plat_thread_join(LB.th[i]), LB.th[i] = NULL;
     LB.threads = 0;
+}
+
+// ---- Zero-RAM background compute cache warmer (YATMB #41/#51):
+// On UE5 titles with thousands of offline-prepared compute shaders (e.g. Niagara particle effects), keeping every
+// VkPipeline in RAM at boot wastes 5+ GiB, while leaving prio > 0 compute shaders unwarmed causes 60-190 ms
+// replay-thread stalls the first time each effect triggers in gameplay. Warm them once in the background at
+// PLAT_PRIO_IDLE into P.cache (pipeline-cache.bin + driver disk cache), immediately destroying each VkPipeline and
+// private shader copy so permanent RAM overhead stays ~0 MB, then stamp cs-warm.stamp so future launches do 0 work.
+typedef struct {
+    char magic[8];
+    uint32_t vendor_id, device_id, driver_version, cs_count;
+    uint8_t cache_uuid[VK_UUID_SIZE];
+} CsWarmStamp;
+
+static struct {
+    GfxWarmEnt *e;
+    size_t n;
+    uint32_t cs_total;
+    volatile int64_t next;
+    volatile int32_t stop, running;
+    int threads;
+    PlatThread *th[8];
+    double t0;
+    volatile int64_t ok, fail, missing;
+} CSW;
+
+static void cs_warm_stamp_path(char *out, size_t cap) {
+    out[0] = 0;
+    if (!P.cache_path[0] || P.skip_cache_save) return;
+    snprintf(out, cap, "%s", P.cache_path);
+    char *cut = plat_last_sep(out);
+    if (!cut) { out[0] = 0; return; }
+    snprintf(cut + 1, cap - (size_t)(cut + 1 - out), "cs-warm.stamp");
+}
+
+static int cs_warm_is_fresh(uint32_t cs_total) {
+    if (!P.cache_loaded) return 0;
+    char sp[PLAT_PATH_MAX * 2 + 32];
+    cs_warm_stamp_path(sp, sizeof sp);
+    if (!sp[0]) return 0;
+    uint64_t sz = 0;
+    uint8_t *buf = plat_file_read(sp, &sz);
+    if (!buf) return 0;
+    int match = 0;
+    if (sz == sizeof(CsWarmStamp)) {
+        CsWarmStamp st;
+        memcpy(&st, buf, sizeof st);
+        match = !memcmp(st.magic, "TKCSW1\0\0", 8) && st.vendor_id == P.vendor_id &&
+                st.device_id == P.device_id && st.driver_version == P.driver_version &&
+                st.cs_count == cs_total && !memcmp(st.cache_uuid, P.cache_uuid, VK_UUID_SIZE);
+    }
+    free(buf);
+    return match;
+}
+
+static void cs_warm_write_stamp(uint32_t cs_total) {
+    char sp[PLAT_PATH_MAX * 2 + 32];
+    cs_warm_stamp_path(sp, sizeof sp);
+    if (!sp[0]) return;
+    CsWarmStamp st = {0};
+    memcpy(st.magic, "TKCSW1\0\0", 8);
+    st.vendor_id = P.vendor_id;
+    st.device_id = P.device_id;
+    st.driver_version = P.driver_version;
+    st.cs_count = cs_total;
+    memcpy(st.cache_uuid, P.cache_uuid, VK_UUID_SIZE);
+    plat_file_write_atomic(sp, &st, sizeof st);
+}
+
+static void vk_pipeline_save_cache(void);
+static void cs_warm_worker(void *arg) {
+    (void)arg;
+    plat_thread_priority(PLAT_PRIO_IDLE);
+    for (;;) {
+        if (__atomic_load_n(&CSW.stop, __ATOMIC_ACQUIRE)) break;
+        size_t i = (size_t)plat_inc64(&CSW.next) - 1;
+        if (i >= CSW.n) break;
+        plat_thread_priority(PLAT_PRIO_NORMAL);
+        int owned = 0;
+        const GfxShader *sh = gfx_shader_load_private(CSW.e[i].iid, &owned);
+        if (!sh) {
+            plat_thread_priority(PLAT_PRIO_IDLE);
+            plat_inc64(&CSW.missing);
+            continue;
+        }
+        Bindings B = {0};
+        const char *why = NULL;
+        plat_mutex_lock(&P.lock);
+        struct { const GfxShader *cs; uint32_t compute; } k = {sh, 1};
+        uint64_t h = key_hash(&k, sizeof k);
+        Layout *l = (!owned && pipe_find(&k, sizeof k, h)) ? NULL : compute_layout(sh, &B, &why);
+        int already = !l && !why;
+        plat_mutex_unlock(&P.lock);
+        plat_thread_priority(PLAT_PRIO_IDLE);
+        if (already) {
+            plat_inc64(&CSW.ok);
+        } else if (l) {
+            VkPipeline pipe = compute_create(sh, l);
+            if (pipe) {
+                vkDestroyPipeline(P.device, pipe, NULL);
+                plat_inc64(&CSW.ok);
+            } else {
+                plat_inc64(&CSW.fail);
+            }
+        } else {
+            plat_inc64(&CSW.fail);
+        }
+        if (owned) gfx_shader_release_private(sh);
+    }
+    if (!plat_dec32(&CSW.running)) {
+        int stopped = __atomic_load_n(&CSW.stop, __ATOMIC_ACQUIRE) != 0;
+        rt_log("vk_pipeline: background compute cache warm %s: %lld/%zu warmed (%lld failed, %lld missing) in %.0f ms",
+               stopped ? "stopped" : "done", (long long)CSW.ok, CSW.n, (long long)CSW.fail, (long long)CSW.missing,
+               now_ms() - CSW.t0);
+        if (!stopped) {
+            cs_warm_write_stamp(CSW.cs_total);
+            vk_pipeline_save_cache();
+        }
+        free(CSW.e);
+        CSW.e = NULL;
+    }
+}
+
+static void cs_warm_start(GfxWarmEnt *e, size_t n, uint32_t cs_total) {
+    if (!e || !n || !P.cache || !P.cache_path[0] || P.skip_cache_save) {
+        free(e);
+        return;
+    }
+    if (cs_warm_is_fresh(cs_total)) {
+        rt_log("vk_pipeline: compute driver cache already warm (%u compute shaders)", cs_total);
+        free(e);
+        return;
+    }
+    int cpus = (int)plat_cpu_usable();
+    int t = cpus / 6;
+    if (t < 1) t = 1;
+    if (t > 4) t = 4;
+    if ((size_t)t > n) t = (int)n;
+    CSW.e = e;
+    CSW.n = n;
+    CSW.cs_total = cs_total;
+    CSW.next = 0;
+    CSW.stop = 0;
+    CSW.ok = CSW.fail = CSW.missing = 0;
+    CSW.t0 = now_ms();
+    CSW.running = t;
+    int started = 0;
+    for (int i = 0; i < t; i++)
+        if ((CSW.th[started] = plat_thread_new(cs_warm_worker, NULL, "cs cache warm"))) started++;
+    plat_add32(&CSW.running, started - t);
+    CSW.threads = started;
+    if (!started) {
+        free(CSW.e);
+        CSW.e = NULL;
+    } else {
+        rt_log("vk_pipeline: background compute cache warm started: %zu shaders on %d idle threads (zero-RAM driver cache)",
+               n, started);
+    }
+}
+
+void vk_pipeline_stop_background(void) {
+    plat_xchg32(&LB.stop, 1);
+    plat_xchg32(&CSW.stop, 1);
+}
+
+static void cs_warm_stop(void) {
+    plat_xchg32(&CSW.stop, 1);
+    for (int i = 0; i < CSW.threads; i++)
+        if (CSW.th[i]) plat_thread_join(CSW.th[i]), CSW.th[i] = NULL;
+    CSW.threads = 0;
 }
 
 // Preparation: one prepared variant at a time into the driver's disk cache (private shader copy, nothing kept).
@@ -4867,6 +5057,26 @@ void vk_pipeline_stats(VkPipeStats *s) {
 
 static PlatMutex save_lock = PLAT_MUTEX_INIT;   // one cache save at a time; shutdown takes it to destroy the cache
 
+static void vk_pipeline_save_cache(void) {
+    if (!P.ready || !P.cache || !P.cache_path[0] || P.skip_cache_save) return;
+    // Hold cache_rw exclusively only during vkGetPipelineCacheData (copy to memory) so pipeline workers never race
+    // driver cache serialization (e.g. Intel Arc igvk64.dll), then release before writing to disk.
+    plat_mutex_lock(&save_lock);
+    plat_mutex_lock(&cache_rw);
+    size_t size = 0;
+    void *data = NULL;
+    int got = 0;
+    if (P.cache && vkGetPipelineCacheData(P.device, P.cache, &size, NULL) == VK_SUCCESS && size && (data = malloc(size)) &&
+        vkGetPipelineCacheData(P.device, P.cache, &size, data) == VK_SUCCESS) {
+        got = 1;
+    }
+    plat_mutex_unlock(&cache_rw);
+    if (got && !plat_file_write_atomic(P.cache_path, data, size))
+        rt_log("vk_pipeline: cannot write %s", P.cache_path);
+    free(data);
+    plat_mutex_unlock(&save_lock);
+}
+
 void vk_pipeline_save(void) {
     if (P.ready) keys_flush();
     if (P.ready && P.gpl) {
@@ -4893,23 +5103,7 @@ void vk_pipeline_save(void) {
                    (unsigned long long)P.g.pre_used[LIB_FS], (unsigned long long)LB.cs_draw);
     }
     gfx_shader_record_flush(1);
-    if (!P.ready || !P.cache || !P.cache_path[0] || P.skip_cache_save) return;
-    // Hold cache_rw exclusively only during vkGetPipelineCacheData (copy to memory) so pipeline workers never race
-    // driver cache serialization (e.g. Intel Arc igvk64.dll), then release before writing to disk.
-    plat_mutex_lock(&save_lock);
-    plat_mutex_lock(&cache_rw);
-    size_t size = 0;
-    void *data = NULL;
-    int got = 0;
-    if (P.cache && vkGetPipelineCacheData(P.device, P.cache, &size, NULL) == VK_SUCCESS && size && (data = malloc(size)) &&
-        vkGetPipelineCacheData(P.device, P.cache, &size, data) == VK_SUCCESS) {
-        got = 1;
-    }
-    plat_mutex_unlock(&cache_rw);
-    if (got && !plat_file_write_atomic(P.cache_path, data, size))
-        rt_log("vk_pipeline: cannot write %s", P.cache_path);
-    free(data);
-    plat_mutex_unlock(&save_lock);
+    vk_pipeline_save_cache();
 }
 
 // The game never shuts the device down (boot.c and the window end the process), so the cache is saved while it
@@ -4957,6 +5151,7 @@ void vk_pipeline_autosave(void) {
 void vk_pipeline_shutdown(void) {
     if (!P.ready) return;
     lb_stop();
+    cs_warm_stop();
     workers_drain();   // jobs point at layouts and Pipe entries freed below
     vk_pipeline_save();
     plat_mutex_lock(&P.lock);

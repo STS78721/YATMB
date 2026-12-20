@@ -472,13 +472,25 @@ static void window_main(void *arg) {
             start_fs_mode = 0;
         }
     }
+    const char *hl = getenv("TOTK_HEADLESS");
+    int headless = (hl && hl[0] && hl[0] != '0');
+    if (headless) {
+        start_fs = 0;
+        start_fs_mode = 0;
+        background = 1;
+        wex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
+        wx = -32000;
+        wy = -32000;
+    }
     g_hwnd = CreateWindowExW(wex, wc.lpszClassName, title_w, wstyle, wx, wy, ww, wh, NULL,
                              NULL, inst, NULL);
     if (!g_hwnd) {
         rt_log("gfx: CreateWindowEx failed (%lu)", GetLastError());
         g_wnd_failed = 1;
     } else {
-        if (start_dwm_safe) {
+        if (headless) {
+            SetLayeredWindowAttributes(g_hwnd, 0, 0, LWA_ALPHA);
+        } else if (start_dwm_safe) {
             SetLayeredWindowAttributes(g_hwnd, 0, 255, LWA_ALPHA);
             g_cur_layered = 1;
         }
@@ -497,7 +509,10 @@ static void window_main(void *arg) {
         ImmAssociateContext(g_hwnd, NULL);
         // The frame was measured at the system DPI; the window may have opened on a monitor at another scale.
         plat_xchg32(&g_dpi, (int32_t)GetDpiForWindow(g_hwnd));
-        if (!start_fs) {
+        if (headless) {
+            outer_size(g_hwnd, cw, ch, &ow, &oh);
+            SetWindowPos(g_hwnd, HWND_BOTTOM, -32000, -32000, ow, oh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        } else if (!start_fs) {
             outer_size(g_hwnd, cw, ch, &ow, &oh);
             SetWindowPos(g_hwnd, HWND_BOTTOM, 0, 0, ow, oh, SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         } else {

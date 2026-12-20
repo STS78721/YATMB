@@ -356,6 +356,24 @@ fn inspect_totkrfs2_nup_path(index_path: &Path) -> Option<PathBuf> {
     }
 }
 
+fn inspect_totkrfs3_dir_path(index_path: &Path) -> Option<PathBuf> {
+    let bytes = fs::read(index_path).ok()?;
+    if bytes.len() < 48 || &bytes[0..8] != b"TOTKRFS3" {
+        return None;
+    }
+    let strings_offset = u64::from_le_bytes(bytes[16..24].try_into().ok()?) as usize;
+    let root_path_len = u32::from_le_bytes(bytes[32..36].try_into().ok()?) as usize;
+    if root_path_len <= 1 || strings_offset.checked_add(root_path_len)? > bytes.len() {
+        return None;
+    }
+    let s = std::str::from_utf8(&bytes[strings_offset..strings_offset + root_path_len - 1]).ok()?;
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
 pub fn inspect_install_status(
     manifest: &TitleManifest,
     root: &Path,
@@ -373,12 +391,14 @@ pub fn inspect_install_status(
             .all(|m| exefs_dir.join(m).is_file());
 
     let romfs_packed = root.join("romfs_packed");
-    let direct_nup_ready = inspect_totkrfs2_nup_path(&root.join("romfs-index.bin"))
-        .is_some_and(|p| p.is_file());
+    let index_path = root.join("romfs-index.bin");
+    let direct_nup_ready = inspect_totkrfs2_nup_path(&index_path).is_some_and(|p| p.is_file());
+    let direct_loose_ready = inspect_totkrfs3_dir_path(&index_path).is_some_and(|p| p.is_dir());
     let romfs_ready = (romfs_packed.join("romfs.bin").is_file()
         && romfs_packed.join("index.json").is_file())
-        || (root.join("romfs").join("romfs.bin").is_file() && root.join("romfs-index.bin").is_file())
+        || (root.join("romfs").join("romfs.bin").is_file() && index_path.is_file())
         || direct_nup_ready
+        || direct_loose_ready
         || root.join("romfs").is_dir();
 
     let expected_stamp = compute_expected_build_stamp(manifest, bundle_dir);
@@ -1437,6 +1457,10 @@ fn run_prewarm_inner(
     } else if inspect_totkrfs2_nup_path(&root.join("romfs-index.bin")).is_some_and(|p| p.is_file())
     {
         root.join("romfs-index.bin")
+    } else if let Some(loose) = inspect_totkrfs3_dir_path(&root.join("romfs-index.bin"))
+        .filter(|p| p.is_dir())
+    {
+        loose
     } else {
         root.join("romfs")
     };

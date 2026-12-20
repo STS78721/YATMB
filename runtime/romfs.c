@@ -45,6 +45,8 @@ typedef struct {
     uint8_t codec, pad;
 } EntryV2;
 _Static_assert(sizeof(EntryV2) == 32, "v2 index entry layout");
+typedef struct { uint64_t size; uint32_t name, len; } EntryV3;
+_Static_assert(sizeof(EntryV3) == 16, "v3 index entry layout");
 typedef struct { uint64_t offset, size, stored_size; uint32_t name, len; uint8_t codec; } Entry;
 
 typedef struct { uint32_t volume, pad; uint64_t file_id, size, write_time, create_time; } Identity;   // no padding
@@ -53,8 +55,11 @@ typedef struct { uint64_t index, size; char *path, *name; Identity id; } Overlay
 static uint8_t *index_bytes;
 static size_t index_size;
 static int index_v2;
+static int index_v3;
 static uint32_t v2_nup_path_len;
+static uint32_t v3_root_path_len;
 static uint8_t v2_toc_sha256[32];
+static char loose_root[2048];
 static uint64_t file_count, strings_offset;
 static PlatFile *image;
 static const uint8_t *image_map;
@@ -79,6 +84,11 @@ static void need(int c, const char *m) {
 }
 
 static Entry entry(uint64_t i) {
+    if (index_v3) {
+        EntryV3 v3;
+        memcpy(&v3, index_bytes + 48 + i * 16, 16);
+        return (Entry){0, v3.size, v3.size, v3.name, v3.len, 0};
+    }
     if (index_v2) {
         EntryV2 v2;
         memcpy(&v2, index_bytes + 72 + i * 32, 32);
@@ -553,9 +563,31 @@ static void load_index(void) {
     if (strcmp(hex, ROMFS_INDEX_SHA256))
         rt_fatal("RomFS index %s has SHA-256 %s, this build expects %s (rebuild with tools/build_game.py)", path, hex,
                  ROMFS_INDEX_SHA256);
-    if (!memcmp(index_bytes, "TOTKRFS2", 8)) {
+    if (!memcmp(index_bytes, "TOTKRFS3", 8)) {
+        need(index_size >= 48, "v3 index size");
+        index_v3 = 1;
+        index_v2 = 0;
+        uint64_t v3_total_bytes = 0;
+        uint32_t v3_flags = 0;
+        memcpy(&file_count, index_bytes + 8, 8);
+        memcpy(&strings_offset, index_bytes + 16, 8);
+        memcpy(&v3_total_bytes, index_bytes + 24, 8);
+        memcpy(&v3_root_path_len, index_bytes + 32, 4);
+        memcpy(&v3_flags, index_bytes + 36, 4);
+        need(file_count == ROMFS_FILE_COUNT && file_count < 1000000 &&
+             strings_offset == 48 + file_count * 16 &&
+             strings_offset <= index_size &&
+             v3_root_path_len <= index_size - strings_offset &&
+             v3_total_bytes == ROMFS_IMAGE_SIZE && v3_flags == 0,
+             "v3 index layout");
+        if (v3_root_path_len) {
+            need(v3_root_path_len > 1 && index_bytes[strings_offset + v3_root_path_len - 1] == 0,
+                 "v3 root path");
+        }
+    } else if (!memcmp(index_bytes, "TOTKRFS2", 8)) {
         need(index_size >= 72, "v2 index size");
         index_v2 = 1;
+        index_v3 = 0;
         uint64_t v2_nup_size = 0;
         uint32_t v2_flags = 0;
         memcpy(&file_count, index_bytes + 8, 8);
@@ -577,6 +609,7 @@ static void load_index(void) {
     } else {
         need(!memcmp(index_bytes, "TOTKRFS1", 8), "index format");
         index_v2 = 0;
+        index_v3 = 0;
         memcpy(&file_count, index_bytes + 8, 8);
         memcpy(&strings_offset, index_bytes + 16, 8);
         need(file_count == ROMFS_FILE_COUNT && file_count < 1000000 && strings_offset == 24 + file_count * 24 &&
@@ -585,8 +618,10 @@ static void load_index(void) {
     const char *previous = NULL;
     for (uint64_t i = 0; i < file_count; i++) {
         Entry e = entry(i);
-        need(e.codec <= 1 && (e.codec != 0 || e.stored_size == e.size), "entry codec");
-        need(e.offset <= ROMFS_IMAGE_SIZE && e.stored_size <= ROMFS_IMAGE_SIZE - e.offset, "file bounds");
+        if (!index_v3) {
+            need(e.codec <= 1 && (e.codec != 0 || e.stored_size == e.size), "entry codec");
+            need(e.offset <= ROMFS_IMAGE_SIZE && e.stored_size <= ROMFS_IMAGE_SIZE - e.offset, "file bounds");
+        }
         need(e.name < index_size - strings_offset && e.len > 1 && e.len <= index_size - strings_offset - e.name,
              "name bounds");
         const char *name = entry_name(e);
@@ -595,7 +630,8 @@ static void load_index(void) {
         previous = name;
     }
     rt_log("RomFS index %s: SHA-256 ok (%s), %llu files, %zu bytes", path,
-           index_v2 ? "TOTKRFS2 direct-NUP" : "TOTKRFS1", (unsigned long long)file_count, index_size);
+           index_v3 ? "TOTKRFS3 direct-loose" : index_v2 ? "TOTKRFS2 direct-NUP" : "TOTKRFS1",
+           (unsigned long long)file_count, index_size);
 }
 
 static int ends_with_nup(const char *s) {
@@ -611,7 +647,33 @@ static void init_once(void *param) {
     double t0 = now_s();
     load_index();
     const char *dir = rt_config()->romfs;
-    if (index_v2) {
+    if (index_v3) {
+        const char *emb = v3_root_path_len > 1 ? (const char *)(index_bytes + strings_offset) : NULL;
+        const char *probe_name = file_count ? entry_name(entry(0)) : NULL;
+        const char *cands[2] = {dir, emb};
+        int ok = 0;
+        for (int ci = 0; ci < 2 && !ok; ci++) {
+            if (!cands[ci] || !*cands[ci]) continue;
+            if (!probe_name) {
+                snprintf(loose_root, sizeof loose_root, "%s", cands[ci]);
+                ok = 1;
+            } else {
+                char testp[4200];
+                if (snprintf(testp, sizeof testp, "%s/%s", cands[ci], probe_name) < (int)sizeof testp &&
+                    plat_file_exists(testp)) {
+                    snprintf(loose_root, sizeof loose_root, "%s", cands[ci]);
+                    ok = 1;
+                }
+            }
+        }
+        if (!ok) {
+            rt_fatal("RomFS loose folder %s missing; keep the loose romfs directory at its original path or set NS2_ROMFS=/path/to/romfs",
+                     emb ? emb : (dir ? dir : "(unset)"));
+        }
+        snprintf(image_file, sizeof image_file, "%s", loose_root);
+        rt_log("RomFS direct loose-folder %s: %llu files (%llu bytes, zero duplication)",
+               loose_root, (unsigned long long)file_count, (unsigned long long)ROMFS_IMAGE_SIZE);
+    } else if (index_v2) {
         const char *emb = v2_nup_path_len > 1 ? (const char *)(index_bytes + strings_offset) : NULL;
         image = NULL;
         if (dir && *dir && ends_with_nup(dir)) {
@@ -674,7 +736,7 @@ static void init_once(void *param) {
         verify_image(index_dir);
     }
     const char *mm = cfg_get("TOTK_ROMFS_MMAP");
-    if (mm && strcmp(mm, "0")) {
+    if (image && mm && strcmp(mm, "0")) {
         const void *v = plat_file_map(image);
         if (v) {
             image_map = v;
@@ -779,6 +841,15 @@ uint32_t romfs_open(uint64_t *out, const char *path, int mode) {
         if (f) id = identity_of(f);
         if (!f || memcmp(&id, &o->id, sizeof id))
             rt_fatal("RomFS overlay %s is missing or changed since the start check (restart the game)", o->path);
+    } else if (index_v3 && i < file_count) {
+        Entry e = entry(i);
+        char fullp[4200];
+        if (snprintf(fullp, sizeof fullp, "%s/%s", loose_root, entry_name(e)) >= (int)sizeof fullp)
+            return FS_R_PATH_NOT_FOUND;
+        f = open_read(fullp);
+        if (!f) return FS_R_PATH_NOT_FOUND;
+        PlatFileId lid;
+        zsize = plat_file_id(f, &lid) ? lid.size : e.size;
     } else if (index_v2 && i < file_count) {
         Entry e = entry(i);
         if (e.codec == 1) {
@@ -822,6 +893,10 @@ static int handle_source(uint64_t h, PlatFile **f, const uint8_t **zbuf, uint64_
         *f = of;
         *base = 0;
         *size = overlays[ov - 1].size;
+    } else if (index_v3 && of) {
+        *f = of;
+        *base = 0;
+        *size = zsz;
     } else if (zb) {
         *f = NULL;
         if (zbuf) *zbuf = zb;
@@ -880,7 +955,7 @@ void romfs_close(uint64_t h) {
         rt_fatal("RomFS: close of invalid file handle %#llx", (unsigned long long)h);
     uint64_t j = h - ROMFS_HANDLE_BASE;
     plat_mutex_lock(&lock);
-    PlatFile *of = handle_ovl[j] ? handle_file[j] : NULL;
+    PlatFile *of = (handle_ovl[j] || index_v3) ? handle_file[j] : NULL;
     uint8_t *zb = handle_buf[j];
     handles[j] = 0;
     handle_ovl[j] = 0;

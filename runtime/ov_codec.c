@@ -33,7 +33,7 @@ enum { R_NOT_READY = 0x1c266f };   // (result & 0x3fffff) - 0x1c2000 == 0x66f: "
 // (nx2_gsv.h, INx2VideoSession::MaxQueuedInputs); a submission past them answers "not ready".
 // PICS: H.264 pictures the decoder gave out ahead of a buffer reserved for them (a drain at the end gives its whole
 // reorder delay at once).
-enum { SLOTS = 16, DECODERS = 4, WAITERS = 4, QUEUED = 8, PICS = 64 };
+enum { SLOTS = 16, DECODERS = 4, WAITERS = 4, QUEUED = 64, QUEUED_HI = 4, PICS = 64 };
 enum { S_FREE, S_WAIT, S_FILLED };   // registered; acquired with no picture yet; acquired holding a picture
 enum { FENCE_TAG = 0xc0de0000u };    // fence token: tag | decoder << 8 | buffer
 
@@ -85,6 +85,23 @@ typedef struct {
 static Dec decs[DECODERS];
 static PlatMutex dec_mu = PLAT_MUTEX_INIT; // serializes decoder init/fini/flush/decode (lock order: dec_mu -> lock)
 static PlatMutex lock = PLAT_MUTEX_INIT;   // protects slot metadata & NV12 readback; never held across vpx_codec_decode()
+static PlatMutex ready_mu = PLAT_MUTEX_INIT; // serializes SubmissionReadyEvent signal/clear (lock order: ready_mu -> lock)
+static uint64_t g_last_fullscreen_video_ns;
+static uint64_t g_last_fullscreen_dec_key;
+
+static inline void note_fullscreen_video(uint64_t key, unsigned w, unsigned h) {
+    if (w >= 1280u && h >= 720u) {
+        if (key) __atomic_store_n(&g_last_fullscreen_dec_key, key, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_last_fullscreen_video_ns, plat_now_ns(), __ATOMIC_RELEASE);
+    }
+}
+
+int codec_video_active(void) {
+    uint64_t last = __atomic_load_n(&g_last_fullscreen_video_ns, __ATOMIC_ACQUIRE);
+    if (!last) return 0;
+    uint64_t now = plat_now_ns();
+    return now >= last && (now - last) < 1000000000ull;   // 1 s hold so brief decode gaps don't flutter FG pause/resume
+}
 
 enum { NI_MAX = 64 };
 typedef struct {
@@ -353,7 +370,13 @@ static void pics_drop(Dec *d) {
     for (int i = 0; i < d->npics; i++) free(d->pics[i].nv12);
     d->npics = d->pics_end = 0;
 }
-static void dec_free(Dec *d) {
+static void dec_free_collect(Dec *d, uint64_t *wake, int *nwake, int max_wake) {
+    if (wake && nwake) {
+        for (int i = 0; i < SLOTS; i++)
+            for (int k = 0; k < WAITERS; k++)
+                if (d->slot[i].waiter[k] && *nwake < max_wake)
+                    wake[(*nwake)++] = d->slot[i].waiter[k];
+    }
     if (d->vpx_ok) vpx_codec_destroy(&d->vpx);
     if (d->dav) dav1d_close(&d->dav);
     if (d->h264) h264_close(d->h264);
@@ -362,9 +385,14 @@ static void dec_free(Dec *d) {
     free(d->last.nv12);
     free(d->scratch.nv12);
     queue_drop(d);
+    if (d->key && d->key == __atomic_load_n(&g_last_fullscreen_dec_key, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&g_last_fullscreen_dec_key, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_last_fullscreen_video_ns, 0, __ATOMIC_RELEASE);
+    }
     memset(d, 0, sizeof *d);
     d->last_slot = -1;
 }
+static void codec_signal_event(Cpu *c, uint64_t ev);
 
 // Copies a decoded dav1d picture (any layout, 8 to 16 bit) into s as 8-bit NV12.
 static void put_picture_av1(Slot *s, const Dav1dPicture *p) {
@@ -424,8 +452,9 @@ static Slot *oldest_wait(Dec *d) {
 // Decodes one packet into the waiting buffer s (lock held). A packet that shows nothing leaves s waiting, except the
 // last one: the player then gets the previous picture (or black) marked as the end. Returns the number of events to
 // signal, stored in wake.
-static int fill(Slot *s, int64_t pts, int end, uint64_t *wake, NiDirty *dirty, int *ndirty) {
+static int fill(Dec *d, Slot *s, int64_t pts, int end, uint64_t *wake, NiDirty *dirty, int *ndirty) {
     s->state = S_FILLED, s->pts = pts, s->eos = end;
+    if (d) note_fullscreen_video(d->key, s->w, s->h);
     ni_upload_slot_locked(s, dirty, ndirty);
     int n = 0;
     for (int k = 0; k < WAITERS; k++)
@@ -445,7 +474,7 @@ static int pics_out(Dec *d, uint64_t *wake, int room, NiDirty *dirty, int *ndirt
         free(s->nv12);
         s->nv12 = p.nv12, s->w = p.w, s->h = p.h;
         copy_slot(&d->last, s);
-        n += fill(s, p.pts, d->pics_end && !d->npics, wake + n, dirty, ndirty);
+        n += fill(d, s, p.pts, d->pics_end && !d->npics, wake + n, dirty, ndirty);
         TRACE("H.264 picture pts %lld into buffer %d%s", (long long)p.pts, (int)(s - d->slot), s->eos ? " (end)" : "");
     }
     if (!d->npics) d->pics_end = 0;
@@ -476,7 +505,7 @@ static int decode_h264(Dec *d, Slot *s, const uint8_t *data, size_t size, int64_
             if (!(s->nv12 = malloc(16 * 16 + 8 * 8 * 2))) rt_fatal("codec: out of memory");
             memset(s->nv12, 16, 16 * 16), memset(s->nv12 + 16 * 16, 128, 8 * 8 * 2);
         }
-        n += fill(s, pts, 1, wake + n, dirty, ndirty);
+        n += fill(d, s, pts, 1, wake + n, dirty, ndirty);
     }
     return n;
 }
@@ -519,7 +548,15 @@ static int decode_into(Dec *d, Slot *s, const uint8_t *data, size_t size, int64_
         } else if (d->vpx_ok) {
             if (vpx_codec_decode(&d->vpx, data, (unsigned)size, NULL, 0) != VPX_CODEC_OK) {
                 vpx_failed = 1;
-                LOG_FIRST("codec: VP9 packet of %zu bytes failed: %s", size, vpx_codec_error_detail(&d->vpx));
+                static volatile int32_t vpx_err_n;
+                int32_t en = __atomic_add_fetch(&vpx_err_n, 1, __ATOMIC_RELAXED);
+                if (en <= 8) {
+                    char hex[64] = {0};
+                    size_t hn = size < 16 ? size : 16;
+                    for (size_t i = 0; i < hn; i++) snprintf(hex + i * 3, sizeof hex - i * 3, "%02x ", data[i]);
+                    rt_log("codec: VP9 packet #%d of %zu bytes (pts=%lld end=%d slot=%d) failed: %s [%s]",
+                           en, size, (long long)pts, end, (int)(s - d->slot), vpx_codec_error_detail(&d->vpx), hex);
+                }
             }
             vpx_codec_iter_t it = NULL;
             while ((f = vpx_codec_get_frame(&d->vpx, &it))) img = f;   // a superframe shows at most one; keep the last
@@ -560,7 +597,7 @@ static int decode_into(Dec *d, Slot *s, const uint8_t *data, size_t size, int64_
     TRACE("decode %zu bytes pts %lld%s: buffer %d %s", size, (long long)pts, end ? " end" : "", cur_idx,
           filled ? "filled" : "still waiting (no picture shown)");
     LOG_FIRST("codec: first VP9 packet: %zu bytes, picture %ux%u", size, s->w, s->h);
-    return filled ? fill(s, pts, end, wake, dirty, ndirty) : 0;
+    return filled ? fill(d, s, pts, end, wake, dirty, ndirty) : 0;
 }
 
 // Result nn::codec::video::Initialize(), Finalize(): nothing to open on the host
@@ -568,12 +605,14 @@ static void ov_video_init(Cpu *c) { ret_x(c, 0); }
 static void ov_video_fini(Cpu *c) { ret_x(c, 0); }
 
 static void vp9_init(Cpu *c, uint64_t key, unsigned w, unsigned h, int av1, int vp8) {
+    uint64_t wake[SLOTS * WAITERS];
+    int nwake = 0;
     plat_mutex_lock(&dec_mu);
     plat_mutex_lock(&lock);
     Dec *d = dec_of(key);
     if (!d) d = dec_of(0);
     if (!d) rt_fatal("codec: more than %d VP9 decoders", DECODERS);
-    dec_free(d);
+    dec_free_collect(d, wake, &nwake, SLOTS * WAITERS);
     d->key = key;
     d->av1 = av1;
     int ok;
@@ -595,6 +634,7 @@ static void vp9_init(Cpu *c, uint64_t key, unsigned w, unsigned h, int av1, int 
     }
     plat_mutex_unlock(&lock);
     plat_mutex_unlock(&dec_mu);
+    for (int k = 0; k < nwake; k++) codec_signal_event(c, wake[k]);
     rt_log("codec: %s decoder %#llx %ux%u on the host (%s%s)", av1 ? "AV1" : "VP9", (unsigned long long)key, w, h,
            av1 ? "dav1d" : "libvpx", ok ? "" : " failed to start: pictures stay black");
     ret_x(c, 0);
@@ -663,15 +703,18 @@ static void h264_init(Cpu *c, uint64_t key, unsigned w, unsigned h, const uint8_
         ret_x(c, 0x1c0001u);
         return;
     }
+    uint64_t wake[SLOTS * WAITERS];
+    int nwake = 0;
     plat_mutex_lock(&dec_mu);
     plat_mutex_lock(&lock);
     Dec *d = dec_of(key);
     if (!d) d = dec_of(0);
     if (!d) rt_fatal("codec: more than %d video decoders", DECODERS);
-    dec_free(d);
+    dec_free_collect(d, wake, &nwake, SLOTS * WAITERS);
     d->key = key, d->is_h264 = 1, d->h264 = x;
     plat_mutex_unlock(&lock);
     plat_mutex_unlock(&dec_mu);
+    for (int k = 0; k < nwake; k++) codec_signal_event(c, wake[k]);
     rt_log("codec: H.264 decoder %#llx %ux%u on the host (%s), configuration %zu bytes%s", (unsigned long long)key, w, h,
            h264_backend(), config_size, config && config_size && config[0] == 1 ? " (avcC)" : "");
     ret_x(c, 0);
@@ -688,12 +731,15 @@ static void ov_h264_init_rm(Cpu *c) { h264_init(c, arg_x(c, 0), arg_x(c, 2) & 0x
 
 // Result FinalizeVp9Decoder(Vp9DecoderType *)
 static void ov_vp9_fini(Cpu *c) {
+    uint64_t wake[SLOTS * WAITERS];
+    int nwake = 0;
     plat_mutex_lock(&dec_mu);
     plat_mutex_lock(&lock);
     Dec *d = dec_of(arg_x(c, 0));
-    if (d) dec_free(d);
+    if (d) dec_free_collect(d, wake, &nwake, SLOTS * WAITERS);
     plat_mutex_unlock(&lock);
     plat_mutex_unlock(&dec_mu);
+    for (int k = 0; k < nwake; k++) codec_signal_event(c, wake[k]);
     ret_x(c, 0);
 }
 
@@ -794,7 +840,7 @@ static void ov_calc_size(Cpu *c) {
 
 // One manual-clear guest SystemEventType per decoder/event object. A SyncPointEventType is itself the storage passed to
 // CreateSyncPointEvent; the decoder's submission-ready event has no guest storage, so allocate one for it.
-static struct { uint64_t key, ev; } event_tab[64];
+static struct { uint64_t key, ev; } event_tab[256];
 static int event_n;
 static PlatMutex event_lock = PLAT_MUTEX_INIT;
 static uint64_t event_at(Cpu *c, uint64_t key, uint64_t storage) {
@@ -803,7 +849,7 @@ static uint64_t event_at(Cpu *c, uint64_t key, uint64_t storage) {
     for (int i = 0; i < event_n && !ev; i++)
         if (event_tab[i].key == key) ev = event_tab[i].ev;
     if (!ev) {
-        if (event_n == 64) rt_fatal("codec: more than 64 decoder and sync point objects");
+        if (event_n == 256) rt_fatal("codec: more than 256 decoder and sync point objects");
         ev = storage;
         event_tab[event_n].key = key, event_tab[event_n++].ev = ev;
     }
@@ -853,6 +899,22 @@ static void ov_vp9_start(Cpu *c) {
 // packets wait. After the end of a guide movie the player flushes and starts over with the buffers it still holds,
 // submitting its third packet before it releases one: without the queue that packet was refused, nothing released a
 // buffer again, and the window kept the movie's first picture, a flat yellow card.
+static void clear_event(Cpu *c, uint64_t ev);
+// Re-check queue fullness under lock and update the manual-clear SubmissionReadyEvent atomically under ready_mu so a
+// concurrent Acquire can never have its Signal overwritten by a stale Clear from Submit (preventing lost wakeups).
+static void sync_ready_event(Cpu *c, uint64_t key) {
+    uint64_t ev = event_for(c, key);
+    plat_mutex_lock(&ready_mu);
+    plat_mutex_lock(&lock);
+    Dec *d = dec_of(key);
+    // Clear SubmissionReadyEvent once QUEUED_HI (4) packets are queued ahead of Acquire so the guest pauses before
+    // ever hitting the hard QUEUED (64) cap (Switch 2 SDK 20's demuxer drops packets on R_NOT_READY instead of retrying).
+    int can_accept = d && (oldest_wait(d) != NULL || d->qn < QUEUED_HI);
+    plat_mutex_unlock(&lock);
+    if (can_accept) codec_signal_event(c, ev);
+    else clear_event(c, ev);
+    plat_mutex_unlock(&ready_mu);
+}
 static void ov_vp9_submit(Cpu *c) {
     uint64_t *id = arg_p(c, 0), key = arg_x(c, 1);
     const uint8_t *data = arg_p(c, 2);
@@ -873,10 +935,9 @@ static void ov_vp9_submit(Cpu *c) {
             if (id) *id = d->seq;
         }
         int waiting = d ? d->qn : 0;
-        int can_accept = d && (oldest_wait(d) != NULL || d->qn < QUEUED);
         plat_mutex_unlock(&lock);
         plat_mutex_unlock(&dec_mu);
-        if (queued && can_accept) codec_signal_event(c, event_for(c, key));
+        sync_ready_event(c, key);
         TRACE("submit %zu bytes pts %lld%s: %s (%d queued)", size, (long long)pts, end ? " end" : "",
               queued ? "queued for the next reserved buffer" : "not ready", waiting);
         ret_x(c, queued ? 0 : R_NOT_READY);
@@ -888,12 +949,11 @@ static void ov_vp9_submit(Cpu *c) {
     int n = d->is_h264 ? decode_h264(d, s, data, size, pts, end, wake, SLOTS * WAITERS, dirty, &ndirty)
                        : decode_into(d, s, data, size, pts, end, wake, dirty, &ndirty);
     if (id) *id = d->seq;
-    int can_accept = d && (oldest_wait(d) != NULL || d->qn < QUEUED);
     plat_mutex_unlock(&lock);
     plat_mutex_unlock(&dec_mu);
     ni_notify_dirty(dirty, ndirty);
     for (int k = 0; k < n; k++) codec_signal_event(c, wake[k]);
-    if (can_accept) codec_signal_event(c, event_for(c, key));
+    sync_ready_event(c, key);
     ret_x(c, 0);
 }
 
@@ -928,16 +988,14 @@ static void ov_vp9_acquire(Cpu *c) {
             free(q.data);
         }
     }
-    int can_accept = d && (oldest_wait(d) != NULL || d->qn < QUEUED);
     plat_mutex_unlock(&lock);
     plat_mutex_unlock(&dec_mu);
     if (got < 0) rt_log("codec: AcquireVp9DecoderOutputBuffer with every registered buffer reserved");
     else TRACE("acquire: buffer %d", got);
     ni_notify_dirty(dirty, ndirty);
     for (int k = 0; k < n; k++) codec_signal_event(c, wake[k]);
-    // A reserved buffer lets the next packet in: wake a player that waits for the submission-ready event after a not
-    // ready submission. Without this, the tutorial's guide movies stopped at their second picture.
-    if (got >= 0 && can_accept) codec_signal_event(c, event_for(c, key));
+    // A reserved buffer lets the next packet in: wake a player waiting on SubmissionReadyEvent after the queue filled.
+    if (got >= 0) sync_ready_event(c, key);
     ret_x(c, got < 0 ? R_NOT_READY : 0);
 }
 
@@ -981,6 +1039,7 @@ static void ov_read_nv12(Cpu *c) {
     plat_mutex_lock(&lock);
     const Slot *s = slot_for_pool_locked(pool);
     if (s) {
+        note_fullscreen_video(0, s->w, s->h);
         uint32_t cx = x0 < s->w ? x0 : s->w, cy = y0 < s->h ? y0 : s->h;
         uint32_t rw = w < s->w - cx ? w : s->w - cx, rh = h < s->h - cy ? h : s->h - cy;
         size_t n = rw < yp ? rw : yp;   // each row stays inside the caller's pitch and buffer

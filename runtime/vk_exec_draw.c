@@ -3491,12 +3491,13 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     static uint64_t oneshot_frame;
     static uint64_t oneshot_left_ns;
     int oneshot = -1, skip = pipe_skip_mode();   // -1: not looked up
-    // Main-scene 3D geometry draws (non-square >=640x360 depth+stencil pass, >6 mesh vertices) re-render every frame;
-    // when UE5 loads a level or scales dynamic resolution, treating their freshly-sized G-buffer/depth target as a
-    // one-shot LUT would stall the render thread for 150+ ms across dozens of scene meshes. Keep <=6-vertex LUT/baking
-    // quads, square reflection cubemaps, and non-stencil static shadow atlases as one-shot.
-    int scene_3d_mesh = skip >= 1 && count > 6 && ex->pass_w >= 640 && ex->pass_h >= 360 && ex->pass_w > ex->pass_h &&
-                        ex->depth.image && (ex->depth.aspect & VK_IMAGE_ASPECT_STENCIL_BIT);
+    // Main-scene 3D geometry & shadow-map draws (>6 mesh vertices into depth-backed >=256x256 passes such as
+    // UE5 2048x2048/6144x2048/8192x2048 D32_SFLOAT shadow atlases and 512x512 scene/probe passes, or non-square
+    // >=640x360 scene passes) re-render every frame; treating them as one-shot LUTs stalls the render thread for
+    // 60-150+ ms per draw. Keep <=6-vertex LUT/baking quads and small color-only passes as one-shot.
+    int scene_3d_mesh = skip >= 1 && count > 6 &&
+                        ((ex->depth.image && ex->pass_w >= 256 && ex->pass_h >= 256) ||
+                         (ex->pass_w >= 640 && ex->pass_h >= 360 && ex->pass_w > ex->pass_h));
     if (vs_wait || fs_wait || gs_wait || tcs_wait || tes_wait) {
         if (scene_3d_mesh || !(oneshot = !vk_exec_targets_recent(ex, skip >= 1)))
             return perf_count(PERF_CNT_SHADER_SKIP), 0;   // skipped until ready

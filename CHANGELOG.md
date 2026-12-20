@@ -1,5 +1,26 @@
 # Changelog
 
+## SteelTemple YATMB 0.6.5 — Zero-Copy Loose RomFS (`TOTKRFS3`), Instant Clean Exit, Zero-RAM Compute Cache Warming & RecompLauncher Support
+
+Bundled weekly fix release adding zero-copy loose-folder (`romfs/`) support ([#49](https://github.com/STS78721/YATMB/issues/49)), fixing process exit hangs after closing the window ([#50](https://github.com/STS78721/YATMB/issues/50)), eliminating new-effect compute and shadow-atlas gameplay stutters ([#41](https://github.com/STS78721/YATMB/issues/41), [#51](https://github.com/STS78721/YATMB/issues/51)), adding RecompLauncher manifest support ([#45](https://github.com/STS78721/YATMB/issues/45)), and hardening video decoder queue/teardown stability.
+
+### Fixes & Improvements
+
+- **Zero-Copy Direct Loose-Folder (`romfs/`) Reading — `TOTKRFS3` ([#49](https://github.com/STS78721/YATMB/issues/49)):**
+  - Added full `TOTKRFS3` support in `runtime/romfs.c` and `YATMBLauncher` status detection (`crates/st-launcher/src/pipeline.rs`), eliminating `FATAL: RomFS: index format` when indexing unpacked `romfs/` dump folders and letting loose-folder players run directly in-place without duplicating ~20 GB on disk (alongside `TOTKRFS2` direct `.nup` and `TOTKRFS1` packed `romfs.bin` compatibility).
+- **Instant Clean Process Exit ([#50](https://github.com/STS78721/YATMB/issues/50)):**
+  - Fixed `gfx_shader_fold_user_pack()` scanning and re-compressing leftover pre-`0.6.3` loose shader files on window close even when zero loose shaders were created or read during the session.
+  - Added immediate early-return when no loose shaders were written/loaded, skipped files already present in `shader-cache.pack`, enforced a hard `2.5 s` exit budget, and added a one-shot `closing` guard + `vk_pipeline_stop_background()` in `gfx_window_closed()` (verified ~500 ms `WM_CLOSE` exit).
+- **Zero-RAM Background Compute Cache Warming & Shadow-Atlas Stutter Fix ([#41](https://github.com/STS78721/YATMB/issues/41), [#51](https://github.com/STS78721/YATMB/issues/51)):**
+  - Expanded `scene_3d_mesh` in `runtime/vk_exec_draw.c` so depth-only UE5 shadow atlases (`2048×2048`, `6144×2048`, `8192×2048` `D32_SFLOAT`) and `512×512` 3D mesh draws build asynchronously on GPL workers instead of stalling the replay thread for `60–156 ms` as `one-shot` draws (keeping `<= 6`-vertex LUT quads protected).
+  - Added a one-time, zero-RAM background compute driver-cache warmer (`cs_warm_worker` on `1–4` idle-priority threads + `cs-warm.stamp`) in `runtime/vk_pipeline.c` that warms all `prio > 0` prewarmed compute shaders (including Niagara particle/effect shaders) into `pipeline-cache.bin` with ~0 MB permanent RAM retention and zero boot delay, then skips cleanly on subsequent launches.
+- **RecompLauncher Manifest ([#45](https://github.com/STS78721/YATMB/issues/45)):**
+  - Added `recomplauncher.json` in the repository root and release packages exposing YATMB's settings, saves, logs, and launcher entrypoints.
+- **Video Decoder Hardening (`runtime/ov_codec.c`):**
+  - Expanded decoder input queue (`QUEUED = 64`, high watermark `4`) with mutex-serialized `SubmissionReadyEvent` signal/clear (`ready_mu`), sync-point waiter signalling on decoder teardown/re-init (`dec_free_collect`), and `256`-slot `event_tab` capacity.
+
+---
+
 ## SteelTemple YATMB 0.6.4 — Chapter 6 White Background Fix, Creature Naming Keyboard Dialog & External-Updater DLSS Safety
 
 Bundled weekly fix release resolving the Chapter 6 Jam Guy Habitat white-background rendering bug ([#46](https://github.com/STS78721/YATMB/issues/46)), fixing keyboard text entry for naming creatures in the book on Windows and Linux / Steam Deck ([#47](https://github.com/STS78721/YATMB/issues/47)), hardening Streamline DLSS discovery after external launcher updates ([#48](https://github.com/STS78721/YATMB/issues/48)), and improving compressed texture format compatibility.

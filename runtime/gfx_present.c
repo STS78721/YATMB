@@ -76,7 +76,10 @@ void gfx_window_focus_changed(int in) {
 // The window was closed: the process ends with it, as in MNG, once a save Commit still running in the background is
 // done.
 void gfx_window_closed(void) {
+    static volatile int32_t closing;
+    if (plat_xchg32(&closing, 1)) return;
     rt_log("gfx: window closed; exiting");
+    vk_pipeline_stop_background();
     fs_save_flush();
     vk_pipeline_save();
     gfx_shader_fold_user_pack();
