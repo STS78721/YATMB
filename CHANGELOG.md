@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Updates always relink `yatmb.exe`:** SETUP / BUILD GAME, UPDATE & RELINK and RecompLauncher's `--prepare` step now delete the previous build in `work/build/` before linking (`crates/st-launcher/src/pipeline.rs`, `run_setup_pipeline_inner`). Ninja relinks only when the runtime archive is newer than the built executable, so an update unpacked with the archive's original timestamps left the new `libyatmbrt.a` looking older and kept the old game. The Python launcher already did this.
+
 ## SteelTemple YATMB 0.6.6 — Zero-Contention Offline Driver-Cache Prewarm, Instant Quit, Full RecompLauncher Support & Launcher UX Polish
 
 Follow-up release removing in-gameplay `VkPipelineCache` lock contention from `0.6.5` ([#41](https://github.com/STS78721/YATMB/issues/41), [#50](https://github.com/STS78721/YATMB/issues/50), [#51](https://github.com/STS78721/YATMB/issues/51)), moving GPU compute driver-cache warming offline into the Launcher's Pre-warm pass, shipping full RecompLauncher build/settings/launch support ([#45](https://github.com/STS78721/YATMB/issues/45), [#53](https://github.com/STS78721/YATMB/pull/53)), and adding live Launcher UX refreshes & startup crash hardening ([#49](https://github.com/STS78721/YATMB/issues/49)).

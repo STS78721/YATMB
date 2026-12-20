@@ -1304,11 +1304,24 @@ fn run_setup_pipeline_inner(
         "--port-version".to_owned(),
         manifest.port_version.clone(),
     ];
+    // Drop the previous build so Ninja always relinks, even when an update unpacked with old
+    // timestamps leaves the new runtime archive looking older than the executable.
+    let exe_name = manifest.platform_exe_name();
+    let built_exe = build_out.join(&exe_name);
+    match fs::remove_file(&built_exe) {
+        Ok(()) => push_log(
+            prog,
+            format!("Removed the previous build of {exe_name} so it is relinked"),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("remove {} before relinking", built_exe.display()));
+        }
+    }
     run_streaming_command(&st_recomp, &build_args, root, &[], prog)?;
 
     // Stage built executable & runtime support files into root
-    let exe_name = manifest.platform_exe_name();
-    let built_exe = build_out.join(&exe_name);
     if built_exe.is_file() {
         let dst_exe = root.join(&exe_name);
         let _ = fs::remove_file(&dst_exe);
