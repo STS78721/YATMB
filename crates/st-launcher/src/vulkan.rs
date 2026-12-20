@@ -1,7 +1,12 @@
 use std::ffi::{CStr, c_char, c_void};
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::ptr;
+use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VulkanAdapter {
     pub name: String,
     pub device_type: u32,
@@ -96,9 +101,9 @@ const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
 const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1;
 const VK_SUCCESS: i32 = 0;
 
-/// Dynamically loads Vulkan (`vulkan-1.dll` / `libvulkan.so.1`) and enumerates physical GPUs.
-/// Never fails hard if Vulkan is missing — returns an empty list cleanly.
-pub fn enumerate_vulkan_adapters() -> Vec<VulkanAdapter> {
+/// Dynamically loads Vulkan (`vulkan-1.dll` / `libvulkan.so.1`) in-process and enumerates physical GPUs.
+/// Never unloads the Vulkan loader library (avoiding `FreeLibrary` clashes with implicit layers or OpenGL ICDs).
+pub fn enumerate_vulkan_adapters_in_process() -> Vec<VulkanAdapter> {
     let candidates: &[&str] = if cfg!(windows) {
         &["vulkan-1.dll"]
     } else if cfg!(target_os = "macos") {
@@ -191,7 +196,62 @@ pub fn enumerate_vulkan_adapters() -> Vec<VulkanAdapter> {
         }
 
         vk_destroy_instance(instance, ptr::null());
+        // Intentionally leak the Vulkan loader handle: calling FreeLibrary("vulkan-1.dll") while
+        // implicit layers (RTSS, Overwolf, OBS, Nahimic) or shared OpenGL ICDs are present causes
+        // 0xC0000005 access violations on Windows.
+        std::mem::forget(lib);
         adapters.sort_by_key(|a| (a.rank(), a.name.clone()));
         adapters
+    }
+}
+
+/// Enumerates Vulkan adapters in an isolated short-lived child process (`current_exe --probe-gpus`)
+/// so `vulkan-1.dll` is never loaded into the OpenGL (`eframe`/`glow`) GUI process and a faulty
+/// third-party Vulkan implicit layer cannot crash the launcher at startup.
+pub fn enumerate_vulkan_adapters() -> Vec<VulkanAdapter> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg("--probe-gpus")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return Vec::new();
+    };
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Vec::new();
+                }
+                let mut out = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.read_to_string(&mut out);
+                }
+                return serde_json::from_str::<Vec<VulkanAdapter>>(out.trim()).unwrap_or_default();
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Vec::new();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Vec::new();
+            }
+        }
     }
 }

@@ -4289,8 +4289,9 @@ static int compute_pascal_cta_overflow(VkPipeline pipe, const GfxShader *cs, con
     return 0;
 }
 
-// A compute pipeline for cs in layout l; VK_NULL_HANDLE on failure. No lock needed (P.cache is driver-synchronised).
-static VkPipeline compute_create(const GfxShader *cs, const Layout *l) {
+// A compute pipeline for cs in layout l; VK_NULL_HANDLE on failure.
+// When `cache` is a caller-owned thread-private VkPipelineCache, compiles run with zero shared-cache lock contention.
+static VkPipeline compute_create_cached(const GfxShader *cs, const Layout *l, VkPipelineCache cache) {
     uint64_t words;
     const uint32_t *code = gfx_shader_spirv(cs, &words);
     uint32_t local[3] = {1, 1, 1};
@@ -4325,9 +4326,14 @@ static VkPipeline compute_create(const GfxShader *cs, const Layout *l) {
     pin_subgroup32(&ci.stage, &rqc, code, words);
     pipe_mod_attach(&m, &ci.stage);
     VkPipeline pipe = VK_NULL_HANDLE;
-    plat_mutex_lock_shared(&cache_rw);
-    VkResult cr = vkCreateComputePipelines(P.device, P.cache, 1, &ci, NULL, &pipe);
-    plat_mutex_unlock_shared(&cache_rw);
+    VkResult cr;
+    if (cache == P.cache) {
+        plat_mutex_lock_shared(&cache_rw);
+        cr = vkCreateComputePipelines(P.device, P.cache, 1, &ci, NULL, &pipe);
+        plat_mutex_unlock_shared(&cache_rw);
+    } else {
+        cr = vkCreateComputePipelines(P.device, cache, 1, &ci, NULL, &pipe);
+    }
     if (cr != VK_SUCCESS) pipe = VK_NULL_HANDLE;
     if (pipe && pascal_check && compute_pascal_cta_overflow(pipe, cs, local, wg_threads)) {
         vkDestroyPipeline(P.device, pipe, NULL);
@@ -4335,6 +4341,10 @@ static VkPipeline compute_create(const GfxShader *cs, const Layout *l) {
     }
     pipe_mod_free(&m);
     return pipe;
+}
+
+static VkPipeline compute_create(const GfxShader *cs, const Layout *l) {
+    return compute_create_cached(cs, l, P.cache);
 }
 
 // The layout of a compute shader in *B; NULL with *why on failure. Caller holds P.lock.
@@ -4825,6 +4835,15 @@ static void cs_warm_worker(void *arg) {
 }
 
 static void cs_warm_start(GfxWarmEnt *e, size_t n, uint32_t cs_total) {
+    // Disabled by default during live gameplay (YATMB #41/#49/#51): compiling thousands of UE5 compute shaders into
+    // the shared VkPipelineCache while playing contends on the GPU driver's pipeline-cache lock (causing multi-second
+    // foreground stalls and exit join waits). Use offline `--warm-shaders` in the Launcher instead; set
+    // TOTK_CS_BG_WARM=1 only to explicitly opt back into in-gameplay background compute warming.
+    const char *cs_bg = cfg_get("TOTK_CS_BG_WARM");
+    if (!(cs_bg && !strcmp(cs_bg, "1"))) {
+        free(e);
+        return;
+    }
     if (!e || !n || !P.cache || !P.cache_path[0] || P.skip_cache_save) {
         free(e);
         return;
@@ -4873,9 +4892,11 @@ static void cs_warm_stop(void) {
     CSW.threads = 0;
 }
 
-// Preparation: one prepared variant at a time into the driver's disk cache (private shader copy, nothing kept).
+// Preparation: one prepared variant at a time into a thread-private VkPipelineCache (zero cross-thread driver
+// cache lock contention; merged into P.cache and saved to pipeline-cache.bin when all workers finish).
 static void lb_warm_worker(void *arg) {
-    (void)arg;
+    VkPipelineCache local_cache = arg ? *(VkPipelineCache *)arg : P.cache;
+    int progress_step = LB.n <= 8000 ? 500 : 4000;
     for (;;) {
         size_t i = (size_t)plat_inc64(&LB.next) - 1;
         if (i >= LB.n) return;
@@ -4893,7 +4914,7 @@ static void lb_warm_worker(void *arg) {
             Layout *l = compute_layout(sh, &B, &why);
             lb_unlock();
             double t0 = now_ms();
-            VkPipeline pipe = l ? compute_create(sh, l) : VK_NULL_HANDLE;
+            VkPipeline pipe = l ? compute_create_cached(sh, l, local_cache) : VK_NULL_HANDLE;
             if (pipe) vkDestroyPipeline(P.device, pipe, NULL);
             lb_count(2, pipe ? 3 : 2, now_ms() - t0);
         } else if (st == GFX_STAGE_VS || st == GFX_STAGE_FS) {
@@ -4904,38 +4925,91 @@ static void lb_warm_worker(void *arg) {
         plat_mutex_lock(&LB.stat);
         uint64_t d = ++LB.done;
         plat_mutex_unlock(&LB.stat);
-        if (d % 4000 == 0) lb_report("preparation progress");
+        if (d % (uint64_t)progress_step == 0) {
+            lb_report("preparation progress");
+            printf("warm-shaders: %llu/%zu variants (%.1fs)...\n",
+                   (unsigned long long)d, LB.n, (now_ms() - LB.t0) / 1000.0);
+            fflush(stdout);
+        }
     }
 }
 
-// Preparation: every variant of <dir>/shader-prepared.bin on every core at normal priority.
+// Preparation: every variant of <dir>/shader-prepared.bin (or compute-only when TOTK_WARM_COMPUTE_ONLY=1)
+// on every core at normal priority, using per-thread VkPipelineCaches merged into pipeline-cache.bin at the end.
 static void lb_warm_prepared(const char *dir) {
     char path[PLAT_PATH_MAX * 2 + 32];
     snprintf(path, sizeof path, "%s/shader-prepared.bin", dir);
     uint64_t size = 0;
     uint8_t *f = plat_file_read(path, &size);
-    size_t n = f && size >= 16 ? (size_t)(size - 16) / 36 : 0;
-    LB.e = n ? calloc(n, sizeof *LB.e) : NULL;
-    for (size_t i = 0; LB.e && i < n; i++)
-        memcpy(LB.e[i].iid, f + 16 + 36 * i + 4, 32), LB.e[i].stage = f[16 + 36 * i], LB.e[i].prio = f[16 + 36 * i + 1];
+    size_t total = f && size >= 16 ? (size_t)(size - 16) / 36 : 0;
+    const char *co = cfg_get("TOTK_WARM_COMPUTE_ONLY");
+    int compute_only = (co && !strcmp(co, "1"));
+    LB.e = total ? calloc(total, sizeof *LB.e) : NULL;
+    size_t n = 0, n_cs = 0;
+    for (size_t i = 0; LB.e && i < total; i++) {
+        uint8_t st = f[16 + 36 * i];
+        if (st == GFX_STAGE_CS) n_cs++;
+        if (compute_only && st != GFX_STAGE_CS) continue;
+        memcpy(LB.e[n].iid, f + 16 + 36 * i + 4, 32);
+        LB.e[n].stage = st;
+        LB.e[n].prio = f[16 + 36 * i + 1];
+        n++;
+    }
     free(f);
-    if (!LB.e) return;
+    if (!LB.e || !n) {
+        free(LB.e), LB.e = NULL;
+        return;
+    }
+    if (compute_only && cs_warm_is_fresh((uint32_t)n_cs)) {
+        printf("warm-shaders: compute driver cache already warm (%zu compute shaders)\n", n_cs);
+        fflush(stdout);
+        free(LB.e), LB.e = NULL;
+        return;
+    }
     LB.n = n, LB.idle = 0, LB.t0 = now_ms();
     static const uint32_t no_pr[16], no_fs[4];
     lb_state(no_pr, no_fs);
     int cpus = (int)plat_cpu_usable(), k = 0;
+    if (cpus > 16) cpus = 16;   // cap worker fan-out to avoid driver thread-pool thrashing
+    if ((size_t)cpus > n) cpus = (int)n;
     PlatThread *t[64];
-    for (int i = 0; i < cpus && i < 64; i++)
-        if ((t[k] = plat_thread_new(lb_warm_worker, NULL, "lib warm"))) k++;
+    VkPipelineCache local_caches[64];
+    memset(local_caches, 0, sizeof local_caches);
+    VkPipelineCacheCreateInfo cci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    for (int i = 0; i < cpus && i < 64; i++) {
+        if (vkCreatePipelineCache(P.device, &cci, NULL, &local_caches[i]) != VK_SUCCESS)
+            local_caches[i] = P.cache;
+        if ((t[k] = plat_thread_new(lb_warm_worker, &local_caches[i], "lib warm"))) {
+            k++;
+        } else if (local_caches[i] && local_caches[i] != P.cache) {
+            vkDestroyPipelineCache(P.device, local_caches[i], NULL);
+            local_caches[i] = VK_NULL_HANDLE;
+        }
+    }
     if (!k) lb_warm_worker(NULL);
     for (int i = 0; i < k; i++) plat_thread_join(t[i]);
+
+    // Merge all per-thread caches into P.cache once and persist pipeline-cache.bin to disk.
+    VkPipelineCache to_merge[64];
+    uint32_t n_merge = 0;
+    for (int i = 0; i < k; i++)
+        if (local_caches[i] && local_caches[i] != P.cache) to_merge[n_merge++] = local_caches[i];
+    if (n_merge && P.cache) {
+        plat_mutex_lock(&cache_rw);
+        vkMergePipelineCaches(P.device, P.cache, n_merge, to_merge);
+        plat_mutex_unlock(&cache_rw);
+    }
+    for (uint32_t i = 0; i < n_merge; i++) vkDestroyPipelineCache(P.device, to_merge[i], NULL);
+    vk_pipeline_save_cache();
+    if (n_cs > 0) cs_warm_write_stamp((uint32_t)n_cs);
+
     lb_report("preparation done");
-    // with gpl off only compute variants are built: say so, rather than count the skipped ones as built
     if (LB.nolib)
         printf("prepare-shaders: %zu variants on %d threads in %.0f ms, %llu vertex/fragment variants skipped (graphics "
                "pipeline library off, they build at their first draw)\n", n, k, now_ms() - LB.t0, (unsigned long long)LB.nolib);
     else
-        printf("prepare-shaders: %zu variants built into the driver cache on %d threads in %.0f ms\n", n, k, now_ms() - LB.t0);
+        printf("prepare-shaders: %zu variants built into pipeline-cache.bin on %d threads in %.0f ms\n", n, k, now_ms() - LB.t0);
+    fflush(stdout);
     free(LB.e), LB.e = NULL, LB.n = 0, LB.next = 0, LB.done = 0;
 }
 

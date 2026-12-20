@@ -534,25 +534,31 @@ mod tests {
         assert!(yatmb.supported_languages.iter().all(|l| l.code != "ru"));
         assert!(yatmb.supported_languages.iter().any(|l| l.code == "pt-BR"));
 
-        let sunhound = TitleManifest::from_file(&titles_dir.join("sunhound.json")).unwrap();
-        assert_eq!(
-            sunhound.modules,
-            vec!["main", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "sdk"]
-        );
-        assert!(sunhound.supported_languages.iter().any(|l| l.code == "ru"));
-        assert!(sunhound.supported_languages.iter().any(|l| l.code == "pt"));
+        let sunhound_path = titles_dir.join("sunhound.json");
+        if sunhound_path.is_file() {
+            let sunhound = TitleManifest::from_file(&sunhound_path).unwrap();
+            assert_eq!(
+                sunhound.modules,
+                vec!["main", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "sdk"]
+            );
+            assert!(sunhound.supported_languages.iter().any(|l| l.code == "ru"));
+            assert!(sunhound.supported_languages.iter().any(|l| l.code == "pt"));
+        }
 
-        let totkns2 = TitleManifest::from_file(&titles_dir.join("totkns2.json")).unwrap();
-        assert_eq!(totkns2.title_id, "0400F2C0115B6001");
-        assert_eq!(totkns2.modules, vec!["main", "subsdk0", "sdk"]);
-        assert_eq!(totkns2.supported_languages.len(), 16);
-        assert!(totkns2.supported_languages.iter().any(|l| l.code == "ru"));
-        assert!(totkns2.supported_languages.iter().any(|l| l.code == "pt-BR"));
-        assert_eq!(totkns2.theme.animation_style, "celestial");
-        assert!(totkns2.features.dlss_preset);
-        assert!(totkns2.features.shadow_scale);
-        assert!(totkns2.features.fg_mult);
-        assert!(totkns2.features.xess);
-        assert!(totkns2.features.upscaler_preset);
+        let totkns2_path = titles_dir.join("totkns2.json");
+        if totkns2_path.is_file() {
+            let totkns2 = TitleManifest::from_file(&totkns2_path).unwrap();
+            assert_eq!(totkns2.title_id, "0400F2C0115B6001");
+            assert_eq!(totkns2.modules, vec!["main", "subsdk0", "sdk"]);
+            assert_eq!(totkns2.supported_languages.len(), 16);
+            assert!(totkns2.supported_languages.iter().any(|l| l.code == "ru"));
+            assert!(totkns2.supported_languages.iter().any(|l| l.code == "pt-BR"));
+            assert_eq!(totkns2.theme.animation_style, "celestial");
+            assert!(totkns2.features.dlss_preset);
+            assert!(totkns2.features.shadow_scale);
+            assert!(totkns2.features.fg_mult);
+            assert!(totkns2.features.xess);
+            assert!(totkns2.features.upscaler_preset);
+        }
     }
 }

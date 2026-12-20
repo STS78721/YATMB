@@ -73,6 +73,12 @@ pub struct LauncherApp {
     banner_tex: Option<TextureHandle>,
     textures_loaded: bool,
 
+    // Live state tracking & UX polish (YATMB #49, SMPJ #2)
+    was_pipeline_running: bool,
+    running_game: Option<std::process::Child>,
+    gl_guard_cleared: bool,
+    console_copied_until: f64,
+
     // Screenshot automation state
     screenshot_out: Option<PathBuf>,
     frame_count: u32,
@@ -131,6 +137,10 @@ impl LauncherApp {
             icon_tex: None,
             banner_tex: None,
             textures_loaded: false,
+            was_pipeline_running: false,
+            running_game: None,
+            gl_guard_cleared: false,
+            console_copied_until: 0.0,
             screenshot_out: cfg.screenshot_out,
             frame_count: 0,
             screenshot_requested: false,
@@ -239,6 +249,19 @@ impl LauncherApp {
                 self.status_banner = Some((format!("Failed to save INI: {e:#}"), false));
             }
         }
+    }
+
+    fn reload_settings_from_disk(&mut self) {
+        let ini_path = self.root_dir.join(&self.manifest.ini_name);
+        let mut settings = self.manifest.clean_defaults();
+        for (k, v) in read_ini_settings(&ini_path) {
+            settings.insert(k, v);
+        }
+        if settings.get("lang").map(String::as_str).unwrap_or("").is_empty() {
+            settings.insert("lang".to_owned(), "auto".to_owned());
+        }
+        self.settings = settings;
+        self.settings_dirty = false;
     }
 
     fn reset_to_clean_defaults(&mut self) {
@@ -589,7 +612,8 @@ impl LauncherApp {
                         self.save_current_settings();
                     }
                     match launch_game_process(&self.manifest, &self.root_dir, &self.bundle_dir) {
-                        Ok(()) => {
+                        Ok(child) => {
+                            self.running_game = Some(child);
                             self.status_banner = Some((
                                 format!("Launched {}", self.manifest.platform_exe_name()),
                                 true,
@@ -1019,10 +1043,70 @@ impl LauncherApp {
             ui.add_space(8.0);
             ui.add(
                 egui::ProgressBar::new(prog_snapshot.progress)
-                    .text(&prog_snapshot.stage)
+                    .text(
+                        RichText::new(&prog_snapshot.stage).color(
+                            if prog_snapshot.progress >= 0.45 {
+                                Color32::from_rgb(8, 18, 12)
+                            } else {
+                                self.pal.text
+                            },
+                        ),
+                    )
                     .animate(prog_snapshot.running)
                     .fill(self.pal.accent),
             );
+            if !prog_snapshot.running && prog_snapshot.progress >= 0.99 {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let ok = prog_snapshot.last_error.is_none();
+                    ui.label(
+                        RichText::new(if ok {
+                            format!("Done: {}", prog_snapshot.stage)
+                        } else {
+                            prog_snapshot.stage.clone()
+                        })
+                        .strong()
+                        .size(12.0)
+                        .color(if ok { self.pal.ok } else { self.pal.warn }),
+                    );
+                    if self.install.game_built {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let play_now = egui::Button::new(
+                                RichText::new(format!("Play {}", self.manifest.display_name))
+                                    .strong()
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(8, 18, 12)),
+                            )
+                            .fill(self.pal.accent)
+                            .corner_radius(CornerRadius::same(6));
+                            if ui.add(play_now).clicked() {
+                                if self.settings_dirty {
+                                    self.save_current_settings();
+                                }
+                                match launch_game_process(
+                                    &self.manifest,
+                                    &self.root_dir,
+                                    &self.bundle_dir,
+                                ) {
+                                    Ok(child) => {
+                                        self.running_game = Some(child);
+                                        self.status_banner = Some((
+                                            format!(
+                                                "Launched {}",
+                                                self.manifest.platform_exe_name()
+                                            ),
+                                            true,
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        self.status_banner = Some((format!("{e:#}"), false));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+            }
         });
 
         if self.show_console {
@@ -1040,6 +1124,19 @@ impl LauncherApp {
                             && let Ok(mut p) = self.progress.lock()
                         {
                             p.logs.clear();
+                        }
+                        let now_t = ui.ctx().input(|i| i.time);
+                        let copy_lbl = if now_t < self.console_copied_until {
+                            "Copied!"
+                        } else {
+                            "Copy"
+                        };
+                        if ui
+                            .add_enabled(!prog_snapshot.logs.is_empty(), egui::Button::new(RichText::new(copy_lbl).size(11.5)))
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(prog_snapshot.logs.join("\n"));
+                            self.console_copied_until = now_t + 2.0;
                         }
                     });
                 });
@@ -1947,6 +2044,51 @@ impl LauncherApp {
 
 impl eframe::App for LauncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.gl_guard_cleared {
+            self.gl_guard_cleared = true;
+            crate::set_boot_stage(6);
+            let _ = fs::remove_file(crate::gl_guard_path(&self.root_dir));
+        }
+
+        // Auto-refresh install/shader status right when Setup, Relink, or Pre-warm finishes
+        // (keeping Build Console Output intact).
+        if let Ok(p) = self.progress.lock() {
+            let running = p.running;
+            let stage = p.stage.clone();
+            let last_err = p.last_error.clone();
+            drop(p);
+            if self.was_pipeline_running && !running {
+                self.install =
+                    inspect_install_status(&self.manifest, &self.root_dir, &self.bundle_dir);
+                self.game_log_preview = read_latest_log_preview(&self.manifest, &self.root_dir);
+                self.status_banner = Some((stage, last_err.is_none()));
+            }
+            self.was_pipeline_running = running;
+        }
+
+        // Auto-reload INI settings & status when the launched game exits so in-game F1 changes appear immediately.
+        let mut game_exited = false;
+        if let Some(ref mut child) = self.running_game
+            && matches!(child.try_wait(), Ok(Some(_)))
+        {
+            game_exited = true;
+        }
+        if game_exited {
+            self.running_game = None;
+            self.reload_settings_from_disk();
+            self.install =
+                inspect_install_status(&self.manifest, &self.root_dir, &self.bundle_dir);
+            self.game_log_preview = read_latest_log_preview(&self.manifest, &self.root_dir);
+            self.status_banner = Some((
+                format!(
+                    "{} closed — refreshed settings from {}.",
+                    self.manifest.platform_exe_name(),
+                    self.manifest.ini_name
+                ),
+                true,
+            ));
+        }
+
         self.apply_theme(ctx);
         self.load_textures_once(ctx);
 

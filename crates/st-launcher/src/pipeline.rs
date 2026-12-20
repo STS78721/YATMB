@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1412,15 +1412,12 @@ fn spawn_progress_printer(
         let mut last_line = (u32::MAX, String::new());
         loop {
             let finished = done.load(Ordering::Acquire);
-            // The lines are taken out, not indexed: push_log trims the log to its last 2000 lines.
             let (logs, stage, progress) = match prog.lock() {
                 Ok(mut p) => (std::mem::take(&mut p.logs), p.stage.clone(), p.progress),
                 Err(_) => (Vec::new(), String::new(), 0.0),
             };
             let overall = (base + span * progress.clamp(0.0, 1.0)).clamp(0.0, 1.0);
             for line in &logs {
-                // set_stage logs "==> <stage>" where the stage starts: its progress line goes out there, so the
-                // stage comes before the lines its step prints.
                 if let Some(stage_here) = line.strip_prefix("==> ") {
                     let key = ((overall * 100.0) as u32, stage_here.to_owned());
                     if key != last_line {
@@ -1454,14 +1451,21 @@ pub fn run_prepare_headless(
     bundle_dir: &Path,
     game: Option<&Path>,
 ) -> u8 {
+    let _ = sync_runtime_assets(manifest, root, bundle_dir);
+
     let dump_source = match game {
         Some(g) if g.exists() => g.to_path_buf(),
         _ if root.join("exefs").join("main").is_file() => {
-            emit!("No copy given or it was moved; rebuilding from the files staged in {}", root.display());
+            emit!(
+                "No copy given or it was moved; rebuilding from the files staged in {}",
+                root.display()
+            );
             root.to_path_buf()
         }
         _ => {
-            let shown = game.map(|g| g.display().to_string()).unwrap_or_else(|| "(none)".to_owned());
+            let shown = game
+                .map(|g| g.display().to_string())
+                .unwrap_or_else(|| "(none)".to_owned());
             emit!("wrong-input game The selected copy was not found: {shown}");
             return 1;
         }
@@ -1481,15 +1485,16 @@ pub fn run_prepare_headless(
     let _ = printer.join();
     if let Err(err) = res {
         let msg = format!("{err:#}").split_whitespace().collect::<Vec<_>>().join(" ");
-        // Steps 1/5 and 2/5 find and verify the player's copy; a failure there means the copy is not the right one.
-        if failed_stage.starts_with("1/5") || failed_stage.starts_with("2/5") || failed_stage.starts_with("Starting") {
+        if failed_stage.starts_with("1/5")
+            || failed_stage.starts_with("2/5")
+            || failed_stage.starts_with("Starting")
+        {
             emit!("wrong-input game {msg}");
         }
         emit!("Setup failed: {msg}");
         return 1;
     }
 
-    // Shader pre-warm, as the PREWARM SHADERS button runs it. Not fatal: the game translates the rest while it plays.
     let warm: SharedProgress = Arc::new(Mutex::new(PipelineProgress {
         running: true,
         progress: 0.0,
@@ -1502,7 +1507,9 @@ pub fn run_prepare_headless(
     done.store(true, Ordering::Release);
     let _ = printer.join();
     if let Err(err) = warm_res {
-        emit!("Shader pre-warm did not finish ({err:#}); the game translates the rest while you play.");
+        emit!(
+            "Shader pre-warm did not finish ({err:#}); the game translates the rest while you play."
+        );
     }
     emit!("progress 1 {} is ready to play", manifest.platform_exe_name());
     0
@@ -1744,6 +1751,39 @@ fn run_prewarm_inner(
         // Outer launcher watchdog well above inner batch timeout; reset continuously by batch & pack progress
         let outer_watchdog = sh.batch_timeout_secs.saturating_add(120).max(300);
         run_streaming_command_watched(&st_recomp, &args, root, &[], prog, outer_watchdog)?;
+
+        // Warm the GPU Vulkan driver's compute pipeline cache offline (per-thread VkPipelineCaches merged into
+        // pipeline-cache.bin) so first-time UE5 Niagara/post-process compute shaders never hitch during gameplay.
+        if root.join("shader-prepared.bin").is_file() {
+            set_stage(
+                prog,
+                format!(
+                    "Warming GPU Vulkan compute driver cache ({} --warm-shaders)...",
+                    manifest.platform_exe_name()
+                ),
+                0.88,
+            );
+            let env_warm = [
+                ("TOTK_WARM_COMPUTE_ONLY", "1".to_owned()),
+                ("TOTK_VOLUME", "0".to_owned()),
+                ("NS2_VOLUME", "0".to_owned()),
+            ];
+            if let Err(err) = run_streaming_command_watched(
+                &exe,
+                &["--warm-shaders".to_owned()],
+                root,
+                &env_warm,
+                prog,
+                sh.idle_timeout_secs.max(120),
+            ) {
+                push_log(
+                    prog,
+                    format!(
+                        "NOTE: Optional GPU compute cache warm skipped ({err:#}); shader-cache.pack is ready."
+                    ),
+                );
+            }
+        }
         return Ok(());
     }
 
@@ -1781,7 +1821,7 @@ pub fn launch_game_process(
     manifest: &TitleManifest,
     root: &Path,
     bundle_dir: &Path,
-) -> Result<()> {
+) -> Result<Child> {
     let _ = sync_runtime_assets(manifest, root, bundle_dir);
     let exe = root.join(manifest.platform_exe_name());
     if !exe.is_file() {
@@ -1805,9 +1845,10 @@ pub fn launch_game_process(
         };
         cmd.env("LD_LIBRARY_PATH", next);
     }
-    cmd.spawn()
+    let child = cmd
+        .spawn()
         .with_context(|| format!("failed to launch {}", exe.display()))?;
-    Ok(())
+    Ok(child)
 }
 
 pub fn open_folder_native(path: &Path) {

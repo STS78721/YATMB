@@ -1,12 +1,26 @@
 # Changelog
 
-## Unreleased
+## SteelTemple YATMB 0.6.6 — Zero-Contention Offline Driver-Cache Prewarm, Instant Quit, Full RecompLauncher Support & Launcher UX Polish
 
-- **RecompLauncher fixes ([#45](https://github.com/STS78721/YATMB/issues/45)):**
-  - Play in RecompLauncher now starts `yatmb.exe` instead of opening YATMBLauncher.
-  - RecompLauncher now builds `yatmb.exe` by itself after the player picks their copy: `recomplauncher.json` gained a `prepare` step that runs the new `YATMBLauncher.exe --prepare --game <copy>` (`crates/st-launcher`), the SETUP / BUILD GAME pipeline and shader pre-warm without a window, reporting `progress` lines and rejecting a wrong dump with `wrong-input game`. With the copy gone it rebuilds from the files staged in the install folder, like UPDATE & RELINK.
-  - Settings picked in RecompLauncher now reach `yatmb.ini`: the keys use RecompLauncher's INI `Section/Key` form (`display/upscaler`) instead of `display.upscaler`.
-  - The deprecated `game` block is now an `inputs` entry that accepts a `.nup` file or a dump folder.
+Follow-up release removing in-gameplay `VkPipelineCache` lock contention from `0.6.5` ([#41](https://github.com/STS78721/YATMB/issues/41), [#50](https://github.com/STS78721/YATMB/issues/50), [#51](https://github.com/STS78721/YATMB/issues/51)), moving GPU compute driver-cache warming offline into the Launcher's Pre-warm pass, shipping full RecompLauncher build/settings/launch support ([#45](https://github.com/STS78721/YATMB/issues/45), [#53](https://github.com/STS78721/YATMB/pull/53)), and adding live Launcher UX refreshes & startup crash hardening ([#49](https://github.com/STS78721/YATMB/issues/49)).
+
+### Fixes & Improvements
+
+- **Zero-Contention Offline GPU Compute Driver-Cache Prewarm & Instant Quit ([#41](https://github.com/STS78721/YATMB/issues/41), [#50](https://github.com/STS78721/YATMB/issues/50), [#51](https://github.com/STS78721/YATMB/issues/51)):**
+  - Disabled in-gameplay `cs_warm_worker` by default (`runtime/vk_pipeline.c`; opt-in only via `TOTK_CS_BG_WARM=1`), eliminating the `0.6.5` `VkPipelineCache` lock contention that caused 3–4 s gameplay freezes (such as hitting the first-level `"!"` tree button), 10 s GPL library stalls, and multi-second Quit Game waits (verified ~`565 ms` clean `WM_CLOSE` exit).
+  - Upgraded `yatmb.exe --warm-shaders` (`TOTK_WARM_COMPUTE_ONLY=1`) to compile across up to 16 threads using **per-thread temporary `VkPipelineCache` handles** (zero cross-thread driver lock contention), merge once via `vkMergePipelineCaches()`, persist `pipeline-cache.bin` to disk, and stamp `cs-warm.stamp` for instant skip on subsequent runs.
+  - Wired `YATMBLauncher`'s **Pre-warm Shaders** button to automatically run offline GPU compute driver-cache warming right after `shader-cache.pack` completes.
+- **Full RecompLauncher Integration ([#45](https://github.com/STS78721/YATMB/issues/45), [#53](https://github.com/STS78721/YATMB/pull/53) by `@Snyderen`):**
+  - Play in RecompLauncher now starts `yatmb.exe` directly on Windows instead of opening `YATMBLauncher`.
+  - Added headless `YATMBLauncher.exe --prepare --game <copy>` (with automatic `sync_runtime_assets()` and relink fallback when a copy moved) and wired it into `recomplauncher.json`'s `prepare` step.
+  - Fixed `recomplauncher.json` INI keys to RecompLauncher's `Section/Key` format (`display/upscaler`, `frame rate/fps_limit`, `graphics/resolution`, etc.) and migrated deprecated `game` to `inputs` (accepting `.nup` or dump folder).
+- **YATMBLauncher UX Polish & Startup Hardening ([#49](https://github.com/STS78721/YATMB/issues/49)):**
+  - **Live status refresh:** `ExeFS`, `RomFS`, `Game Built`, and `Shaders` pills and the **Play** button now refresh automatically the instant Setup, Relink, or Pre-warm completes (while preserving Build Console Output), with high-contrast progress bar text and a completion **Play** shortcut in Setup.
+  - **Copy Console button:** Added a **Copy** button (with `Copied!` feedback) next to **Clear** in Build Console Output.
+  - **Auto-reload `yatmb.ini` on game exit:** Changes saved from the in-game `F1` menu now automatically appear in `YATMBLauncher` as soon as the game closes.
+  - **Isolated Vulkan GPU probe & crash diagnostics:** Moved `vulkan-1.dll` adapter probing into a short-lived `--probe-gpus` subprocess (never loading/unloading `vulkan-1.dll` inside the OpenGL GUI process), added Windows SEH crash logging (`logs/launcher.log`), and added automatic safe-OpenGL retry (`vsync=off, msaa=0`) if a prior launch died before Frame 1.
+
+---
 
 ## SteelTemple YATMB 0.6.5 — Zero-Copy Loose RomFS (`TOTKRFS3`), Instant Clean Exit, Zero-RAM Compute Cache Warming & RecompLauncher Support
 

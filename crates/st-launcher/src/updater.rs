@@ -435,6 +435,168 @@ pub fn spawn_download_and_apply(
     });
 }
 
+/// Cleans up `*.st-old*` backup files left behind after a pure-Rust in-place Windows self-swap.
+pub fn cleanup_old_update_artifacts(root: &Path) {
+    let dirs = [root.to_path_buf(), root.join("bin"), root.join("runtime")];
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.to_ascii_lowercase().contains(".st-old")
+            {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    let upd_dir = root.join("work").join("_update");
+    if upd_dir.is_dir() {
+        let _ = fs::remove_dir_all(&upd_dir);
+    }
+}
+
+fn backup_path_for(dst: &Path) -> PathBuf {
+    let base = dst.as_os_str().to_string_lossy();
+    for suffix in [".st-old", ".st-old1", ".st-old2", ".st-old3"] {
+        let cand = PathBuf::from(format!("{base}{suffix}"));
+        if !cand.exists() || fs::remove_file(&cand).is_ok() {
+            return cand;
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    PathBuf::from(format!("{base}.st-old-{ts}"))
+}
+
+fn copy_with_av_retry(src: &Path, dst: &Path) -> io::Result<u64> {
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match fs::copy(src, dst) {
+            Ok(n) => return Ok(n),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 5 {
+                    thread::sleep(std::time::Duration::from_millis(120 * (attempt as u64 + 1)));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("copy failed")))
+}
+
+fn collect_staged_files(base: &Path, dir: &Path, out: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("read staged dir {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_staged_files(base, &path, out)?;
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(base)
+                .with_context(|| format!("strip prefix {} from {}", base.display(), path.display()))?;
+            out.push((path.clone(), rel.to_path_buf()));
+        }
+    }
+    Ok(())
+}
+
+/// Applies all files from `stage_dir` into `root` in pure Rust (zero PowerShell / zero shell scripts).
+/// On Windows, a running executable or loaded DLL cannot be overwritten in place, but NTFS/ReFS allows
+/// renaming it to `<name>.st-old` while running so the new binary can be copied directly into place,
+/// with automatic rollback if copying fails.
+pub fn apply_staged_tree_in_place(
+    stage_dir: &Path,
+    root: &Path,
+    launcher_exe_name: &str,
+) -> Result<usize> {
+    let mut files = Vec::new();
+    collect_staged_files(stage_dir, stage_dir, &mut files)?;
+
+    let launcher_low = launcher_exe_name.to_ascii_lowercase();
+    // Apply every supporting asset (runtime lib, tools, title.json, DLLs) BEFORE swapping the launcher exe
+    // so an interrupted update never leaves a mismatched launcher without its supporting files.
+    files.sort_by_key(|(_, rel)| {
+        let rel_low = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        let is_launcher = rel_low == launcher_low;
+        (is_launcher, rel_low)
+    });
+
+    let mut applied = 0usize;
+    for (src, rel) in files {
+        let dst = root.join(&rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create dir {}", parent.display()))?;
+        }
+        let rel_low = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        let force_rename_swap = rel_low == launcher_low && dst.exists();
+
+        if !force_rename_swap && fs::copy(&src, &dst).is_ok() {
+            applied += 1;
+            continue;
+        }
+
+        if dst.exists() {
+            let bak = backup_path_for(&dst);
+            fs::rename(&dst, &bak).with_context(|| {
+                format!(
+                    "rename locked {} -> {} during update",
+                    dst.display(),
+                    bak.display()
+                )
+            })?;
+            if let Err(err) = copy_with_av_retry(&src, &dst) {
+                // Roll back so the user is never left without a runnable binary.
+                let _ = fs::rename(&bak, &dst);
+                return Err(err).with_context(|| {
+                    format!(
+                        "write updated {} (rolled back original)",
+                        dst.display()
+                    )
+                });
+            }
+            // Best-effort immediate cleanup for non-locked files; locked running exe gets removed on next launch.
+            let _ = fs::remove_file(&bak);
+        } else {
+            copy_with_av_retry(&src, &dst)
+                .with_context(|| format!("write new {}", dst.display()))?;
+        }
+        applied += 1;
+    }
+
+    // Remove legacy Python runtime & scripts left over from 0.1.x installs.
+    let legacy_py = root.join("python");
+    if legacy_py.is_dir() {
+        let _ = fs::remove_dir_all(&legacy_py);
+    }
+    for sub in ["recomp", "tools"] {
+        let d = root.join(sub);
+        if let Ok(entries) = fs::read_dir(&d) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("py")) {
+                    let _ = fs::remove_file(&p);
+                } else if p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("__pycache__"))
+                {
+                    let _ = fs::remove_dir_all(&p);
+                }
+            }
+        }
+    }
+
+    Ok(applied)
+}
+
 fn apply_update_inner(
     manifest: &TitleManifest,
     root: &Path,
@@ -526,62 +688,27 @@ fn apply_update_inner(
     let stage_dir = upd_dir.join("staged");
     stage_update_archive(&zip_path, &stage_dir, &launcher_name, &manifest.platform_exe_name())?;
 
-    // Spawn a detached helper to replace locked binaries after this launcher exits and relaunch it.
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let pid = std::process::id();
-        let ps1 = upd_dir.join("apply_update.ps1");
-        let root_str = root.display().to_string().replace('\'', "''");
-        let stage_str = stage_dir.display().to_string().replace('\'', "''");
-        let upd_str = upd_dir.display().to_string().replace('\'', "''");
-        let launcher_str = root.join(&launcher_name).display().to_string().replace('\'', "''");
-        let script = format!(
-            "$ErrorActionPreference = 'SilentlyContinue'\n\
-             for ($i = 0; $i -lt 60; $i++) {{\n\
-               if (-not (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ break }}\n\
-               Start-Sleep -Milliseconds 250\n\
-             }}\n\
-             $root = '{root_str}'\n\
-             $stage = '{stage_str}'\n\
-             Get-ChildItem -Path $stage -Recurse -File | ForEach-Object {{\n\
-               $rel = $_.FullName.Substring($stage.Length).TrimStart('\\', '/')\n\
-               $dst = Join-Path $root $rel\n\
-               $dstDir = Split-Path -Parent $dst\n\
-               if (-not (Test-Path $dstDir)) {{ New-Item -ItemType Directory -Path $dstDir -Force | Out-Null }}\n\
-               Copy-Item -LiteralPath $_.FullName -Destination $dst -Force\n\
-             }}\n\
-             $legacyPy = Join-Path $root 'python'\n\
-             if (Test-Path $legacyPy) {{ Remove-Item -LiteralPath $legacyPy -Recurse -Force }}\n\
-             foreach ($sub in @('recomp', 'tools')) {{\n\
-               $d = Join-Path $root $sub\n\
-               if (Test-Path $d) {{\n\
-                 Get-ChildItem -LiteralPath $d -Filter '*.py' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue\n\
-                 Get-ChildItem -LiteralPath $d -Filter '__pycache__' -Directory -Recurse -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue\n\
-               }}\n\
-             }}\n\
-             Start-Process -FilePath '{launcher_str}' -WorkingDirectory $root\n\
-             Remove-Item -LiteralPath '{upd_str}' -Recurse -Force\n"
-        );
-        fs::write(&ps1, script.as_bytes())?;
-        Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-WindowStyle",
-                "Hidden",
-                "-File",
-            ])
-            .arg(&ps1)
+    if let Ok(mut s) = state.lock() {
+        *s = UpdateState::Downloading {
+            tag: info.tag.clone(),
+            status: "Applying update in place...".to_owned(),
+        };
+    }
+
+    // Pure-Rust atomic in-place self-swap (zero PowerShell / zero -ExecutionPolicy Bypass / zero hidden scripts).
+    // Avoids antivirus behavior-shield interception and guarantees no half-applied updates.
+    apply_staged_tree_in_place(&stage_dir, root, &launcher_name)?;
+    let _ = fs::remove_dir_all(&upd_dir);
+
+    let new_launcher = root.join(&launcher_name);
+    if new_launcher.is_file() {
+        Command::new(&new_launcher)
+            .current_dir(root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .context("failed to launch update applier script")?;
+            .with_context(|| format!("relaunch updated {}", new_launcher.display()))?;
     }
 
     Ok(())
@@ -623,5 +750,45 @@ mod tests {
         assert!(!is_protected_user_path("bin/ns2_xlate.exe", "dkb.exe"));
         assert!(!is_protected_user_path("DKBLauncher.exe", "dkb.exe"));
         assert!(!is_protected_user_path("runtime/libdkbrt.a", "dkb.exe"));
+    }
+
+    #[test]
+    fn pure_rust_in_place_swap_and_cleanup() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("st-upd-test-{ts}"));
+        let root = base.join("install");
+        let stage = base.join("staged");
+        fs::create_dir_all(root.join("python")).unwrap();
+        fs::create_dir_all(root.join("tools").join("__pycache__")).unwrap();
+        fs::create_dir_all(stage.join("bin")).unwrap();
+
+        fs::write(root.join("SkywardLauncher.exe"), b"old-launcher-bytes").unwrap();
+        fs::write(root.join("totk.ini"), b"user-config-intact").unwrap();
+        fs::write(root.join("python").join("python.exe"), b"legacy").unwrap();
+        fs::write(root.join("tools").join("old.py"), b"legacy").unwrap();
+        fs::write(root.join("SkywardLauncher.exe.st-old"), b"stale-bak").unwrap();
+
+        fs::write(stage.join("SkywardLauncher.exe"), b"new-launcher-bytes").unwrap();
+        fs::write(stage.join("bin").join("st-recomp.exe"), b"new-cli").unwrap();
+
+        let count = apply_staged_tree_in_place(&stage, &root, "SkywardLauncher.exe").unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(fs::read(root.join("SkywardLauncher.exe")).unwrap(), b"new-launcher-bytes");
+        assert_eq!(fs::read(root.join("bin").join("st-recomp.exe")).unwrap(), b"new-cli");
+        assert_eq!(fs::read(root.join("totk.ini")).unwrap(), b"user-config-intact");
+        assert!(!root.join("python").exists());
+        assert!(!root.join("tools").join("old.py").exists());
+        assert!(!root.join("tools").join("__pycache__").exists());
+
+        // Simulate leftover .st-old from a locked running binary and verify startup cleanup removes it
+        fs::write(root.join("SkywardLauncher.exe.st-old"), b"locked-prev").unwrap();
+        cleanup_old_update_artifacts(&root);
+        assert!(!root.join("SkywardLauncher.exe.st-old").exists());
+        assert!(root.join("SkywardLauncher.exe").is_file());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
