@@ -1,8 +1,20 @@
 # Changelog
 
-## Unreleased
+## SteelTemple YATMB 0.6.7 — Zero-Stutter Async UE5 Particle/Effect GPL, `TOTKRFS3` Update & Relink & Guaranteed Relinking
 
-- **Updates always relink `yatmb.exe`:** SETUP / BUILD GAME, UPDATE & RELINK and RecompLauncher's `--prepare` step now delete the previous build in `work/build/` before linking (`crates/st-launcher/src/pipeline.rs`, `run_setup_pipeline_inner`). Ninja relinks only when the runtime archive is newer than the built executable, so an update unpacked with the archive's original timestamps left the new `libyatmbrt.a` looking older and kept the old game. The Python launcher already did this.
+Focused smoothness and updater release eliminating the remaining `32–150 ms` UE5 Niagara particle & scene-effect pipeline stutters ([#41](https://github.com/STS78721/YATMB/issues/41), [#51](https://github.com/STS78721/YATMB/issues/51)), fixing **Update & Relink** on external loose `romfs/` (`TOTKRFS3`) installs ([#41](https://github.com/STS78721/YATMB/issues/41)), and ensuring updates always relink `yatmb.exe` regardless of archive timestamps ([#54](https://github.com/STS78721/YATMB/pull/54)).
+
+### Fixes & Improvements
+
+- **Async GPL for UE5 Depth-Backed Particle & Effect Quads ([#41](https://github.com/STS78721/YATMB/issues/41), [#51](https://github.com/STS78721/YATMB/issues/51)):**
+  - Expanded `scene_3d_mesh` in `runtime/vk_exec_draw.c` to include depth-backed `>= 256×256` color+depth scene passes (`ex->depth.image && ex->pass_w >= 256 && ex->pass_h >= 256 && (count > 6 || ex->color[0].image != VK_NULL_HANDLE)`).
+  - UE5 Niagara instanced particle sprite quads (`6`-vertex draws into `1920×1080`, `1280×720`, `960×540`, and `512×512` `RGBA16F` + `D32S8` targets) now build asynchronously on GPL workers (`0 ms` main-thread stall instead of `32–150 ms` synchronous `one-shot` waits), while tiny (`4×4`, `32×32`) and color-only LUT/bake passes remain protected as `one-shot`.
+- **`TOTKRFS3` Loose-Folder `Update & Relink` Fix ([#41](https://github.com/STS78721/YATMB/issues/41)):**
+  - Added `inspect_totkrfs3_dir_path()` resolution to `run_setup_pipeline_inner()` (`crates/st-launcher/src/pipeline.rs`), so clicking **Update & Relink** (or running RecompLauncher `--prepare`) automatically locates external loose `romfs/` folders via `romfs-index.bin` instead of prompting to re-select your dump.
+- **Guaranteed Relink on Update ([#54](https://github.com/STS78721/YATMB/pull/54) by `@Snyderen`):**
+  - SETUP / BUILD GAME, UPDATE & RELINK, and RecompLauncher's `--prepare` step now delete the previous build in `work/build/` before linking, preventing Ninja from skipping relinking when an extracted update preserves older archive timestamps (lifted `.o` objects stay cached for a ~1.3 s relink).
+
+---
 
 ## SteelTemple YATMB 0.6.6 — Zero-Contention Offline Driver-Cache Prewarm, Instant Quit, Full RecompLauncher Support & Launcher UX Polish
 

@@ -712,6 +712,11 @@ fn run_setup_pipeline_inner(
         && nup_p.is_file()
     {
         (dump_source.join("exefs"), nup_p)
+    } else if dump_source.join("exefs").is_dir()
+        && let Some(loose_p) = inspect_totkrfs3_dir_path(&dump_source.join("romfs-index.bin"))
+        && loose_p.is_dir()
+    {
+        (dump_source.join("exefs"), loose_p)
     } else if dump_source.join("main").is_file() {
         let sibling_romfs = dump_source
             .parent()

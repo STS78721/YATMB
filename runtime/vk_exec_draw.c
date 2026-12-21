@@ -3491,13 +3491,17 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     static uint64_t oneshot_frame;
     static uint64_t oneshot_left_ns;
     int oneshot = -1, skip = pipe_skip_mode();   // -1: not looked up
-    // Main-scene 3D geometry & shadow-map draws (>6 mesh vertices into depth-backed >=256x256 passes such as
-    // UE5 2048x2048/6144x2048/8192x2048 D32_SFLOAT shadow atlases and 512x512 scene/probe passes, or non-square
-    // >=640x360 scene passes) re-render every frame; treating them as one-shot LUTs stalls the render thread for
-    // 60-150+ ms per draw. Keep <=6-vertex LUT/baking quads and small color-only passes as one-shot.
-    int scene_3d_mesh = skip >= 1 && count > 6 &&
-                        ((ex->depth.image && ex->pass_w >= 256 && ex->pass_h >= 256) ||
-                         (ex->pass_w >= 640 && ex->pass_h >= 360 && ex->pass_w > ex->pass_h));
+    // Main-scene 3D geometry, shadow maps, and depth-tested UE5 Niagara particle/effect quads
+    // re-render every frame:
+    //  - >6 mesh vertices into depth-backed >=256x256 passes (shadow atlases, 3D scene/probe passes)
+    //    or non-square >=640x360 scene passes;
+    //  - depth-backed color+depth >=256x256 passes (e.g. 6-vertex instanced Niagara particle sprites
+    //    into 1920x1080/1280x720/960x540/512x512 RGBA16F + D32S8 scene targets).
+    // True one-shot LUTs/bakes (4x4, 32x32, color-only volumes/LUTs without a depth buffer) stay one-shot.
+    int scene_3d_mesh = skip >= 1 &&
+                        ((ex->depth.image && ex->pass_w >= 256 && ex->pass_h >= 256 &&
+                          (count > 6 || ex->color[0].image != VK_NULL_HANDLE)) ||
+                         (count > 6 && ex->pass_w >= 640 && ex->pass_h >= 360 && ex->pass_w > ex->pass_h));
     if (vs_wait || fs_wait || gs_wait || tcs_wait || tes_wait) {
         if (scene_3d_mesh || !(oneshot = !vk_exec_targets_recent(ex, skip >= 1)))
             return perf_count(PERF_CNT_SHADER_SKIP), 0;   // skipped until ready
