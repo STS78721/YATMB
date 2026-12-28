@@ -390,7 +390,12 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_CLOSE:
+        // Hide the game window and release cursor clip immediately so clicking Quit Game
+        // never leaves a frozen fullscreen frame on screen while saves/caches flush (YATMB #41).
+        ShowWindow(h, SW_HIDE);
+        ClipCursor(NULL);
         gfx_window_closed();
+        return 0;
     case WM_ERASEBKGND:
         return 1;
     }

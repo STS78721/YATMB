@@ -2,7 +2,7 @@
 //! Exact 1-to-1 port of `recomp/regs.py` using `u32` bitmasks and zero-regex scanning.
 
 pub const SP: usize = 31;
-pub const LOCALS: usize = 6;
+pub const LOCALS: usize = 14;
 
 pub const SPILL: &str = "\x00S";
 pub const RELOAD: &str = "\x00R";
@@ -205,10 +205,13 @@ pub fn plan(
         count_refs(t, &mut counts);
     }
 
+    let n_calls = clean.iter().filter(|&&c| c).count() as u32;
     let mut used_regs: Vec<(usize, u32)> = counts
         .iter()
         .enumerate()
-        .filter(|&(_, &c)| c > 0)
+        .filter(|&(r, &c)| {
+            c > 0 && ((kept_mask & (1u32 << r)) != 0 || n_calls <= 4 || c >= n_calls)
+        })
         .map(|(r, &c)| (r, c))
         .collect();
     used_regs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));

@@ -35,6 +35,18 @@ typedef void (*GuestFn)(Cpu *);
 
 // ---- runtime services (runtime/*.c)
 void rt_dispatch(Cpu *c);                 // call function at c->pc
+GuestFn rt_dispatch_lookup(uint64_t pc);  // O(1) lookup for PLT inline caches
+static inline __attribute__((always_inline)) GuestFn rt_plt_resolve(uint64_t pc, uint64_t *cache_pc, GuestFn *cache_fn) {
+    GuestFn f = __atomic_load_n(cache_fn, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(f != NULL && __atomic_load_n(cache_pc, __ATOMIC_RELAXED) == pc, 1))
+        return f;
+    f = rt_dispatch_lookup(pc);
+    if (__builtin_expect(f != NULL && pc != 0 && __atomic_load_n(cache_fn, __ATOMIC_RELAXED) == NULL, 1)) {
+        __atomic_store_n(cache_pc, pc, __ATOMIC_RELAXED);
+        __atomic_store_n(cache_fn, f, __ATOMIC_RELEASE);
+    }
+    return f;
+}
 void rt_spin_gate(Cpu *c, uint64_t head);  // a pass of a spin wait loop (kernel.c, recomp/patches.py `spin`)
 void rt_sj_owner(Cpu *c, GuestFn body, uint64_t lo, uint64_t hi);
 void rt_sj_resume(Cpu *c);
@@ -83,19 +95,28 @@ typedef uint32_t __attribute__((aligned(1), may_alias)) u32u;
 typedef uint64_t __attribute__((aligned(1), may_alias)) u64u;
 typedef uint8_t __attribute__((may_alias)) u8a;
 
-// Function-entry profiler (runtime/fnprof.c, LARECOMP_FNPROF): one predictable branch per call when off.
+// Function-entry profiler (runtime/fnprof.c, LARECOMP_FNPROF): compiled out by default in release builds so
+// tiny leaf functions stay zero-overhead; define ST_ENABLE_FNPROF to enable runtime entry counting.
 extern volatile int g_fnprof;
 void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0);
+#ifdef ST_ENABLE_FNPROF
 #define FN_ENTER(a) do { if (__builtin_expect(g_fnprof, 0)) fnprof_hit(a, c->x[30], c->x[0]); } while (0)
+#else
+#define FN_ENTER(a) ((void)0)
+#endif
 
-#define LD8(a)  (*(const volatile u8a *)(uintptr_t)(a))
-#define LD16(a) (*(const volatile u16u *)(uintptr_t)(a))
-#define LD32(a) (*(const volatile u32u *)(uintptr_t)(a))
-#define LD64(a) (*(const volatile u64u *)(uintptr_t)(a))
-#define ST8(a, v)  (*(volatile u8a *)(uintptr_t)(a) = (uint8_t)(v))
-#define ST16(a, v) (*(volatile u16u *)(uintptr_t)(a) = (uint16_t)(v))
-#define ST32(a, v) (*(volatile u32u *)(uintptr_t)(a) = (uint32_t)(v))
-#define ST64(a, v) (*(volatile u64u *)(uintptr_t)(a) = (uint64_t)(v))
+// Non-volatile unaligned guest memory accesses: st-lifter emits explicit compiler memory barriers
+// (__asm__ volatile("" ::: "memory")) on every loop backedge and __atomic_* builtins for ARM64
+// acquire/release/exclusive/LSE instructions, so LLVM can optimize straight-line loads/stores
+// (GVN, LICM, DSE, store-to-load forwarding, AVX vectorization) while preserving spin-loop safety.
+#define LD8(a)  (*(const u8a *)(uintptr_t)(a))
+#define LD16(a) (*(const u16u *)(uintptr_t)(a))
+#define LD32(a) (*(const u32u *)(uintptr_t)(a))
+#define LD64(a) (*(const u64u *)(uintptr_t)(a))
+#define ST8(a, v)  (*(u8a *)(uintptr_t)(a) = (uint8_t)(v))
+#define ST16(a, v) (*(u16u *)(uintptr_t)(a) = (uint16_t)(v))
+#define ST32(a, v) (*(u32u *)(uintptr_t)(a) = (uint32_t)(v))
+#define ST64(a, v) (*(u64u *)(uintptr_t)(a) = (uint64_t)(v))
 
 // ---- exclusive monitor (emulated with compare-and-swap + per-cacheline ABA generation table)
 typedef struct __attribute__((aligned(64))) { uint64_t gen; uint8_t _pad[56]; } RtExclSlot;

@@ -166,7 +166,7 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         limit: usize,
         /// Function-local GPR count (0 disables)
-        #[arg(long, default_value_t = 6)]
+        #[arg(long, default_value_t = st_lifter::regs::LOCALS)]
         reg_locals: usize,
         /// Reload callee-saved X19..X29 and SP after calls
         #[arg(long)]

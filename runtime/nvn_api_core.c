@@ -6,6 +6,7 @@
 //
 // Objects are stored in place in the NVN object memory the game provides (nvn_obj.h); every argument is read from the
 // AAPCS64 registers (host.h arg_x / arg_p) and every result returned with ret_x.
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,16 +59,133 @@ void nvn_guest_written(uint64_t addr, uint64_t size) {
     if (size) gfx_backend()->guest_written(addr, size);
 }
 
-// memcpy of pool storage the GPU rendered into must copy what the GPU wrote: TotK moves its generated grass maps
-// between pools with memcpy. Copies below 1 KiB skip the check; the copy itself is memmove, as overlapping
-// arguments are undefined for memcpy anyway.
+// memcpy/memmove of pool storage the GPU rendered into must copy what the GPU wrote: TotK moves its generated
+// grass maps between pools with memcpy. Copies below 1 KiB skip the check and run lock-free on the direct fast-leaf
+// path; larger copies enter kern_host_depth tracking around guest_read so async preemption stays safe.
 static void ov_memcpy(Cpu *c) {
     uint64_t dst = arg_x(c, 0), src = arg_x(c, 1), n = arg_x(c, 2);
-    if (n >= 1024) gfx_backend()->guest_read(src, n);
+    if (__builtin_expect(!n || !dst || !src, 0)) {
+        // Guard against occasional 1-byte NULL-source race on video-start fallback (f_70068e035c).
+        if (dst && n && !src && n <= 4096) memset((void *)(uintptr_t)dst, 0, n);
+        ret_x(c, dst);
+        return;
+    }
+    if (__builtin_expect(n >= 1024, 0)) {
+        void *t = (kern_host_track && c->thread) ? c->thread : NULL;
+        int *d = t ? kern_host_depth(t) : NULL;
+        if (d) __atomic_store_n(d, *d + 1, __ATOMIC_RELAXED);
+        gfx_backend()->guest_read(src, n);
+        if (d) {
+            int left = *d - 1;
+            __atomic_store_n(d, left, __ATOMIC_RELAXED);
+            if (!left && kern_preempt_pending(t)) kern_host_left(t);
+        }
+    }
     memmove((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n);
     ret_x(c, dst);
 }
+static void ov_memset(Cpu *c) {
+    uint64_t dst = arg_x(c, 0), n = arg_x(c, 2);
+    memset((void *)(uintptr_t)dst, (int)(uint8_t)arg_x(c, 1), n);
+    ret_x(c, dst);
+}
+static void ov_memcmp(Cpu *c) {
+    int r = memcmp((const void *)(uintptr_t)arg_x(c, 0), (const void *)(uintptr_t)arg_x(c, 1), arg_x(c, 2));
+    ret_x(c, (uint64_t)(int64_t)r);
+}
+static void ov_memchr(Cpu *c) {
+    void *p = memchr((const void *)(uintptr_t)arg_x(c, 0), (int)(uint8_t)arg_x(c, 1), arg_x(c, 2));
+    ret_x(c, (uint64_t)(uintptr_t)p);
+}
+static void ov_strlen(Cpu *c) {
+    ret_x(c, (uint64_t)strlen((const char *)(uintptr_t)arg_x(c, 0)));
+}
+static void ov_strcmp(Cpu *c) {
+    int r = strcmp((const char *)(uintptr_t)arg_x(c, 0), (const char *)(uintptr_t)arg_x(c, 1));
+    ret_x(c, (uint64_t)(int64_t)r);
+}
+static void ov_strncmp(Cpu *c) {
+    int r = strncmp((const char *)(uintptr_t)arg_x(c, 0), (const char *)(uintptr_t)arg_x(c, 1), arg_x(c, 2));
+    ret_x(c, (uint64_t)(int64_t)r);
+}
+static void ov_strchr(Cpu *c) {
+    char *p = strchr((const char *)(uintptr_t)arg_x(c, 0), (int)(uint8_t)arg_x(c, 1));
+    ret_x(c, (uint64_t)(uintptr_t)p);
+}
+static void ov_strrchr(Cpu *c) {
+    char *p = strrchr((const char *)(uintptr_t)arg_x(c, 0), (int)(uint8_t)arg_x(c, 1));
+    ret_x(c, (uint64_t)(uintptr_t)p);
+}
+static void ov_strnlen(Cpu *c) {
+    const char *s = (const char *)(uintptr_t)arg_x(c, 0);
+    size_t max = (size_t)arg_x(c, 1);
+    if (!s || !max) { ret_x(c, 0); return; }
+    const char *z = (const char *)memchr(s, 0, max);
+    ret_x(c, (uint64_t)(z ? (size_t)(z - s) : max));
+}
+static void ov_strcpy(Cpu *c) {
+    uint64_t dst = arg_x(c, 0);
+    strcpy((char *)(uintptr_t)dst, (const char *)(uintptr_t)arg_x(c, 1));
+    ret_x(c, dst);
+}
+static void ov_strncpy(Cpu *c) {
+    uint64_t dst = arg_x(c, 0);
+    strncpy((char *)(uintptr_t)dst, (const char *)(uintptr_t)arg_x(c, 1), (size_t)arg_x(c, 2));
+    ret_x(c, dst);
+}
 HOST_OVERRIDE("memcpy", ov_memcpy);
+HOST_OVERRIDE("memmove", ov_memcpy);
+HOST_OVERRIDE("memset", ov_memset);
+HOST_OVERRIDE("memcmp", ov_memcmp);
+HOST_OVERRIDE("memchr", ov_memchr);
+HOST_OVERRIDE("strlen", ov_strlen);
+HOST_OVERRIDE("strnlen", ov_strnlen);
+HOST_OVERRIDE("strcmp", ov_strcmp);
+HOST_OVERRIDE("strncmp", ov_strncmp);
+HOST_OVERRIDE("strchr", ov_strchr);
+HOST_OVERRIDE("strrchr", ov_strrchr);
+HOST_OVERRIDE("strcpy", ov_strcpy);
+HOST_OVERRIDE("strncpy", ov_strncpy);
+
+// Native x86-64 hardware libm overrides (fast-leaf, zero hostfn_entry overhead) so UE5 / Switch 2
+// titles never run lifted ARM64 software polynomial loops for pow/sin/cos/exp/log/atan2/sqrt.
+#define OV_MATH_D1(fn) static void ov_m_##fn(Cpu *c) { ret_d(c, fn(arg_d(c, 0))); } HOST_OVERRIDE(#fn, ov_m_##fn)
+#define OV_MATH_D2(fn) static void ov_m_##fn(Cpu *c) { ret_d(c, fn(arg_d(c, 0), arg_d(c, 1))); } HOST_OVERRIDE(#fn, ov_m_##fn)
+#define OV_MATH_F1(fn) static void ov_m_##fn(Cpu *c) { ret_s(c, fn(arg_s(c, 0))); } HOST_OVERRIDE(#fn, ov_m_##fn)
+#define OV_MATH_F2(fn) static void ov_m_##fn(Cpu *c) { ret_s(c, fn(arg_s(c, 0), arg_s(c, 1))); } HOST_OVERRIDE(#fn, ov_m_##fn)
+OV_MATH_D1(sin);   OV_MATH_F1(sinf);
+OV_MATH_D1(cos);   OV_MATH_F1(cosf);
+OV_MATH_D1(tan);   OV_MATH_F1(tanf);
+OV_MATH_D1(asin);  OV_MATH_F1(asinf);
+OV_MATH_D1(acos);  OV_MATH_F1(acosf);
+OV_MATH_D1(atan);  OV_MATH_F1(atanf);
+OV_MATH_D2(atan2); OV_MATH_F2(atan2f);
+OV_MATH_D1(sinh);  OV_MATH_F1(sinhf);
+OV_MATH_D1(cosh);  OV_MATH_F1(coshf);
+OV_MATH_D1(tanh);  OV_MATH_F1(tanhf);
+OV_MATH_D1(exp);   OV_MATH_F1(expf);
+OV_MATH_D1(exp2);  OV_MATH_F1(exp2f);
+OV_MATH_D1(log);   OV_MATH_F1(logf);
+OV_MATH_D1(log2);  OV_MATH_F1(log2f);
+OV_MATH_D1(log10); OV_MATH_F1(log10f);
+OV_MATH_D2(pow);   OV_MATH_F2(powf);
+OV_MATH_D1(sqrt);  OV_MATH_F1(sqrtf);
+OV_MATH_D1(cbrt);  OV_MATH_F1(cbrtf);
+OV_MATH_D2(fmod);  OV_MATH_F2(fmodf);
+OV_MATH_D1(floor); OV_MATH_F1(floorf);
+OV_MATH_D1(ceil);  OV_MATH_F1(ceilf);
+OV_MATH_D1(trunc); OV_MATH_F1(truncf);
+OV_MATH_D1(round); OV_MATH_F1(roundf);
+OV_MATH_D1(rint);  OV_MATH_F1(rintf);
+OV_MATH_D1(fabs);  OV_MATH_F1(fabsf);
+static void ov_m_ldexp(Cpu *c)  { ret_d(c, ldexp(arg_d(c, 0), (int)(int32_t)arg_x(c, 0))); }
+static void ov_m_ldexpf(Cpu *c) { ret_s(c, ldexpf(arg_s(c, 0), (int)(int32_t)arg_x(c, 0))); }
+static void ov_m_fma(Cpu *c)    { ret_d(c, fma(arg_d(c, 0), arg_d(c, 1), arg_d(c, 2))); }
+static void ov_m_fmaf(Cpu *c)   { ret_s(c, fmaf(arg_s(c, 0), arg_s(c, 1), arg_s(c, 2))); }
+HOST_OVERRIDE("ldexp", ov_m_ldexp);
+HOST_OVERRIDE("ldexpf", ov_m_ldexpf);
+HOST_OVERRIDE("fma", ov_m_fma);
+HOST_OVERRIDE("fmaf", ov_m_fmaf);
 
 __attribute__((weak)) void nvn_submit_prepare(const uint64_t *handles, int n) { (void)handles, (void)n; }
 __attribute__((weak)) void nvn_submit_prepare_async(const uint64_t *handles, uint64_t *out, int n) {

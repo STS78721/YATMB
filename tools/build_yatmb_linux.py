@@ -812,6 +812,13 @@ def stage_sources_and_assets(appdir: Path, sysroot: Path, dl_dir: Path, work_dir
     data_dst = appdir / "tools" / "data"
     data_dst.mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "tools" / "data" / "expected-yoshi102.json", data_dst / "expected-yoshi102.json")
+    exp_meta = json.loads((ROOT / "tools" / "data" / "expected-yoshi102.json").read_text(encoding="utf-8"))
+    pgo_rel = exp_meta.get("pgo_profile")
+    if pgo_rel:
+        pgo_src = ROOT / "tools" / "data" / pgo_rel
+        if not pgo_src.is_file():
+            sys.exit(f"Missing required pgo_profile file: {pgo_src}")
+        shutil.copy2(pgo_src, data_dst / pgo_rel)
     warm_route = ROOT / "tools" / "data" / "yatmb_warm_route.txt"
     if warm_route.is_file():
         shutil.copy2(warm_route, data_dst / warm_route.name)
@@ -1070,6 +1077,7 @@ def verify_appdir(appdir: Path, ver: str, work_dir: Path) -> None:
         "llvm/sysroot/lib64/ld-linux-x86-64.so.2",
         "recomp/patches-yoshi102.txt",
         "tools/data/expected-yoshi102.json",
+        "tools/data/yatmb.afdo",
     ):
         if not (appdir / req).exists():
             sys.exit(f"Missing required staged file: {req}")

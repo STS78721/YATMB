@@ -86,6 +86,24 @@ static void hostfn_entry(Cpu *c);
 
 static uint64_t slot_addr(int i) { return RT_HOSTFN_BASE + 16ull * (uint64_t)i; }
 
+static int is_fast_leaf_libc(const char *name) {
+    static const char *const k_fast[] = {
+        "memcpy", "memmove", "memset", "memcmp", "memchr",
+        "strlen", "strnlen", "strcmp", "strncmp", "strchr", "strrchr", "strcpy", "strncpy",
+        "sin", "sinf", "cos", "cosf", "tan", "tanf",
+        "asin", "asinf", "acos", "acosf", "atan", "atanf", "atan2", "atan2f",
+        "sinh", "sinhf", "cosh", "coshf", "tanh", "tanhf",
+        "exp", "expf", "exp2", "exp2f", "log", "logf", "log2", "log2f", "log10", "log10f",
+        "pow", "powf", "sqrt", "sqrtf", "cbrt", "cbrtf", "fmod", "fmodf",
+        "floor", "floorf", "ceil", "ceilf", "trunc", "truncf", "round", "roundf",
+        "rint", "rintf", "fabs", "fabsf", "ldexp", "ldexpf", "fma", "fmaf",
+    };
+    for (size_t i = 0; i < sizeof k_fast / sizeof *k_fast; i++) {
+        if (!strcmp(name, k_fast[i])) return 1;
+    }
+    return 0;
+}
+
 uint64_t hostfn_register(const char *name, GuestFn fn) {
     if (sealed) rt_fatal("hostfn_register(%s) after hostfn_seal", name);
     if (!name || !fn) rt_fatal("hostfn_register: empty entry");
@@ -95,7 +113,10 @@ uint64_t hostfn_register(const char *name, GuestFn fn) {
     uint64_t a = slot_addr(nslots);
     if (a >= RT_RET_HOST) rt_fatal("hostfn_register: host-function window full");
     slots[nslots] = (Slot){.name = name, .fn = fn, .blocking = !strncmp(name, "_ZN2nn2fs", 9)};
-    rt_register_host(a, hostfn_entry);
+    // Pure leaf libc memory/string overrides dispatch directly when host-call tracing is off,
+    // avoiding per-call atomic counter contention and hostfn_tracked overhead on hot UE5 paths.
+    int direct = is_fast_leaf_libc(name) && !(rt_trace & RT_TRACE_HOSTCALL);
+    rt_register_host(a, direct ? fn : hostfn_entry);
     nslots++;
     return a;
 }

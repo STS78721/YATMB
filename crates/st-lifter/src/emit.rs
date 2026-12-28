@@ -216,6 +216,7 @@ struct ChunkEmitter<'a> {
     ctx: &'a ModuleEmitCtx<'a>,
     uses_patches: bool,
     uses_guards: bool,
+    uses_plt_ic: bool,
     stats: EmitStats,
     unsupported: HashMap<String, usize>,
 }
@@ -226,9 +227,70 @@ impl<'a> ChunkEmitter<'a> {
             ctx,
             uses_patches: false,
             uses_guards: false,
+            uses_plt_ic: false,
             stats: EmitStats::default(),
             unsupported: HashMap::new(),
         }
+    }
+
+    /// Match a canonical 4-instruction AArch64 ELF PLT stub:
+    ///   adrp x16, #page
+    ///   ldr  x17, [x16, #off]
+    ///   add  x16, x16, #off
+    ///   br   x17
+    /// Returns the resolved GOT slot address `page + off` when all 4 instructions match
+    /// and the function has no patches, guards, spans, or setjmp metadata.
+    fn match_plt_stub(&self, entry: u64, end: u64) -> Option<u64> {
+        if end != entry + 16 || self.ctx.sj_owners.contains(&entry) {
+            return None;
+        }
+        for off in [0u64, 4, 8, 12] {
+            let a = entry + off;
+            if self.ctx.patched.contains_key(&a) || self.ctx.guards.contains_key(&a) {
+                return None;
+            }
+        }
+        for (&s, &(_, se)) in self.ctx.spanned {
+            if se > entry && s < end {
+                return None;
+            }
+        }
+        let m = self.ctx.module;
+        let w0 = m.word(entry);
+        let w1 = m.word(entry + 4);
+        let w2 = m.word(entry + 8);
+        let w3 = m.word(entry + 12);
+        // adrp x16, #imm
+        if (w0 & 0x9f00_001f) != 0x9000_0010 {
+            return None;
+        }
+        // ldr x17, [x16, #uimm]
+        if (w1 & 0xffc0_03ff) != 0xf940_0211 {
+            return None;
+        }
+        // add x16, x16, #uimm (sh=0)
+        if (w2 & 0xffc0_03ff) != 0x9100_0210 {
+            return None;
+        }
+        // br x17
+        if w3 != 0xd61f_0220 {
+            return None;
+        }
+        let immlo = ((w0 >> 29) & 3) as i64;
+        let immhi = ((w0 >> 5) & 0x7_ffff) as i64;
+        let imm21 = (immhi << 2) | immlo;
+        let signed = if (imm21 & (1 << 20)) != 0 {
+            imm21 | !((1i64 << 21) - 1)
+        } else {
+            imm21
+        };
+        let page = (entry & !0xfffu64).wrapping_add((signed << 12) as u64);
+        let off1 = (((w1 >> 10) & 0xfff) as u64) << 3;
+        let off2 = ((w2 >> 10) & 0xfff) as u64;
+        if off1 != off2 {
+            return None;
+        }
+        Some(page.wrapping_add(off1))
     }
 
     fn replacements(&self, a: u64) -> Result<Vec<Insn>> {
@@ -445,6 +507,34 @@ impl<'a> ChunkEmitter<'a> {
         let module = self.ctx.module;
         let starts = self.ctx.starts;
         let nins = ((end - entry) >> 2) as usize;
+        if let Some(got_addr) = self.match_plt_stub(entry, end) {
+            self.uses_plt_ic = true;
+            self.stats.br_dispatch += 1;
+            self.stats.functions += 1;
+            self.stats.instructions += nins;
+            let out = vec![
+                format!("void {}(Cpu *c) {{", fname(entry)),
+                format!("    FN_ENTER({});", hx(entry)),
+                "    static uint64_t _plt_pc;".to_string(),
+                "    static GuestFn _plt_fn;".to_string(),
+                format!("    uint64_t x16 = {};", hx(got_addr)),
+                "    uint64_t x17 = LD64(x16);".to_string(),
+                "    c->x[16] = x16; c->x[17] = x17; c->pc = x17;".to_string(),
+                "    GuestFn _f = __atomic_load_n(&_plt_fn, __ATOMIC_ACQUIRE);".to_string(),
+                format!("    if (__builtin_expect(_f != NULL && __atomic_load_n(&_plt_pc, __ATOMIC_RELAXED) == x17, 1)) {MUSTTAIL} _f(c);"),
+                "    _f = rt_dispatch_lookup(x17);".to_string(),
+                "    if (__builtin_expect(_f != NULL, 1)) {".to_string(),
+                "        if (x17 && !__atomic_load_n(&_plt_fn, __ATOMIC_RELAXED)) {".to_string(),
+                "            __atomic_store_n(&_plt_pc, x17, __ATOMIC_RELAXED);".to_string(),
+                "            __atomic_store_n(&_plt_fn, _f, __ATOMIC_RELEASE);".to_string(),
+                "        }".to_string(),
+                format!("        {MUSTTAIL} _f(c);"),
+                "    }".to_string(),
+                format!("    {MUSTTAIL} rt_dispatch(c);"),
+                "}".to_string(),
+            ];
+            return Ok((out, HashSet::new()));
+        }
         let mut insns = Vec::with_capacity(nins);
         let mut a = entry;
         while a < end {
@@ -704,14 +794,6 @@ impl<'a> ChunkEmitter<'a> {
             self.stats.spans += 1;
         }
 
-        // Prefix sum of call/trap instructions for loop memory barriers.
-        let mut calls_ps = Vec::with_capacity(nins + 1);
-        calls_ps.push(0usize);
-        for ins in &insns {
-            let add = usize::from(matches!(ins, Insn::Bl(_) | Insn::Blr(_) | Insn::Trap(_)));
-            calls_ps.push(*calls_ps.last().unwrap() + add);
-        }
-
         let mut body: Vec<(Option<usize>, String)> = Vec::with_capacity(nins + 8);
         let mut open_span: Option<u64> = None;
 
@@ -933,8 +1015,7 @@ impl<'a> ChunkEmitter<'a> {
                     if self.ctx.spins.get(&a) == Some(t) && *t >= entry && *t < end {
                         j = format!("rt_spin_gate(c, {}); {j}", hx(*t));
                         self.stats.spin_gates += 1;
-                    } else if *t >= entry && *t <= a && calls_ps[i] == calls_ps[((t - entry) >> 2) as usize]
-                    {
+                    } else if *t >= entry && *t <= a {
                         j = format!("__asm__ volatile(\"\" ::: \"memory\"); {j}");
                         self.stats.loop_barriers += 1;
                     }
@@ -957,8 +1038,7 @@ impl<'a> ChunkEmitter<'a> {
                     if self.ctx.spins.get(&a) == Some(t) && *t >= entry && *t < end {
                         j = format!("rt_spin_gate(c, {}); {j}", hx(*t));
                         self.stats.spin_gates += 1;
-                    } else if *t >= entry && *t <= a && calls_ps[i] == calls_ps[((t - entry) >> 2) as usize]
-                    {
+                    } else if *t >= entry && *t <= a {
                         j = format!("__asm__ volatile(\"\" ::: \"memory\"); {j}");
                         self.stats.loop_barriers += 1;
                     }
@@ -1100,6 +1180,7 @@ impl<'a> ChunkEmitter<'a> {
         let mut all_refs: BTreeSet<u64> = BTreeSet::new();
         self.uses_patches = false;
         self.uses_guards = false;
+        self.uses_plt_ic = false;
 
         for &(entry, end) in fns {
             let (lines, refs) = self.emit_function(entry, end)?;
@@ -1118,6 +1199,9 @@ impl<'a> ChunkEmitter<'a> {
         }
         if self.uses_guards {
             out.push_str("int rt_guard_ptr(uint64_t p);\nint rt_guard_vcall(uint64_t obj);\n");
+        }
+        if self.uses_plt_ic {
+            out.push_str("GuestFn rt_dispatch_lookup(uint64_t);\n");
         }
         out.push('\n');
         for (idx, b) in bodies.iter().enumerate() {

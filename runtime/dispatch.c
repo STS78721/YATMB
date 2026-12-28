@@ -38,6 +38,7 @@ static bool g_ready;
 static uint64_t g_table_bytes, g_functions;
 
 static struct { uint64_t addr; GuestFn fn; } g_host[HOST_CAP];
+static GuestFn g_host_fast[4096];   // O(1) direct index for RT_HOSTFN_BASE + 16*i
 static uint64_t g_nhost;
 
 void rt_fatal(const char *fmt, ...) {
@@ -89,6 +90,10 @@ void rt_register_host(uint64_t addr, GuestFn fn) {
     if (g_host[h].addr) rt_fatal("rt_register_host: %#llx registered twice", (unsigned long long)addr);
     g_host[h].addr = addr;
     g_host[h].fn = fn;
+    if (addr >= RT_HOSTFN_BASE && addr < RT_RET_HOST) {
+        uint64_t off = addr - RT_HOSTFN_BASE;
+        if ((off & 15) == 0 && (off >> 4) < 4096) g_host_fast[off >> 4] = fn;
+    }
     g_nhost++;
 }
 
@@ -189,6 +194,13 @@ __attribute__((noinline, noreturn, cold)) static void dispatch_fail(Cpu *c) {
 
 // Host functions, and the fatal error. A separate tail call keeps the fast path below free of a stack frame.
 __attribute__((noinline)) static void dispatch_slow(Cpu *c) {
+    if (__builtin_expect(g_ready, 1)) {
+        uint64_t off = c->pc - RT_HOSTFN_BASE;
+        if (__builtin_expect((off & 15) == 0 && (off >> 4) < 4096, 1)) {
+            GuestFn fast = g_host_fast[off >> 4];
+            if (__builtin_expect(fast != NULL, 1)) __attribute__((musttail)) return fast(c);
+        }
+    }
     GuestFn f = g_ready ? host_lookup(c->pc) : NULL;
     if (!f) rt_sj_resume(c);
     if (!f) dispatch_fail(c);

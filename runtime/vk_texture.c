@@ -882,14 +882,30 @@ static int upload_all_zero(Tex *e, int first_ch) {
     }
     uint64_t t0 = kern_now_ns();
     const uint8_t *p = t->mem;
-    // Quick 4-point non-zero probe (also acts as a zero-cost sanity check on virgin write-watch pages).
+    // Quick spot probe (also acts as a zero-cost sanity check on virgin write-watch pages).
+    // For non-virgin textures, probe 64 evenly-spaced qwords first and skip full CPU page-fault
+    // scanning above 64 MiB so partially-filled 256 MiB 3D atlases never stall for 100+ ms (YATMB #60).
     if (total >= 32) {
-        uint64_t s0, s1, s2, s3;
-        memcpy(&s0, p, 8);
-        memcpy(&s1, p + ((total / 3) & ~7ull), 8);
-        memcpy(&s2, p + (((total * 2) / 3) & ~7ull), 8);
-        memcpy(&s3, p + total - 8, 8);
-        if (s0 | s1 | s2 | s3) return 0;
+        if (virgin) {
+            uint64_t s0, s1, s2, s3;
+            memcpy(&s0, p, 8);
+            memcpy(&s1, p + ((total / 3) & ~7ull), 8);
+            memcpy(&s2, p + (((total * 2) / 3) & ~7ull), 8);
+            memcpy(&s3, p + total - 8, 8);
+            if (s0 | s1 | s2 | s3) return 0;
+        } else {
+            if (total > (64ull << 20)) return 0;
+            uint64_t step = (total - 8) / 63;
+            if (step < 8) step = 8;
+            for (uint64_t off = 0; off + 8 <= total; off += step) {
+                uint64_t w;
+                memcpy(&w, p + (off & ~7ull), 8);
+                if (w) return 0;
+            }
+            uint64_t tail;
+            memcpy(&tail, p + total - 8, 8);
+            if (tail) return 0;
+        }
     }
     if (!virgin) {
         for (uint64_t at = 0; at < total; at += 65536) {
@@ -1145,7 +1161,10 @@ static void upload(Tex *e, int first_ch) {
         uint64_t vu = 0, vb = 0;
         int ve = 0;
         int high = vk_mem_vram(&vu, &vb, &ve) && vb && vu > vb / 20 * 17;
-        vk_upload_flush(up_sz > (64ull << 20) || high ? 1 : 0);
+        // Only stall synchronously on the GPU fence when VRAM pressure is genuinely high (>85%);
+        // async flush (wait=0) submits the batch immediately in queue order without freezing replay
+        // on large 128-256 MiB 3D atlases (YATMB #60).
+        vk_upload_flush(high ? 1 : 0);
         vk_mem_collect();
         batch_up_bytes = 0;
     }
@@ -2016,9 +2035,10 @@ static int image_texels(Tex *e, const Region *g, const NVNcopyRegion *r, uint8_t
     }
     size_t texels = (size_t)w * h, ib = agpu ? 0 : astc ? 4 : rgb ? (size_t)g->bpb / 3 * 4 : 0;
     size_t slice = ib ? texels * ib : g->wb * g->hb;   // agpu: the raw blocks, decoded by vk_astc_record
+    VkCommandBuffer cb = write ? vk_upload_begin() : VK_NULL_HANDLE;
     VkBuffer sb;
-    VmaAllocation sa;
-    uint8_t *stg = write ? vk_staging_upload(slice * (size_t)g->nz, &sb, &sa)
+    VmaAllocation sa = NULL;
+    uint8_t *stg = write ? vk_staging_upload(slice * (size_t)g->nz, &sb, NULL)
                          : vk_staging(slice * (size_t)g->nz, &sb, &sa);
     VkBufferImageCopy *rg = calloc((size_t)g->nz, sizeof *rg);
     for (int z = 0; z < g->nz; z++) {
@@ -2045,9 +2065,8 @@ static int image_texels(Tex *e, const Region *g, const NVNcopyRegion *r, uint8_t
                                     .imageOffset = {r->xoffset, r->yoffset, g->is3d ? r->zoffset + z : 0},
                                     .imageExtent = {w, h, 1}};
     }
-    VkCommandBuffer cb = vk_upload_begin();
+    if (!write) cb = vk_upload_begin();
     if (write) {
-        vmaFlushAllocation(c->vma, sa, 0, VK_WHOLE_SIZE);
         barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         int done = 0;
         // A BC3 image takes whole 4x4 blocks, or a part that ends on the mip's edge; a region of a 5x5 or 6x6 footprint
@@ -2077,8 +2096,8 @@ static int image_texels(Tex *e, const Region *g, const NVNcopyRegion *r, uint8_t
                 VK_ACCESS_2_HOST_READ_BIT);
     }
     vk_upload_end();
-    vk_upload_flush(1);
     if (!write) {
+        vk_upload_flush(1);
         vmaInvalidateAllocation(c->vma, sa, 0, VK_WHOLE_SIZE);
         for (int z = 0; z < g->nz; z++) {
             const uint8_t *s = stg + slice * (size_t)z;
@@ -2088,9 +2107,9 @@ static int image_texels(Tex *e, const Region *g, const NVNcopyRegion *r, uint8_t
                 else memcpy(m + y * g->row, s + y * g->wb, g->wb);
             }
         }
+        vmaDestroyBuffer(c->vma, sb, sa);
     }
     free(rg);
-    vmaDestroyBuffer(c->vma, sb, sa);
     return 1;
 }
 

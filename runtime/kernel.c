@@ -345,7 +345,8 @@ static int g_ap = -1, g_ap_int;   // g_ap_int: interrupt owners (TOTK_ASYNC_PREE
 static int g_ap_has_avx;          // runtime CPUID+OSXSAVE check: save YMM0-15 only when CPU+OS support AVX
 static int g_ap_log;              // redirects logged so far (AP_LOG_N)
 #define AP_LOG_N 40
-static uintptr_t g_gen_lo, g_gen_hi;   // host code of the lifted modules: first and last function start
+static uintptr_t g_gen_lo, g_gen_hi;     // host code of the lifted modules (region 1: before host runtime)
+static uintptr_t g_gen_lo2, g_gen_hi2;   // host code of ThinLTO hot chunks (region 2: after host runtime)
 static uint64_t g_ap_sent, g_ap_taken, g_ap_host, g_ap_pc, g_ap_deferred, g_ap_fail, g_ap_spin_ok;
 void kern_ap_stub(void);
 void kern_ap_stub_avx(void);
@@ -379,7 +380,10 @@ static void ap_init(void) {
             if (host[i] < hlo) hlo = host[i];
             if (host[i] > hhi) hhi = host[i];
         }
-        // Ignore -Wl,--wrap=f_* host wrappers embedded in m[i].fns[] when computing the lifted code range.
+        // Ignore -Wl,--wrap=f_* host wrappers embedded in m[i].fns[] when computing lifted code ranges.
+        // With ThinLTO hot chunks, lld-link may place ThinLTO codegen after lib*rt.a, producing two
+        // disjoint lifted regions (before and after host[]) — track both so async preemption works
+        // inside hot ThinLTO chunks as well as standard chunks.
         uintptr_t lo_b = UINTPTR_MAX, hi_b = 0, lo_a = UINTPTR_MAX, hi_a = 0;
         uint64_t cnt_b = 0, cnt_a = 0;
         for (int i = 0; i < n; i++)
@@ -396,25 +400,37 @@ static void ap_init(void) {
                     cnt_a++;
                 }
             }
-        uintptr_t lo = cnt_b >= cnt_a ? lo_b : lo_a;
-        uintptr_t hi = cnt_b >= cnt_a ? hi_b : hi_a;
-        int bad = !n || lo >= hi || (cnt_b + cnt_a == 0);
-        for (unsigned i = 0; i < sizeof host / sizeof *host; i++) bad |= host[i] >= lo && host[i] <= hi;
+        // Only treat a region as genuine lifted code (not stray -Wl,--wrap host wrappers) if it holds >= 64 functions.
+        int has_b = cnt_b >= 64 && lo_b < hi_b;
+        int has_a = cnt_a >= 64 && lo_a < hi_a;
+        int bad = !n || (!has_b && !has_a);
+        for (unsigned i = 0; i < sizeof host / sizeof *host; i++) {
+            if (has_b && host[i] >= lo_b && host[i] <= hi_b) bad = 1;
+            if (has_a && host[i] >= lo_a && host[i] <= hi_a) bad = 1;
+        }
         if (bad) {
-            rt_log("kernel: asynchronous preemption off: the lifted code range %#llx-%#llx holds host code",
-                   (unsigned long long)lo, (unsigned long long)hi);
+            rt_log("kernel: asynchronous preemption off: the lifted code range holds host code");
             g_ap = 0;
             g_ap_int = 0;
         } else {
-            g_gen_lo = lo;
-            g_gen_hi = hi;
+            if (has_b && has_a) {
+                g_gen_lo = lo_b; g_gen_hi = hi_b;
+                g_gen_lo2 = lo_a; g_gen_hi2 = hi_a;
+            } else if (has_b) {
+                g_gen_lo = lo_b; g_gen_hi = hi_b;
+                g_gen_lo2 = 0; g_gen_hi2 = 0;
+            } else {
+                g_gen_lo = lo_a; g_gen_hi = hi_a;
+                g_gen_lo2 = 0; g_gen_hi2 = 0;
+            }
             kern_host_track = 1;
         }
     }
     rt_log("kernel: asynchronous preemption of virtual cores %s, priority inheritance and preemption disable %s; lifted "
-           "code exe+%#llx-exe+%#llx", g_ap_int ? "on" : "off", g_ap ? "on (TOTK_ASYNC_PREEMPT=0 turns all off)" : "off",
+           "code exe+%#llx-exe+%#llx%s", g_ap_int ? "on" : "off", g_ap ? "on (TOTK_ASYNC_PREEMPT=0 turns all off)" : "off",
            (unsigned long long)(g_gen_lo ? g_gen_lo - plat_exe_base() : 0),
-           (unsigned long long)(g_gen_hi ? g_gen_hi - plat_exe_base() : 0));
+           (unsigned long long)(g_gen_hi ? g_gen_hi - plat_exe_base() : 0),
+           g_gen_lo2 ? " (+ThinLTO hot region)" : "");
 }
 
 // Horizon's priority inheritance: o counts at the priority of the best thread blocked on a guest mutex it owns (the
@@ -796,7 +812,9 @@ static int ap_try(RtThread *w) {
     }
     int r = AP_RETRY;
     uint64_t to = 0;
-    if (rip < g_gen_lo || rip > g_gen_hi)
+    int in_gen = (rip >= g_gen_lo && rip <= g_gen_hi) ||
+                 (g_gen_lo2 && rip >= g_gen_lo2 && rip <= g_gen_hi2);
+    if (!in_gen)
         g_ap_pc++;
     else if (__atomic_load_n(&o->host_depth, __ATOMIC_RELAXED) > 0)
         g_ap_host++;

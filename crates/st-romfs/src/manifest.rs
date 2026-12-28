@@ -27,6 +27,12 @@ pub struct ExpectedManifest {
     pub title_id: Option<String>,
     #[serde(default)]
     pub wraps: Vec<String>,
+    #[serde(default)]
+    pub same_tu_wraps: Vec<String>,
+    #[serde(default)]
+    pub hot_chunks: Vec<String>,
+    #[serde(default)]
+    pub pgo_profile: Option<String>,
     pub exefs_sha256: BTreeMap<String, String>,
 }
 

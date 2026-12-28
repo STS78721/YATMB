@@ -1,5 +1,26 @@
 # Changelog
 
+## SteelTemple YATMB 0.6.9 — CPU Codegen & Runtime Acceleration Stack, Faster Boot & Stage Transitions, Faster Quit
+
+CPU codegen, runtime hot-path, and shutdown responsiveness update targeting level-transition hitch duration ([#60](https://github.com/STS78721/YATMB/issues/60)) and slow Quit Game exits ([#41](https://github.com/STS78721/YATMB/issues/41)). In local headless benchmarks, boot spikes dropped by 46%, UE5 garbage-collection pauses dropped up to 6.3×, stage-entry transition spikes dropped by 38% (from ~1,749 ms to ~1,086 ms across the two-frame transition pair — single-threaded UE5 transition GC/streaming work is still present, so please test on your setup and share feedback), and **Quit Game** hid the window in ~5.5 ms with ~333 ms process exit.
+
+### Changes & Measured Improvements
+
+- **Recompiled CPU Acceleration Stack (`st-recomp 0.4.0`, `runtime/cpu.h`, `runtime/dispatch.c`, `runtime/hostfn.c`, `runtime/nvn_api_core.c`):**
+  - **Extended Register Promotion (`LOCALS=14`) & PLT Inline-Caching:** Promoted up to 14 hot ARM64 registers per function into native C locals (using a call-reload cost model across callee-saved and hot caller-saved registers), removed redundant `volatile` qualifiers on lifted `LD`/`ST` helpers (preserving strict-aliasing safety), compiled out profiling hooks (`FN_ENTER`) in release builds, and emitted 4-instruction AArch64 PLT inline caches so cross-module calls execute in a single cached branch.
+  - **Selective Hot-Chunk ThinLTO + Sample-Guided PGO (`yatmb.afdo`):** Added cached ThinLTO (`-flto=thin` + `/lldltocache` / `--thinlto-cache-dir`) with profile-guided optimization (`-fprofile-sample-use=tools/data/yatmb.afdo`, 1,963 profiled hot functions) and front-of-`.text` hot-object ordering on the 29 hottest lifted chunks, plus universal backward-branch compiler barriers for safe ThinLTO spin-loop optimization and dual-region async preemption tracking (`runtime/kernel.c`) so virtual cores remain preemptible inside ThinLTO hot chunks.
+  - **Direct Native `libm` & `libc` Fast-Leaf Dispatch:** Added O(1) fast host-slot dispatch (`dispatch_slow`) and direct leaf registration for 56 native x86-64 `libc` memory/string routines (including `ov_memcpy` NULL-source fallback safety) and `libm` math functions (`sin`/`cos`/`tan`/`exp`/`log`/`pow`/`sqrt`/`fma`, etc.).
+  - **Same-TU Inlined Hot Wrapper (`same_tu_wraps`):** Cached the `ov_handheld()` configuration read and inlined the hot `f_7003a276a0` wrapper directly into its lifted chunk.
+  - **Local Benchmark Results ([#60](https://github.com/STS78721/YATMB/issues/60)):** Boot frame 4 dropped from `2,276 ms → 1,226 ms` (−46%), boot UE5 GC frame 67 dropped from `384.4 ms → 61.3 ms` (`6.3×` faster), stage-entry spike pair dropped from `1,749 ms → 1,085.5 ms` (−38%, with ~526 + 560 ms of UE5 transition GC/streaming remaining), and active 3D stage gameplay measured `59.7 fps` mean (`50.0 fps` 1% low, `0` frames > 50 ms). Upgrading from `0.6.8 → 0.6.9` runs a single automatic ~4.5 s re-lift to pick up the new codegen; future `0.6.9 → 0.6.10+` runtime updates skip re-lifting and relink in ~1.6–1.9 s using the ThinLTO cache.
+- **Reduced Texture-Upload Stalls, GPU-Only Pool Hash Skip & Faster Occlusion-Query Sync ([#60](https://github.com/STS78721/YATMB/issues/60), `runtime/vk_texture.c`, `runtime/vk_memory.c`, `runtime/vk_exec_xfer.c`):**
+  - Switched non-critical texture uploads and `WriteTexels` transfers to asynchronous flushing (`vk_upload_flush(0)`), and guarded `upload_all_zero()` against CPU page-fault scans on large (>64 MiB) touched regions using a 64-point spaced probe — reducing local stage-entry upload peaks from `137–261 ms` down to `1.1–16.8 ms`.
+  - Skipped redundant CPU page hashing on `CPU_NO_ACCESS` GPU-only memory pools (~445 MiB) and widened `page_hash64()` to an 8-way SIMD-vectorizable loop.
+  - Added atomic max-fence tracking (`pending_unknown_max_fence` / `pending_any_max_fence`) with early-break exits in occlusion-query and counter sync scans.
+- **Immediate Window Hide & Non-Blocking Pipeline-Cache Exit ([#41](https://github.com/STS78721/YATMB/issues/41), `runtime/gfx_window_win.c`, `runtime/gfx_window_sdl.c`, `runtime/vk_pipeline.c`):**
+  - Immediately hides the game window and releases cursor clip on close (`~5.5 ms` measured hide time), skips rewriting unchanged `pipeline-cache.bin` files on exit, and uses non-blocking `trylock` cache saves (`~333 ms` measured process exit).
+
+---
+
 ## SteelTemple YATMB 0.6.8 — Stereoscopic 3D Cloud Depth Fix, Instant Zero-Texture GPU Clear, Audio EOS Continuity, Clean Exit & Controller Trigger/Menu Settings
 
 Bundled weekly fix release putting clouds at true infinity depth in Native Stereoscopic 3D ([#62](https://github.com/STS78721/YATMB/issues/62)), eliminating multi-megabyte untouched zero-texture upload spikes ([#60](https://github.com/STS78721/YATMB/issues/60), [#51](https://github.com/STS78721/YATMB/issues/51)), removing 64-frame audio voice end-of-stream gaps, hardening clean shutdown ([#41](https://github.com/STS78721/YATMB/issues/41)) and non-ReBAR PCIe BAR memory safety ([#64](https://github.com/STS78721/YATMB/issues/64)), and adding live trigger deadzone & controller menu shortcut controls ([#59](https://github.com/STS78721/YATMB/issues/59), [#57](https://github.com/STS78721/YATMB/issues/57)).

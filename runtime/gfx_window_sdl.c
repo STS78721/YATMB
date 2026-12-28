@@ -157,7 +157,10 @@ static void handle(const SDL_Event *e) {
         if (g_win) apply_settings();
         return;
     }
-    if (e->type == g_ev_base + EV_CLOSE) gfx_window_closed();
+    if (e->type == g_ev_base + EV_CLOSE) {
+        if (g_win) SDL_HideWindow(g_win);
+        gfx_window_closed();
+    }
     if (!g_win) return;
     input_sdl_event(e);
     menu_sdl_event(e);
@@ -189,6 +192,7 @@ static void handle(const SDL_Event *e) {
         break;
     case SDL_EVENT_QUIT:
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+        if (g_win) SDL_HideWindow(g_win);
         gfx_window_closed();
         break;
     }

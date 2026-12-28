@@ -126,6 +126,8 @@ static void counter_cb(void *arg) {
 #define PENDING 256
 static struct { uint64_t addr, fence; int unknown; } pending[PENDING];
 static unsigned pending_head;
+static uint64_t pending_any_max_fence;
+static uint64_t pending_unknown_max_fence;
 
 // ---- occlusion counts (samples passed)
 //
@@ -235,13 +237,17 @@ void vk_exec_xfer_shutdown(void) {
 // (Lakitu) or keep lights lit from a provisional seed.
 void vk_exec_oq_sync_range(uint64_t addr, uint64_t size) {
     if (!size || !addr) return;
-    uint64_t lo = addr, hi = addr + size, need = 0;
     uint64_t done = vk_sync_fence_done();
+    if (__atomic_load_n(&pending_unknown_max_fence, __ATOMIC_ACQUIRE) <= done) return;
+    uint64_t lo = addr, hi = addr + size, need = 0;
+    unsigned head = __atomic_load_n(&pending_head, __ATOMIC_ACQUIRE);
     for (unsigned k = 1; k <= PENDING; k++) {
-        unsigned i = (pending_head - k) % PENDING;
-        if (!pending[i].unknown || !pending[i].addr || pending[i].fence <= done) continue;
+        unsigned i = (head - k) % PENDING;
+        uint64_t pf = pending[i].fence;
+        if (pf <= done) break;
+        if (!pending[i].unknown || !pending[i].addr) continue;
         uint64_t a = pending[i].addr, b = a + sizeof(uint64_t) * 2;  // NVNcounterData {counter, timestamp}
-        if (a < hi && b > lo && pending[i].fence > need) need = pending[i].fence;
+        if (a < hi && b > lo && pf > need) need = pf;
     }
     if (need) {
         static int logged;
@@ -364,7 +370,13 @@ static void report_counter(VkExec *ex, const p_report_counter *p) {
         *a = (CounterWrite){p->addr, ex->submitted_ticks};
         vk_completion_add(ex->fence, counter_cb, a);
     }
-    pending[pending_head++ % PENDING] = (typeof(pending[0])){p->addr, ex->fence, samples};
+    unsigned idx = pending_head % PENDING;
+    pending[idx] = (typeof(pending[0])){p->addr, ex->fence, samples};
+    __atomic_store_n(&pending_head, pending_head + 1, __ATOMIC_RELEASE);
+    if (ex->fence > __atomic_load_n(&pending_any_max_fence, __ATOMIC_RELAXED))
+        __atomic_store_n(&pending_any_max_fence, ex->fence, __ATOMIC_RELEASE);
+    if (samples && ex->fence > __atomic_load_n(&pending_unknown_max_fence, __ATOMIC_RELAXED))
+        __atomic_store_n(&pending_unknown_max_fence, ex->fence, __ATOMIC_RELEASE);
 }
 
 // ---- conditional rendering
@@ -372,9 +384,13 @@ static void report_counter(VkExec *ex, const p_report_counter *p) {
 // 1: *v read, 0: not readable, 2: a samples-passed report not done yet (unknown)
 static int counter_word(uint64_t addr, uint64_t *v) {
     uint64_t done = vk_sync_fence_done();
-    for (unsigned k = 1; k <= PENDING; k++) {   // newest first: the last report to addr decides
-        unsigned i = (pending_head - k) % PENDING;
-        if (pending[i].addr == addr && pending[i].fence > done) return *v = 0, pending[i].unknown ? 2 : 1;
+    if (__atomic_load_n(&pending_any_max_fence, __ATOMIC_ACQUIRE) > done) {
+        unsigned head = __atomic_load_n(&pending_head, __ATOMIC_ACQUIRE);
+        for (unsigned k = 1; k <= PENDING; k++) {   // newest first: the last report to addr decides
+            unsigned i = (head - k) % PENDING;
+            if (pending[i].fence <= done) break;
+            if (pending[i].addr == addr) return *v = 0, pending[i].unknown ? 2 : 1;
+        }
     }
     VkMemSpan m;
     if (nvn_gpu_only(addr) || !vk_mem_resolve(addr, sizeof *v, &m)) return 0;

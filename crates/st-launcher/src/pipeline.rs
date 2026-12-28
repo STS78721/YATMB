@@ -1583,6 +1583,42 @@ pub fn spawn_relink_pipeline(
     spawn_setup_pipeline(manifest, root.clone(), bundle_dir, root, prog);
 }
 
+fn hash_expected_json_for_lift(h: &mut Sha256, bytes: &[u8]) {
+    // Hash only fields that affect lifted ARM64->C codegen (`title_id`, `short_name`,
+    // and `exefs_sha256`). Ignore `port_version`, `display_version`, `_comment`, and linker-only
+    // `wraps` (`-Wl,--wrap,...` does not alter lifted C files) so runtime/hook point updates
+    // keep `.st-lift-stamp` valid and relink in ~2 seconds (YATMB #41).
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes)
+        && let Some(obj) = val.as_object()
+    {
+        h.update(b"json-canonical-v2\n");
+        for key in ["short_name", "title_id"] {
+            if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                h.update(key.as_bytes());
+                h.update(b"=");
+                h.update(s.as_bytes());
+                h.update(b"\n");
+            }
+        }
+        if let Some(hashes) = obj.get("exefs_sha256").and_then(|v| v.as_object()) {
+            h.update(b"exefs_sha256:\n");
+            let mut pairs: Vec<(&str, &str)> = hashes
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.as_str(), s)))
+                .collect();
+            pairs.sort_unstable();
+            for (k, v) in pairs {
+                h.update(k.as_bytes());
+                h.update(b"=");
+                h.update(v.as_bytes());
+                h.update(b"\n");
+            }
+        }
+        return;
+    }
+    h.update(bytes);
+}
+
 fn compute_lift_stamp(
     modules: &[String],
     expected_json: &Path,
@@ -1591,11 +1627,11 @@ fn compute_lift_stamp(
     st_recomp: &Path,
 ) -> String {
     let mut h = Sha256::new();
-    h.update(b"st-lift-stamp-v1\n");
+    h.update(b"st-lift-stamp-v2\n");
     h.update(modules.join(",").as_bytes());
     h.update(b"\n");
     if let Ok(bytes) = fs::read(expected_json) {
-        h.update(&bytes);
+        hash_expected_json_for_lift(&mut h, &bytes);
     }
     h.update(b"\n");
     if let Some(p) = patches
@@ -2157,5 +2193,55 @@ pub fn open_folder_native(path: &Path) {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hash_str(s: &str) -> String {
+        let mut h = Sha256::new();
+        hash_expected_json_for_lift(&mut h, s.as_bytes());
+        hex::encode(h.finalize())
+    }
+
+    #[test]
+    fn lift_stamp_ignores_port_version_bumps() {
+        let v1 = r#"{
+            "_comment": "old comment",
+            "short_name": "yatmb",
+            "port_version": "0.6.8",
+            "display_version": "1.0.2",
+            "title_id": "0400245021D2C000",
+            "wraps": ["f_1", "f_2"],
+            "exefs_sha256": {"main": "aaa", "sdk": "bbb"}
+        }"#;
+        let v2 = r#"{
+            "_comment": "new comment",
+            "short_name": "yatmb",
+            "port_version": "0.6.9",
+            "display_version": "1.0.2",
+            "title_id": "0400245021D2C000",
+            "wraps": ["f_1", "f_2"],
+            "exefs_sha256": {"sdk": "bbb", "main": "aaa"}
+        }"#;
+        let v3_exefs = r#"{
+            "short_name": "yatmb",
+            "port_version": "0.6.9",
+            "title_id": "0400245021D2C000",
+            "wraps": ["f_1", "f_2", "f_3"],
+            "exefs_sha256": {"main": "aaa", "sdk": "ccc"}
+        }"#;
+        let v2_more_wraps = r#"{
+            "short_name": "yatmb",
+            "port_version": "0.6.9",
+            "title_id": "0400245021D2C000",
+            "wraps": ["f_1", "f_2", "f_3"],
+            "exefs_sha256": {"main": "aaa", "sdk": "bbb"}
+        }"#;
+        assert_eq!(hash_str(v1), hash_str(v2));
+        assert_eq!(hash_str(v1), hash_str(v2_more_wraps));
+        assert_ne!(hash_str(v1), hash_str(v3_exefs));
     }
 }

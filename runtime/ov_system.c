@@ -43,11 +43,18 @@ static const char *caller(Cpu *c, char *buf, int n) { return ldr_describe(c->x[3
 
 // ==== nn::oe (services.c)
 // TOTK_OPERATION_MODE: 1 handheld (OperationMode 0, PerformanceMode Normal 0), 0 docked (1, Boost 1).
+// Cached by cfg_version() so hot HID/OE polling never locks UCRT's global getenv() mutex.
 int ov_handheld(void) {
+    static volatile uint32_t hh_ver;
+    static volatile int32_t hh_val;
+    uint32_t v = cfg_version() + 1u;
+    if (__builtin_expect(__atomic_load_n(&hh_ver, __ATOMIC_ACQUIRE) == v, 1))
+        return __atomic_load_n(&hh_val, __ATOMIC_RELAXED);
     const char *e = cfg_value("TOTK_OPERATION_MODE");
-    if (!e || !strcmp(e, "docked")) return 0;
-    if (!strcmp(e, "handheld")) return 1;
-    return 0;
+    int res = (e && !strcmp(e, "handheld")) ? 1 : 0;
+    __atomic_store_n(&hh_val, res, __ATOMIC_RELAXED);
+    __atomic_store_n(&hh_ver, v, __ATOMIC_RELEASE);
+    return res;
 }
 
 // The Switch language for a BCP 47 tag; en-US for a language the game does not ship.
@@ -2196,6 +2203,79 @@ extern void __real_f_7000d31b20(Cpu *c) __attribute__((weak));
 extern void __real_f_7000cdc2f0(Cpu *c) __attribute__((weak));
 extern void __real_f_70005e10a0(Cpu *c) __attribute__((weak));
 extern void __real_f_70003f2d70(Cpu *c) __attribute__((weak));
+
+// YATMB O(N^2) UTF-16 string-table interner (f_7003a276a0):
+// Guest code linearly scans std::vector<std::u16string*> recomputing strlen16 on every element,
+// causing ~180-790 ms CPU spikes during boot & stage entry (YATMB #60). Wired via `same_tu_wraps`
+// in expected-yoshi102.json so all 119 same-TU callers inside main_0391.c hit this verified
+// read-through cache, checking live guest memory before returning any index and delegating
+// misses/appends to the original guest function so allocations remain bit-exact.
+static inline int yatmb_u16str_eq(uint64_t elem, const uint16_t *needle, size_t len) {
+    if (!elem) return 0;
+    uint8_t b0 = *(const uint8_t *)(uintptr_t)elem;
+    size_t slen;
+    const uint16_t *sdata;
+    if ((b0 & 1u) == 0) {
+        slen = (size_t)(b0 >> 1);
+        sdata = (const uint16_t *)(uintptr_t)(elem + 2);
+    } else {
+        slen = (size_t)*(const uint64_t *)(uintptr_t)(elem + 8);
+        sdata = (const uint16_t *)(uintptr_t)*(const uint64_t *)(uintptr_t)(elem + 16);
+    }
+    return slen == len && (len == 0 || memcmp(sdata, needle, len * 2) == 0);
+}
+
+void __st_wrap_f_7003a276a0(Cpu *c, GuestFn real_fn) {
+    uint64_t vec = c->x[0], s_addr = c->x[1];
+    if (!s_addr) {
+        c->x[0] = 0;
+        return;
+    }
+    uint64_t begin = *(const uint64_t *)(uintptr_t)vec;
+    uint64_t end = *(const uint64_t *)(uintptr_t)(vec + 8);
+    int64_t diff = (int64_t)(end - begin);
+    const uint16_t *needle = (const uint16_t *)(uintptr_t)s_addr;
+    size_t len = 0;
+    uint64_t h = 0xcbf29ce484222325ull ^ vec;
+    for (;;) {
+        uint16_t ch = needle[len];
+        if (!ch) break;
+        h ^= ch;
+        h *= 0x100000001b3ull;
+        len++;
+    }
+    enum { STR_CACHE_SZ = 16384 };
+    typedef struct { uint64_t vec, hash; uint32_t idx, valid; } StrCacheEnt;
+    static __thread StrCacheEnt cache[STR_CACHE_SZ];
+    StrCacheEnt *slot = &cache[h & (STR_CACHE_SZ - 1)];
+
+    if (diff > 0) {
+        uint64_t count = (uint64_t)(diff >> 3);
+        const uint64_t *elems = (const uint64_t *)(uintptr_t)begin;
+        if (slot->valid && slot->vec == vec && slot->hash == h && slot->idx < count &&
+            yatmb_u16str_eq(elems[slot->idx], needle, len)) {
+            c->x[0] = slot->idx;
+            return;
+        }
+        for (uint64_t i = 0; i < count; i++) {
+            if (yatmb_u16str_eq(elems[i], needle, len)) {
+                slot->vec = vec;
+                slot->hash = h;
+                slot->idx = (uint32_t)i;
+                slot->valid = 1;
+                c->x[0] = (uint32_t)i;
+                return;
+            }
+        }
+    }
+    if (real_fn) {
+        real_fn(c);
+    }
+    slot->vec = vec;
+    slot->hash = h;
+    slot->idx = (uint32_t)c->x[0];
+    slot->valid = 1;
+}
 
 void __wrap_f_70005e10a0(Cpu *c) {
     if (__real_f_70005e10a0) {

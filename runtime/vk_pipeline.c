@@ -107,6 +107,7 @@ static struct {
     char cache_path[PLAT_PATH_MAX * 2];
     int skip_cache_save;               // skip vkGetPipelineCacheData (Intel driver safety or PIPELINE_CACHE=off)
     int cache_loaded;                  // 1 when an existing device-matching pipeline-cache.bin loaded at boot
+    size_t cache_loaded_bytes;         // byte size of loaded/last-saved pipeline-cache.bin
     uint32_t vendor_id, device_id, driver_version;
     uint8_t cache_uuid[VK_UUID_SIZE];
     VkPipeStats stats;
@@ -226,6 +227,7 @@ static void cache_load(VkCtx *c) {
         if (vkCreatePipelineCache(c->device, &ci, NULL, &P.cache) != VK_SUCCESS) P.cache = VK_NULL_HANDLE;
     } else if (size > 0) {
         P.cache_loaded = 1;
+        __atomic_store_n(&P.cache_loaded_bytes, size, __ATOMIC_RELEASE);
     }
     free(data);
 }
@@ -4031,6 +4033,8 @@ static void warm_builder(void *arg) {
 
 static void lb_start(const uint32_t pr_hist[16], const uint32_t fs_hist[4]);
 
+static uint64_t cache_saved_total = UINT64_MAX;
+
 void vk_pipeline_prewarm(void) {
     const char *gpu = rt_config()->gpu;
     uint32_t pr_hist[16] = {0}, fs_hist[4] = {0};   // library state of the recorded pipelines (lb_start)
@@ -4127,6 +4131,11 @@ void vk_pipeline_prewarm(void) {
     K.file = NULL;
     plat_mutex_unlock(&P.lock);
     lb_start(pr_hist, fs_hist);
+    if (P.cache_path[0] && plat_file_exists(P.cache_path)) {
+        VkPipeStats ps;
+        vk_pipeline_stats(&ps);
+        __atomic_store_n(&cache_saved_total, ps.graphics + ps.compute, __ATOMIC_RELEASE);
+    }
 }
 
 // ensure_init's hook: without a prewarm (TOTK_PIPE_PREBUILD=0, or the device came up first elsewhere) the records
@@ -5164,24 +5173,53 @@ void vk_pipeline_stats(VkPipeStats *s) {
 
 static PlatMutex save_lock = PLAT_MUTEX_INIT;   // one cache save at a time; shutdown takes it to destroy the cache
 
-static void vk_pipeline_save_cache(void) {
+static void vk_pipeline_save_cache_ex(int force, int nonblocking) {
     if (!P.ready || !P.cache || !P.cache_path[0] || P.skip_cache_save) return;
+    VkPipeStats cur_s;
+    vk_pipeline_stats(&cur_s);
+    uint64_t cur_total = cur_s.graphics + cur_s.compute;
+    if (!force && cur_total == __atomic_load_n(&cache_saved_total, __ATOMIC_ACQUIRE) &&
+        plat_file_exists(P.cache_path))
+        return;
     // Hold cache_rw exclusively only during vkGetPipelineCacheData (copy to memory) so pipeline workers never race
     // driver cache serialization (e.g. Intel Arc igvk64.dll), then release before writing to disk.
-    plat_mutex_lock(&save_lock);
+    if (nonblocking) {
+        if (!plat_mutex_trylock(&save_lock)) return;
+    } else {
+        plat_mutex_lock(&save_lock);
+    }
     plat_mutex_lock(&cache_rw);
     size_t size = 0;
     void *data = NULL;
     int got = 0;
-    if (P.cache && vkGetPipelineCacheData(P.device, P.cache, &size, NULL) == VK_SUCCESS && size && (data = malloc(size)) &&
-        vkGetPipelineCacheData(P.device, P.cache, &size, data) == VK_SUCCESS) {
-        got = 1;
+    int unchanged = 0;
+    if (P.cache && vkGetPipelineCacheData(P.device, P.cache, &size, NULL) == VK_SUCCESS && size) {
+        size_t prev_sz = __atomic_load_n(&P.cache_loaded_bytes, __ATOMIC_ACQUIRE);
+        if (!force && prev_sz && size == prev_sz && plat_file_exists(P.cache_path)) {
+            unchanged = 1;
+        } else if ((data = malloc(size)) && vkGetPipelineCacheData(P.device, P.cache, &size, data) == VK_SUCCESS) {
+            got = 1;
+        }
     }
     plat_mutex_unlock(&cache_rw);
-    if (got && !plat_file_write_atomic(P.cache_path, data, size))
-        rt_log("vk_pipeline: cannot write %s", P.cache_path);
+    if (unchanged) {
+        __atomic_store_n(&cache_saved_total, cur_total, __ATOMIC_RELEASE);
+    } else if (got) {
+        // Use plat_file_write_cache (temp + atomic rename without blocking FlushFileBuffers)
+        // so saving a 350+ MiB driver cache never stalls Quit Game on slower drives (YATMB #41).
+        if (plat_file_write_cache(P.cache_path, data, size)) {
+            __atomic_store_n(&cache_saved_total, cur_total, __ATOMIC_RELEASE);
+            __atomic_store_n(&P.cache_loaded_bytes, size, __ATOMIC_RELEASE);
+        } else {
+            rt_log("vk_pipeline: cannot write %s", P.cache_path);
+        }
+    }
     free(data);
     plat_mutex_unlock(&save_lock);
+}
+
+static void vk_pipeline_save_cache(void) {
+    vk_pipeline_save_cache_ex(1, 0);
 }
 
 void vk_pipeline_save(void) {
@@ -5210,7 +5248,7 @@ void vk_pipeline_save(void) {
                    (unsigned long long)P.g.pre_used[LIB_FS], (unsigned long long)LB.cs_draw);
     }
     gfx_shader_record_flush(1);
-    vk_pipeline_save_cache();
+    vk_pipeline_save_cache_ex(0, 1);
 }
 
 // The game never shuts the device down (boot.c and the window end the process), so the cache is saved while it

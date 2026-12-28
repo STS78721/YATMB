@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Write as _};
@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
 use serde::Deserialize;
 use st_romfs::{
     ExpectedManifest, ROMFS_INDEX_V2_MAGIC, ROMFS_INDEX_V3_MAGIC,
@@ -520,6 +521,14 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
         }
     }
 
+    // 4b. Apply source-level same-TU wraps declared in expected-*.json.
+    // Linker `-Wl,--wrap,sym` only intercepts cross-TU calls; intra-TU direct calls
+    // resolve locally within the chunk .c file. Patching the definition header in-place
+    // (idempotently, preserving mtime on subsequent relinks) redirects all callers cleanly.
+    if !manifest.same_tu_wraps.is_empty() {
+        apply_same_tu_wraps(&cfg.gen_dir, &layout, &gen_files, &manifest.same_tu_wraps)?;
+    }
+
     // 5. Generate build.ninja
     let (clang, windres) = find_clang(&cfg.toolchain_dir)?;
     let deps_inc = cfg.deps_dir.join("include");
@@ -554,13 +563,49 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
         "-l:libstdc++.a -l:libwinpthread.a"
     };
 
+    let eff_jobs = resolve_safe_jobs(cfg.jobs);
+    let march = host_x86_march();
+    let hot_set: HashSet<&str> = manifest.hot_chunks.iter().map(String::as_str).collect();
+    let no_lto = std::env::var("ST_NO_LTO")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let has_hot = !hot_set.is_empty()
+        && gen_files.iter().any(|(_, src)| {
+            src.file_stem()
+                .and_then(|x| x.to_str())
+                .is_some_and(|s| hot_set.contains(s))
+        });
+    let use_thinlto = has_hot && !no_lto;
+    let pgo_path: Option<PathBuf> = manifest.pgo_profile.as_deref().and_then(|rel| {
+        let base = cfg.expected_json.parent()?;
+        let p = base.join(rel);
+        p.is_file().then_some(p)
+    });
+    let lto_ldflags = if use_thinlto {
+        let lto_cache_dir = cfg.out_dir.join("lto_cache");
+        fs::create_dir_all(&lto_cache_dir)?;
+        if cfg!(windows) {
+            format!(
+                " -flto=thin -Wl,--thinlto-jobs={eff_jobs} -Xlinker \"/lldltocache:{}\"",
+                posix(&lto_cache_dir)
+            )
+        } else {
+            format!(
+                " -flto=thin -Wl,--thinlto-jobs={eff_jobs} -Wl,--thinlto-cache-dir={}",
+                quote_arg(&lto_cache_dir)
+            )
+        }
+    } else {
+        String::new()
+    };
+
     let ldflags = if cfg!(windows) {
         format!(
-            "-fuse-ld=lld -Wl,--stack,16777216{wraps} -Xlinker \"--Map=$builddir/{short_name}.map\""
+            "-fuse-ld=lld -Wl,--stack,16777216{wraps}{lto_ldflags} -Xlinker \"--Map=$builddir/{short_name}.map\""
         )
     } else {
         format!(
-            "{sysroot_flags}-fuse-ld=lld -no-pie -Wl,-z,noexecstack '-Wl,-rpath,$$ORIGIN'{wraps} \"-Wl,-Map=$builddir/{short_name}.map\""
+            "{sysroot_flags}-fuse-ld=lld -no-pie -Wl,-z,noexecstack '-Wl,-rpath,$$ORIGIN'{wraps}{lto_ldflags} \"-Wl,-Map=$builddir/{short_name}.map\""
         )
     };
 
@@ -593,8 +638,6 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
         gen_hdr_inc = format!("-I {} ", quote_arg(&gen_hdr_dir));
     }
 
-    let eff_jobs = resolve_safe_jobs(cfg.jobs);
-    let march = host_x86_march();
     eprintln!(
         "st-recomp build: CPU ISA target = -march={march}, jobs = {eff_jobs} (set ST_CPU_ARCH=v2|v3 to override)"
     );
@@ -609,6 +652,20 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
         quote_arg(&cfg.runtime_dir),
         quote_arg(&cfg.gen_dir)
     )?;
+    if has_hot {
+        let hot_lto = if use_thinlto { " -flto=thin" } else { "" };
+        let hot_pgo = if let Some(ref pgo) = pgo_path {
+            format!(" -fprofile-sample-use={}", quote_arg(pgo))
+        } else {
+            String::new()
+        };
+        writeln!(
+            nj,
+            "genhotflags = {sysroot_flags}-O2 -ffunction-sections{hot_lto}{hot_pgo} -fno-strict-aliasing -Wno-return-type -Wno-unused-label -fvisibility=hidden -march={march} {gen_hdr_inc}-I {} -I {}",
+            quote_arg(&cfg.runtime_dir),
+            quote_arg(&cfg.gen_dir)
+        )?;
+    }
     let win_def = if cfg!(windows) {
         " -D_WIN32_WINNT=0x0A00"
     } else {
@@ -640,6 +697,14 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
     writeln!(nj, "  depfile = $out.d")?;
     writeln!(nj, "  description = CC $in")?;
     writeln!(nj)?;
+    if has_hot {
+        writeln!(nj, "rule cc_gen_hot")?;
+        writeln!(nj, "  command = $cc $genhotflags -MMD -MF $out.d -c $in -o $out")?;
+        writeln!(nj, "  deps = gcc")?;
+        writeln!(nj, "  depfile = $out.d")?;
+        writeln!(nj, "  description = CC(HOT) $in")?;
+        writeln!(nj)?;
+    }
     writeln!(nj, "rule cc_rt")?;
     writeln!(nj, "  command = $cc $rtflags -MMD -MF $out.d -c $in -o $out")?;
     writeln!(nj, "  deps = gcc")?;
@@ -671,21 +736,61 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
 
     let obj_root = cfg.out_dir.join("obj");
     let mut objs: Vec<PathBuf> = Vec::with_capacity(gen_files.len() + 8);
+    let mut hot_objs: Vec<PathBuf> = Vec::new();
+    let mut cold_objs: Vec<PathBuf> = Vec::new();
     for (m, src) in &gen_files {
         let stem = src
             .file_stem()
             .and_then(|x| x.to_str())
             .context("bad chunk filename")?;
+        let is_hot = hot_set.contains(stem);
         let obj = obj_root.join(m).join(format!("{stem}.o"));
-        writeln!(
-            nj,
-            "build {}: cc_gen {}",
-            ninja_escape(&obj),
-            ninja_escape(src)
-        )?;
+        let rule = if is_hot { "cc_gen_hot" } else { "cc_gen" };
+        if is_hot {
+            if let Some(ref pgo) = pgo_path {
+                writeln!(
+                    nj,
+                    "build {}: {rule} {} | {}",
+                    ninja_escape(&obj),
+                    ninja_escape(src),
+                    ninja_escape(pgo)
+                )?;
+            } else {
+                writeln!(
+                    nj,
+                    "build {}: {rule} {}",
+                    ninja_escape(&obj),
+                    ninja_escape(src)
+                )?;
+            }
+            hot_objs.push(obj);
+        } else {
+            writeln!(
+                nj,
+                "build {}: {rule} {}",
+                ninja_escape(&obj),
+                ninja_escape(src)
+            )?;
+            cold_objs.push(obj);
+        }
         writeln!(nj, "  pool = gen")?;
-        objs.push(obj);
     }
+    // Place all hot-chunk objects physically adjacent at the very front of .text for L1/L2 iTLB
+    // locality, followed by cold lifted chunks and finally the host runtime library.
+    if !hot_objs.is_empty() {
+        eprintln!(
+            "[st-build] hot chunks: {} (-O2{}, pgo={})",
+            hot_objs.len(),
+            if use_thinlto { " -flto=thin" } else { "" },
+            pgo_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("off")
+        );
+    }
+    objs.extend(hot_objs);
+    objs.extend(cold_objs);
 
     // INSTALL_SIDE C sources
     for name in INSTALL_SIDE {
@@ -838,4 +943,190 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
         t0.elapsed().as_secs_f64()
     );
     Ok(exe_out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrapPatchStatus {
+    NotFound,
+    AlreadyPatched,
+    Patched,
+}
+
+fn find_line_anchored(haystack: &str, needle: &str) -> Option<usize> {
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        if pos == 0 || haystack.as_bytes()[pos - 1] == b'\n' {
+            return Some(pos);
+        }
+        start = pos + needle.len();
+    }
+    None
+}
+
+fn patch_same_tu_wrap_source(src: &str, sym: &str) -> Option<String> {
+    let marker = format!("/* st-same-tu-wrap:{sym} */");
+    if src.contains(&marker) {
+        return None;
+    }
+    let sig = format!("void {sym}(Cpu *c) {{");
+    let pos = find_line_anchored(src, &sig)?;
+    let replacement = format!(
+        "{marker}\n\
+         extern void __st_wrap_{sym}(Cpu *c, void (*real_fn)(Cpu *));\n\
+         static void __st_orig_{sym}(Cpu *c);\n\
+         void {sym}(Cpu *c) {{ __st_wrap_{sym}(c, __st_orig_{sym}); }}\n\
+         static void __st_orig_{sym}(Cpu *c) {{"
+    );
+    let mut out = String::with_capacity(src.len() + replacement.len());
+    out.push_str(&src[..pos]);
+    out.push_str(&replacement);
+    out.push_str(&src[pos + sig.len()..]);
+    Some(out)
+}
+
+fn patch_same_tu_wrap_in_file(path: &Path, sym: &str) -> Result<WrapPatchStatus> {
+    let src = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let marker = format!("/* st-same-tu-wrap:{sym} */");
+    if src.contains(&marker) {
+        return Ok(WrapPatchStatus::AlreadyPatched);
+    }
+    if let Some(patched) = patch_same_tu_wrap_source(&src, sym) {
+        fs::write(path, patched.as_bytes()).with_context(|| format!("write {}", path.display()))?;
+        return Ok(WrapPatchStatus::Patched);
+    }
+    Ok(WrapPatchStatus::NotFound)
+}
+
+fn module_for_symbol<'a>(layout: &'a [LayoutEntry], sym: &str) -> Option<&'a str> {
+    let hex_part = sym.strip_prefix("f_")?;
+    let addr = u64::from_str_radix(hex_part, 16).ok()?;
+    for entry in layout {
+        let base = parse_hex_u64(&entry.base).ok()?;
+        let size = parse_hex_u64(&entry.size).ok()?;
+        if addr >= base && addr < base.saturating_add(size) {
+            return Some(entry.name.as_str());
+        }
+    }
+    None
+}
+
+fn apply_same_tu_wraps(
+    gen_dir: &Path,
+    layout: &[LayoutEntry],
+    gen_files: &[(String, PathBuf)],
+    syms: &[String],
+) -> Result<()> {
+    let cache_path = gen_dir.join("_same_tu_wraps.json");
+    let mut cache: BTreeMap<String, String> = fs::read_to_string(&cache_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let mut cache_dirty = false;
+
+    for sym in syms {
+        if sym.is_empty()
+            || !sym
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            bail!("same_tu_wraps: invalid C identifier {sym:?}");
+        }
+
+        // Fast path: check cached chunk path first so incremental relinks touch only 1 file.
+        if let Some(rel) = cache.get(sym) {
+            let cached_path = gen_dir.join(rel);
+            if cached_path.is_file() {
+                match patch_same_tu_wrap_in_file(&cached_path, sym)? {
+                    WrapPatchStatus::AlreadyPatched => continue,
+                    WrapPatchStatus::Patched => {
+                        eprintln!("[st-build] same-TU wrap: patched {sym} in {rel}");
+                        continue;
+                    }
+                    WrapPatchStatus::NotFound => {}
+                }
+            }
+        }
+
+        let target_mod = module_for_symbol(layout, sym);
+        let mut candidates: Vec<&PathBuf> = gen_files
+            .iter()
+            .filter(|(m, p)| {
+                let is_table = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with("_table.c"));
+                !is_table && target_mod.is_none_or(|tm| tm == m.as_str())
+            })
+            .map(|(_, p)| p)
+            .collect();
+        if candidates.is_empty() {
+            candidates = gen_files.iter().map(|(_, p)| p).collect();
+        }
+
+        let marker = format!("/* st-same-tu-wrap:{sym} */");
+        let sig = format!("void {sym}(Cpu *c) {{");
+        let found: Option<&PathBuf> = candidates.par_iter().copied().find_any(|p| {
+            let Ok(text) = fs::read_to_string(p) else {
+                return false;
+            };
+            text.contains(&marker) || find_line_anchored(&text, &sig).is_some()
+        });
+
+        let Some(path) = found else {
+            bail!(
+                "same_tu_wraps: definition `void {sym}(Cpu *c) {{` not found in any linked chunk"
+            );
+        };
+
+        let rel = path
+            .strip_prefix(gen_dir)
+            .map(posix)
+            .unwrap_or_else(|_| posix(path));
+        match patch_same_tu_wrap_in_file(path, sym)? {
+            WrapPatchStatus::Patched => {
+                eprintln!("[st-build] same-TU wrap: patched {sym} in {rel}");
+            }
+            WrapPatchStatus::AlreadyPatched => {}
+            WrapPatchStatus::NotFound => {
+                bail!("same_tu_wraps: failed to patch {sym} in {}", path.display());
+            }
+        }
+        if cache.get(sym).map(String::as_str) != Some(rel.as_str()) {
+            cache.insert(sym.clone(), rel);
+            cache_dirty = true;
+        }
+    }
+
+    if cache_dirty {
+        let json = serde_json::to_string_pretty(&cache)?;
+        write_if_changed(&cache_path, &json)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_tu_wrap_patches_once_and_ignores_forward_decl() {
+        let sample = concat!(
+            "// header\r\n",
+            "void f_7003a276a0(Cpu *c);\r\n",
+            "void caller(Cpu *c) { f_7003a276a0(c); }\r\n",
+            "void f_7003a276a0(Cpu *c) {\r\n",
+            "    FN_ENTER(0x7003a276a0ull);\r\n",
+            "}\r\n",
+        );
+        let patched = patch_same_tu_wrap_source(sample, "f_7003a276a0")
+            .expect("should patch definition");
+        assert!(patched.contains("void f_7003a276a0(Cpu *c);\r\n"));
+        assert!(patched.contains("/* st-same-tu-wrap:f_7003a276a0 */"));
+        assert!(patched.contains("extern void __st_wrap_f_7003a276a0(Cpu *c, void (*real_fn)(Cpu *));"));
+        assert!(patched.contains("void f_7003a276a0(Cpu *c) { __st_wrap_f_7003a276a0(c, __st_orig_f_7003a276a0); }"));
+        assert!(patched.contains("static void __st_orig_f_7003a276a0(Cpu *c) {\r\n    FN_ENTER(0x7003a276a0ull);"));
+        // Idempotent second call must return None (no rewrite / mtime preserved)
+        assert!(patch_same_tu_wrap_source(&patched, "f_7003a276a0").is_none());
+    }
 }
