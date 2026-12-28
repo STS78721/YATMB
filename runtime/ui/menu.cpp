@@ -989,6 +989,11 @@ static void tab_controls(float scale) {
     row_rumble();
     opt_toggle("NS2_MOTION", UI_MENU_MOTION, UI_MENU_MOTION_DESC);
     opt_slider("NS2_STICK_DEADZONE", UI_MENU_STICK_DEADZONE, 0, 50, UI_MENU_STICK_DEADZONE_DESC, 1, "%.0f %%");
+    opt_slider("NS2_TRIGGER_DEADZONE", UI_MENU_TRIGGER_DEADZONE, 1, 99, UI_MENU_TRIGGER_DEADZONE_DESC, 1, "%.0f %%");
+    static const UiTextId mshort[] = {UI_MENU_MENU_SHORTCUT_AUTO, UI_MENU_MENU_SHORTCUT_COMBO,
+                                      UI_MENU_MENU_SHORTCUT_TOUCHPAD, UI_MENU_MENU_SHORTCUT_GUIDE,
+                                      UI_MENU_MENU_SHORTCUT_F1};
+    opt_choice("NS2_MENU_SHORTCUT", UI_MENU_MENU_SHORTCUT, mshort, 5, UI_MENU_MENU_SHORTCUT_DESC);
     opt_toggle("NS2_DUALSENSE", UI_MENU_DUALSENSE, UI_MENU_DUALSENSE_DESC);
     if (cfg_bool("NS2_DUALSENSE")) {
         opt_toggle("NS2_DUALSENSE_HAPTICS", UI_MENU_DUALSENSE_HAPTICS, UI_MENU_DUALSENSE_HAPTICS_DESC);

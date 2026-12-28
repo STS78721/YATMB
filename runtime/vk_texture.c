@@ -853,10 +853,15 @@ static void astc_check(const Tex *e, const uint8_t *raw, const VkAstcRegion *ar,
                (unsigned long long)n_texels, (unsigned long long)n_diff_tex);
 }
 
-// Large (>= 32 MiB) non-compressed, non-expanded whole-texture uploads whose backing storage is entirely zero
-// (e.g. 12288x12288 D16 shadow maps at scene transitions) clear on the GPU via vkCmdClear*Image instead of
-// unswizzling zero bytes on the CPU. Ported from Hookshot 4d68bc8 (GPL-3.0-or-later). TOTK_ZERO_UPLOAD=0 disables.
-static int upload_all_zero(Tex *e) {
+// Non-compressed, non-expanded whole-texture uploads whose backing storage is entirely zero (e.g. fresh UE5 render
+// targets, 3840x2160 127 MiB fmt 0x3f targets, and 12288x12288 shadow maps at scene transitions) clear on the GPU via
+// vkCmdClear*Image instead of unswizzling zero bytes into staging buffers.
+// Fast path (YATMB #60): when first_ch == 0 on a brand-new upload (!e->uploaded), OS write-watch (vk_mem_changed with
+// since=0) already proved ZERO pages in [addr, addr+size) were ever written since VirtualAlloc zeroed them, so we skip
+// scanning RAM completely (avoiding 32,000+ demand-zero page faults, 127 MiB working-set bloat, and 29+ ms hitches) and
+// clear any untouched texture >= 256 KiB in ~0.001 ms! For previously-written storage (first_ch != 0) >= 8 MiB, a 4-point
+// spot probe rejects non-zero data immediately before a 4-way unrolled 64-bit scan. TOTK_ZERO_UPLOAD=0 disables.
+static int upload_all_zero(Tex *e, int first_ch) {
     static int enabled = -1;
     if (enabled < 0) {
         const char *v = cfg_get("TOTK_ZERO_UPLOAD");
@@ -864,23 +869,49 @@ static int upload_all_zero(Tex *e) {
     }
     const tex_t *t = &e->t;
     const nvn_texdesc *d = &t->d;
-    if (!enabled || !t->mem || nvn_gpu_only((uintptr_t)t->mem) || t->L.size < (32ull << 20)) return 0;
+    uint64_t total = t->L.size;
+    if (!enabled || !t->mem || nvn_gpu_only((uintptr_t)t->mem)) return 0;
     if (!e->pub.image || e->f.astc_bw || e->f.expand_rgb || format_compressed(e->f.vk) ||
-        d->target == NVN_TEXTURE_TARGET_3D || (d->format >= 0x41 && d->format <= 0x50))
+        (d->format >= 0x41 && d->format <= 0x50))
         return 0;
+    int virgin = (!e->uploaded && first_ch == 0);
+    if (virgin) {
+        if (total < (256ull << 10)) return 0;
+    } else {
+        if (total < (8ull << 20)) return 0;
+    }
     uint64_t t0 = kern_now_ns();
     const uint8_t *p = t->mem;
-    uint64_t total = t->L.size;
-    for (uint64_t at = 0; at < total; at += 65536) {
-        uint64_t end = at + 65536 < total ? at + 65536 : total;
-        uint64_t acc = 0, k = at;
-        for (; k + 8 <= end; k += 8) {
-            uint64_t w;
-            memcpy(&w, p + k, 8);
-            acc |= w;
+    // Quick 4-point non-zero probe (also acts as a zero-cost sanity check on virgin write-watch pages).
+    if (total >= 32) {
+        uint64_t s0, s1, s2, s3;
+        memcpy(&s0, p, 8);
+        memcpy(&s1, p + ((total / 3) & ~7ull), 8);
+        memcpy(&s2, p + (((total * 2) / 3) & ~7ull), 8);
+        memcpy(&s3, p + total - 8, 8);
+        if (s0 | s1 | s2 | s3) return 0;
+    }
+    if (!virgin) {
+        for (uint64_t at = 0; at < total; at += 65536) {
+            uint64_t end = at + 65536 < total ? at + 65536 : total;
+            uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0, k = at;
+            for (; k + 32 <= end; k += 32) {
+                uint64_t w0, w1, w2, w3;
+                memcpy(&w0, p + k, 8);
+                memcpy(&w1, p + k + 8, 8);
+                memcpy(&w2, p + k + 16, 8);
+                memcpy(&w3, p + k + 24, 8);
+                a0 |= w0; a1 |= w1; a2 |= w2; a3 |= w3;
+            }
+            uint64_t acc = a0 | a1 | a2 | a3;
+            for (; k + 8 <= end; k += 8) {
+                uint64_t w;
+                memcpy(&w, p + k, 8);
+                acc |= w;
+            }
+            for (; k < end; k++) acc |= p[k];
+            if (acc) return 0;
         }
-        for (; k < end; k++) acc |= p[k];
-        if (acc) return 0;
     }
     VkCommandBuffer cb = vk_upload_begin();
     barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -895,13 +926,15 @@ static int upload_all_zero(Tex *e) {
     barrier(cb, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
     vk_upload_end();
     static volatile int32_t n_zero_logged;
-    log_limited(&n_zero_logged, "upload: %ux%u fmt %#x (%llu MiB) is all zero: cleared on GPU (checked in %.2f ms)",
-                d->width, d->height, d->format, (unsigned long long)(total >> 20), (kern_now_ns() - t0) / 1e6);
+    if (total >= (8ull << 20))
+        log_limited(&n_zero_logged, "upload: %ux%u fmt %#x (%llu MiB) is all zero (%s): cleared on GPU (%.3f ms)",
+                    d->width, d->height, d->format, (unsigned long long)(total >> 20),
+                    virgin ? "untouched pages" : "scanned", (kern_now_ns() - t0) / 1e6);
     return 1;
 }
 
 // Copies the whole storage into the image (every level and layer the image has).
-static void upload(Tex *e) {
+static void upload(Tex *e, int first_ch) {
     static volatile int32_t n_bad, n_undecoded;
     const tex_t *t = &e->t;
     const nvn_texdesc *d = &t->d;
@@ -918,7 +951,7 @@ static void upload(Tex *e) {
                   e->pub.aspect == VK_IMAGE_ASPECT_COLOR_BIT && vk_ctx()->has_host_image_copy;
     int bl_gpu = !linear && !rgb && !acheck && !(e->f.depth && e->f.stencil) && (!astc || agpu) && vk_deswizzle_gpu_on() &&
                  !(can_hic && !astc && t->L.size <= (256ull << 10));
-    int gpu_done = !acheck && upload_all_zero(e);
+    int gpu_done = !acheck && upload_all_zero(e, first_ch);
     if (!gpu_done && bl_gpu) {
         VkBlRegion *bl_rg = calloc(n, sizeof *bl_rg);
         uint64_t *bl_mem = calloc(n, sizeof *bl_mem);
@@ -1229,7 +1262,7 @@ static void make_fresh(Tex *e) {
         int ch = vk_mem_changed(e->pub.addr, size, 0, &e->wgen);   // resets the write bits before the storage is read
         e->cpu_gen = e->wgen;
         untracked_same(e, ch);   // takes the hash for the next untracked check
-        upload(e);
+        upload(e, ch);
         return;
     }
     uint32_t now;
@@ -1237,7 +1270,7 @@ static void make_fresh(Tex *e) {
     e->wgen = now;
     e->cpu_gen = now;
     e->last_ch = ch;
-    if (ch && !untracked_same(e, ch)) upload(e);   // 1 written, -1 not tracked and the bytes changed: upload again
+    if (ch && !untracked_same(e, ch)) upload(e, ch);   // 1 written, -1 not tracked and the bytes changed: upload again
 }
 
 // make_fresh for draw bindings: the page check answers from this submission's write-watch snapshot (vk_memory.c
@@ -1251,9 +1284,9 @@ static void make_fresh_snap(Tex *e) {
     int ch = vk_mem_changed_snap(e->pub.addr, e->t.L.size, e->uploaded ? e->wgen : 0, submit_epoch, &now);
     e->wgen = now;
     e->cpu_gen = now;
-    if (!e->uploaded) { untracked_same(e, ch); upload(e); return; }
+    if (!e->uploaded) { untracked_same(e, ch); upload(e, ch); return; }
     e->last_ch = ch;
-    if (ch && !untracked_same(e, ch)) upload(e);
+    if (ch && !untracked_same(e, ch)) upload(e, ch);
 }
 
 // ---------------------------------------------------------------- aliases (TOTK_TEX_ALIAS)

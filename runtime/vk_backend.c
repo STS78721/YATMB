@@ -453,7 +453,13 @@ static void replay_drain(int why) {
 static void replay_log(uint64_t frame, int total) {
     char buf[1024];
     int k = 0;
-    plat_mutex_lock(&rl);
+    int locked = 1;
+    if (total) {
+        // Exit path: never deadlock after `frametime: exit` if the replay thread is mid-wait on rl (YATMB #41).
+        locked = plat_mutex_trylock(&rl);
+    } else {
+        plat_mutex_lock(&rl);
+    }
     const uint64_t *c = total ? dr_tcalls : dr_calls, *w = total ? dr_twaits : dr_waits, *t = total ? dr_tns : dr_ns;
     for (int i = 0; i < DR_N && k < (int)sizeof buf - 96; i++)
         if (c[i] || w[i])
@@ -463,10 +469,12 @@ static void replay_log(uint64_t frame, int total) {
         k += snprintf(buf + k, sizeof buf - (size_t)k, "; check (run): %llu reads, %llu differ, %llu without a recorded write, %llu with the queue idle",
                       (unsigned long long)ck_reads, (unsigned long long)ck_diff, (unsigned long long)ck_diff_unexplained,
                       (unsigned long long)ck_diff_idle);
-    memset(dr_calls, 0, sizeof dr_calls);
-    memset(dr_waits, 0, sizeof dr_waits);
-    memset(dr_ns, 0, sizeof dr_ns);
-    plat_mutex_unlock(&rl);
+    if (locked) {
+        memset(dr_calls, 0, sizeof dr_calls);
+        memset(dr_waits, 0, sizeof dr_waits);
+        memset(dr_ns, 0, sizeof dr_ns);
+        plat_mutex_unlock(&rl);
+    }
     rt_log("vk: replay queue %s frame %llu:%s", total ? "over the run to" : "at", (unsigned long long)frame,
            k ? buf : " no waits");
 }

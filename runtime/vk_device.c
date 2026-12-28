@@ -673,6 +673,18 @@ static int create_device(void) {
         qi[0].queueCount = gfx_base_qcount;
         r = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.device);
     }
+    if (r == VK_ERROR_INITIALIZATION_FAILED) {
+        rt_log("vk: vkCreateDevice returned -3 (transient init failure): retrying after 250 ms");
+        plat_sleep_ms(250);
+        r = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.device);
+        if (r == VK_ERROR_INITIALIZATION_FAILED && qi[0].queueCount > 1) {
+            rt_log("vk: vkCreateDevice retry still returned -3: falling back to 1 graphics queue");
+            qi[0].queueCount = 1;
+            nqi = 1;
+            di.queueCreateInfoCount = 1;
+            r = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.device);
+        }
+    }
     free(c);
     if (r != VK_SUCCESS) { rt_log("vk: vkCreateDevice failed (%d)", (int)r); return 0; }
     if (g_vk.has_depth_bias_control) {

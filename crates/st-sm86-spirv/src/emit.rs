@@ -1067,7 +1067,7 @@ impl<'a> Emitter<'a> {
                         "line_strip" => EXEC_MODE_OUTPUT_LINE_STRIP,
                         _ => EXEC_MODE_OUTPUT_TRIANGLE_STRIP,
                     };
-                    let inv = if gs.version == 2 && self.res.uses_gs_viewport_mask {
+                    let inv = if gs.version == 2 && self.res.gs_mask_may_multicast {
                         16
                     } else {
                         self.sph.map(|h| h.threads_per_input_primitive.max(1)).unwrap_or(gs.invocations)
@@ -1226,7 +1226,7 @@ impl<'a> Emitter<'a> {
             if let Some(gs) = &self.job.gs {
                 if gs.version == 2 {
                     // Portable passthrough GS: copy input triangle vertices and emit.
-                    // When the shader writes ViewportMask (0x3a0), expand to 16 multicast invocations
+                    // When ViewportMask (0x3a0) can select higher bits, expand to 16 invocations
                     // so bit `gl_InvocationID` routes each primitive to viewport & array layer
                     // `gl_InvocationID` (cascaded shadow maps in MTF, etc.). Invocations whose mask
                     // bit is 0 move the primitive outside the clip volume (vec4(2, 2, 2, 1)) and

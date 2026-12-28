@@ -79,6 +79,10 @@ static void drop_anchor(const VkCtx *c, uint32_t type) {
 }
 
 static void top_up(const VkCtx *c, uint32_t type) {
+    // Never pre-allocate anchor blocks inside small non-ReBAR PCIe BAR heaps (214-256 MiB) on discrete GPUs
+    // (YATMB #64: saturating heap 2 on Pascal / non-ReBAR cards).
+    VkDeviceSize heap = c->mem_props.memoryHeaps[c->mem_props.memoryTypes[type].heapIndex].size;
+    if (heap < (512ull << 20)) return;
     VkDeviceSize block = block_size(c, type);
     if (!room(c, type, block)) {
         drop_anchor(c, type);

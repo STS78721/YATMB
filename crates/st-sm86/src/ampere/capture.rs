@@ -99,9 +99,13 @@ impl ProgramCaptureState {
                 self.last_forward_target = self.last_forward_target.max((target / 16) as u32);
             }
             if opcode == 0x947
-                && self.computed_branch
                 && instruction.bits(12, 4) == 7
+                && instruction.bits(87, 4) == 7
                 && target == (index as i64) * 16
+                && (self.computed_branch
+                    || (index >= self.last_forward_target
+                        && (self.last_call_target == 0
+                            || (self.main_exited && index >= self.last_call_target))))
             {
                 return CaptureResult::Complete;
             }

@@ -1,5 +1,32 @@
 # Changelog
 
+## SteelTemple YATMB 0.6.8 — Stereoscopic 3D Cloud Depth Fix, Instant Zero-Texture GPU Clear, Audio EOS Continuity, Clean Exit & Controller Trigger/Menu Settings
+
+Bundled weekly fix release putting clouds at true infinity depth in Native Stereoscopic 3D ([#62](https://github.com/STS78721/YATMB/issues/62)), eliminating multi-megabyte untouched zero-texture upload spikes ([#60](https://github.com/STS78721/YATMB/issues/60), [#51](https://github.com/STS78721/YATMB/issues/51)), removing 64-frame audio voice end-of-stream gaps, hardening clean shutdown ([#41](https://github.com/STS78721/YATMB/issues/41)) and non-ReBAR PCIe BAR memory safety ([#64](https://github.com/STS78721/YATMB/issues/64)), and adding live trigger deadzone & controller menu shortcut controls ([#59](https://github.com/STS78721/YATMB/issues/59), [#57](https://github.com/STS78721/YATMB/issues/57)).
+
+### Fixes & Improvements
+
+- **Stereoscopic 3D Cloud Depth Fixed ([#62](https://github.com/STS78721/YATMB/issues/62)):**
+  - Detected UE5 BasePass screen-space sky/cloud backdrop shaders (`gfx_shader_stereo_backdrop()` in `runtime/gfx_shader.c`) and applied a per-eye horizontal `View.ViewRectMin.x` shift (`+0.5 * shear * view_w`) on a scratch copy of `c4` in `runtime/vk_exec_draw.c`.
+  - Painted sky and clouds now render at true infinity stereo disparity (`+46–49 px` at `depth=50, 1080p`) behind the farthest 3D islands (`+40–42 px`) instead of flat at screen depth (`0 px`) across Over/Under, Side-by-Side, and LeiaSR modes, with zero overhead or change in 2D mono mode.
+- **Untouched Zero-Page GPU Clear Fast Path ([#60](https://github.com/STS78721/YATMB/issues/60), [#51](https://github.com/STS78721/YATMB/issues/51)):**
+  - Updated `upload_all_zero()` in `runtime/vk_texture.c` to pass OS write-watch (`vk_mem_changed(..., since=0)`) untouched-page state from `make_fresh()` / `make_fresh_snap()`.
+  - Untouched zero render targets and 3D textures `>= 256 KiB` (including 4K `31–63 MiB` targets) now clear directly on the GPU in `~0.005–0.014 ms` without CPU page-fault scans or staging deswizzle stalls (boot upload reduced from `67.1 ms` to `1.4–2.2 ms`; stage-transition upload reduced from `66.0 ms` to `14.5 ms`).
+- **Audio 64-Frame End-of-Stream Gap Fix (`runtime/audren.c`, `runtime/audio_mixer.c`):**
+  - Fixed voice buffer advance on `end_of_stream` when the next wave buffer is already queued, eliminating silent 64-frame audio drop clicks (`0` gaps across `2.72M` active stereo PCM frames verified in headless capture).
+- **Guaranteed Clean Shutdown ([#41](https://github.com/STS78721/YATMB/issues/41), `runtime/gfx_present.c`, `runtime/vk_backend.c`):**
+  - Switched exit-time replay-log flushing to a non-blocking `plat_mutex_trylock` and added a 4-second post-save-flush exit watchdog so closing the game never hangs after `frametime: exit`.
+- **Non-ReBAR PCIe BAR & Storage-Image Safety ([#64](https://github.com/STS78721/YATMB/issues/64), [#56](https://github.com/STS78721/YATMB/issues/56)):**
+  - Kept `vk_usnap` arenas, `vram_headroom` anchor blocks, and `scratch_aligned` buffers out of small `<= 256 MiB` non-ReBAR PCIe BAR heaps (`rebar_mib < 512`) so GPUs such as GTX 1080 Ti / non-ReBAR RTX cards never saturate heap 2.
+  - Validated `VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT` before creating fallback `storage_dummy()` views and increased `RS_PTRS` from `32` to `64`.
+- **Live Trigger Activation & Controller Menu Shortcut Settings ([#59](https://github.com/STS78721/YATMB/issues/59), [#57](https://github.com/STS78721/YATMB/issues/57)):**
+  - Added **Trigger activation** (`trigger_deadzone = 15`, range `1..99%`) to prevent accidental `ZL`/`ZR` presses on sensitive analog triggers.
+  - Added **Controller menu shortcut** (`menu_shortcut = auto | combo | touchpad | guide | f1`) in `F1 → Controls` and `yatmb.ini` so players can pick Back+Y, PlayStation touchpad, Guide/Home, or keyboard-only `F1`.
+- **Pure-Rust Toolchain, Launcher & Linux Polish:**
+  - Updated bundled Pure-Rust toolchain (`st-recomp`, `st-sm86-spirv`, and `st-launcher`), improved prewarm progress reporting granularity ([#55](https://github.com/STS78721/YATMB/issues/55)), added priority-first time-bounded offline compute driver warming (`pipeline-cache.bin` saved cleanly within budget instead of stalling at 99%) + `.st-prewarm-stamp` fast-skip for ~2 s RecompLauncher updates, added `TOTKRFS2` direct-NUP AOC support (`runtime/aoc_romfs.c`), and added `StartupWMClass=yatmb-launcher` + `recomplauncher.json` bundling to Linux AppImages.
+
+---
+
 ## SteelTemple YATMB 0.6.7 — Zero-Stutter Async UE5 Particle/Effect GPL, `TOTKRFS3` Update & Relink & Guaranteed Relinking
 
 Focused smoothness and updater release eliminating the remaining `32–150 ms` UE5 Niagara particle & scene-effect pipeline stutters ([#41](https://github.com/STS78721/YATMB/issues/41), [#51](https://github.com/STS78721/YATMB/issues/51)), fixing **Update & Relink** on external loose `romfs/` (`TOTKRFS3`) installs ([#41](https://github.com/STS78721/YATMB/issues/41)), and ensuring updates always relink `yatmb.exe` regardless of archive timestamps ([#54](https://github.com/STS78721/YATMB/pull/54)).

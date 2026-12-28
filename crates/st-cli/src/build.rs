@@ -576,6 +576,23 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
         )
     };
 
+    // Sync lifted-code headers (cpu.h, simd.h, simd_fp.h) into gen_dir/_hdr via write_if_changed
+    // so extracting an updated release archive over an existing install never bumps header mtimes
+    // and forces Ninja to recompile hundreds of unchanged lifted .o files on Update & Relink.
+    let gen_hdr_dir = cfg.gen_dir.join("_hdr");
+    let mut gen_hdr_inc = String::new();
+    let mut synced_any_hdr = false;
+    for hdr in ["cpu.h", "simd.h", "simd_fp.h"] {
+        let src = cfg.runtime_dir.join(hdr);
+        if let Ok(text) = fs::read_to_string(&src) {
+            write_if_changed(&gen_hdr_dir.join(hdr), &text)?;
+            synced_any_hdr = true;
+        }
+    }
+    if synced_any_hdr {
+        gen_hdr_inc = format!("-I {} ", quote_arg(&gen_hdr_dir));
+    }
+
     let eff_jobs = resolve_safe_jobs(cfg.jobs);
     let march = host_x86_march();
     eprintln!(
@@ -588,7 +605,7 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
     writeln!(nj, "cc = {}", quote_arg(&clang))?;
     writeln!(
         nj,
-        "genflags = {sysroot_flags}-O1 -fno-strict-aliasing -Wno-return-type -Wno-unused-label -fvisibility=hidden -march={march} -I {} -I {}",
+        "genflags = {sysroot_flags}-O1 -fno-strict-aliasing -Wno-return-type -Wno-unused-label -fvisibility=hidden -march={march} {gen_hdr_inc}-I {} -I {}",
         quote_arg(&cfg.runtime_dir),
         quote_arg(&cfg.gen_dir)
     )?;
@@ -618,13 +635,13 @@ pub fn run_build(cfg: &BuildConfig) -> Result<PathBuf> {
     writeln!(nj, "  depth = {eff_jobs}")?;
     writeln!(nj)?;
     writeln!(nj, "rule cc_gen")?;
-    writeln!(nj, "  command = $cc $genflags -MD -MF $out.d -c $in -o $out")?;
+    writeln!(nj, "  command = $cc $genflags -MMD -MF $out.d -c $in -o $out")?;
     writeln!(nj, "  deps = gcc")?;
     writeln!(nj, "  depfile = $out.d")?;
     writeln!(nj, "  description = CC $in")?;
     writeln!(nj)?;
     writeln!(nj, "rule cc_rt")?;
-    writeln!(nj, "  command = $cc $rtflags -MD -MF $out.d -c $in -o $out")?;
+    writeln!(nj, "  command = $cc $rtflags -MMD -MF $out.d -c $in -o $out")?;
     writeln!(nj, "  deps = gcc")?;
     writeln!(nj, "  depfile = $out.d")?;
     writeln!(nj, "  description = CC $in")?;

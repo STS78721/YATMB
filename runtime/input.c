@@ -313,6 +313,39 @@ static float stick_dead_get(void) {
     return stick_dead;
 }
 
+// Analog trigger activation threshold (NS2_TRIGGER_DEADZONE, 1..99 %, default 15%; YATMB #59).
+static int32_t trigger_on_val = -1;
+static unsigned trigger_on_seen;
+
+static int32_t trigger_on_get(void) {
+    unsigned ver = cfg_version();
+    if (trigger_on_val >= 0 && ver == trigger_on_seen) return trigger_on_val;
+    trigger_on_seen = ver;
+    int pct = cfg_int("NS2_TRIGGER_DEADZONE");
+    if (pct < 1) pct = 1;
+    if (pct > 99) pct = 99;
+    trigger_on_val = (int32_t)((int64_t)pct * STICK_MAX / 100);
+    return trigger_on_val;
+}
+
+// Gamepad shortcut that opens/closes the F1 overlay menu (NS2_MENU_SHORTCUT, live; YATMB #57).
+enum { MSHORT_AUTO = 0, MSHORT_COMBO, MSHORT_TOUCHPAD, MSHORT_GUIDE, MSHORT_F1_ONLY };
+static int menu_shortcut_val = -1;
+static unsigned menu_shortcut_seen;
+
+static int menu_shortcut_get(void) {
+    unsigned ver = cfg_version();
+    if (menu_shortcut_val >= 0 && ver == menu_shortcut_seen) return menu_shortcut_val;
+    menu_shortcut_seen = ver;
+    const char *v = cfg_value("NS2_MENU_SHORTCUT");
+    if (v && !SDL_strcasecmp(v, "combo")) menu_shortcut_val = MSHORT_COMBO;
+    else if (v && !SDL_strcasecmp(v, "touchpad")) menu_shortcut_val = MSHORT_TOUCHPAD;
+    else if (v && !SDL_strcasecmp(v, "guide")) menu_shortcut_val = MSHORT_GUIDE;
+    else if (v && !SDL_strcasecmp(v, "f1")) menu_shortcut_val = MSHORT_F1_ONLY;
+    else menu_shortcut_val = MSHORT_AUTO;
+    return menu_shortcut_val;
+}
+
 // One gamepad stick through the dead zone; SDL's Y grows downwards, the Switch's upwards.
 static void stick(SDL_GamepadAxis ax, SDL_GamepadAxis ay, float dead, int32_t out[2]) {
     input_pad_stick(SDL_GetGamepadAxis(pad, ax), -(int32_t)SDL_GetGamepadAxis(pad, ay), dead, out);
@@ -349,8 +382,9 @@ static int pad_has_activity(SDL_Gamepad *p) {
     if (!p || !SDL_GamepadConnected(p)) return 0;
     for (int k = PAD_SOUTH; k < PAD_ZL; k++)
         if (SDL_GetGamepadButton(p, pad_sdl[k])) return 1;
-    if (SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > TRIGGER_ON) return 1;
-    if (SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > TRIGGER_ON) return 1;
+    int32_t trig = trigger_on_get();
+    if (SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > trig) return 1;
+    if (SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > trig) return 1;
     for (int k = PAD_ZR + 1; k < PAD_COUNT; k++)
         if (SDL_GetGamepadButton(p, pad_sdl[k])) return 1;
     static const SDL_GamepadAxis axes[4] = {SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY,
@@ -559,8 +593,9 @@ static int pad_physical(uint8_t pd[PAD_COUNT]) {
     }
     if (!pad || !SDL_GamepadConnected(pad)) return 0;
     for (int p = PAD_SOUTH; p < PAD_ZL; p++) pd[p] = SDL_GetGamepadButton(pad, pad_sdl[p]);
-    pd[PAD_ZL] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > TRIGGER_ON;
-    pd[PAD_ZR] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > TRIGGER_ON;
+    int32_t trig = trigger_on_get();
+    pd[PAD_ZL] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > trig;
+    pd[PAD_ZR] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > trig;
     for (int p = PAD_ZR + 1; p < PAD_COUNT; p++) pd[p] = SDL_GetGamepadButton(pad, pad_sdl[p]);   // false without paddles
     return 1;
 }
@@ -622,14 +657,26 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     }
     script_apply(&b, sl, sr);
     rec_apply(b, sl, sr);
-    // Minus and Plus held together (gamepad or keys), or PS4/DualSense touchpad click, open or close the menu
-    static int combo_held, touchpad_held;
-    int tp = (state == 1 && pad && SDL_GamepadConnected(pad))
-               ? SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_TOUCHPAD) : 0;
+    // Gamepad shortcut to open/close the in-game menu (NS2_MENU_SHORTCUT: auto, combo, touchpad, guide, or f1 only).
+    static int combo_held, touchpad_held, guide_held;
+    int mshort = menu_shortcut_get();
+    int pad_ok = (state == 1 && pad && SDL_GamepadConnected(pad));
+    int tp = pad_ok ? SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_TOUCHPAD) : 0;
     int tp_edge = tp && !touchpad_held;
     touchpad_held = tp;
+    int gd = pad_ok ? SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_GUIDE) : 0;
+    int gd_edge = gd && !guide_held;
+    guide_held = gd;
     int32_t st[4] = {sl[0], sl[1], sr[0], sr[1]};
-    int toggle = input_menu_gate(&combo_held, menu_is_open(), &b, st) | tp_edge;
+    int toggle = 0;
+    if (mshort == MSHORT_AUTO || mshort == MSHORT_COMBO) {
+        toggle |= input_menu_gate(&combo_held, menu_is_open(), &b, st);
+    } else {
+        combo_held = 0;
+        if (menu_is_open()) { b = 0; st[0] = st[1] = st[2] = st[3] = 0; }
+    }
+    if (mshort == MSHORT_AUTO || mshort == MSHORT_TOUCHPAD) toggle |= tp_edge;
+    if (mshort == MSHORT_GUIDE) toggle |= gd_edge;
     static int overlay_held;   // L3+R3 step the performance overlay (F10)
     int overlay = input_overlay_gate(&overlay_held, &b);
     sl[0] = st[0], sl[1] = st[1], sr[0] = st[2], sr[1] = st[3];

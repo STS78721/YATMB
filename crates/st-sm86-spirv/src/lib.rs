@@ -428,6 +428,28 @@ mod tests {
     }
 
     #[test]
+    fn passthrough_mask_limits_invocations_without_losing_culling() {
+        let job: Map<String, Value> = serde_json::from_str(
+            r#"{"key":"mask","stage":"gs","geometry_version":2,"gs_input":"triangles","gs_passthrough_skip":[268435455,4294967295,4294967295,4294967295,4294967295,4294967295,4294967295,4294967295]}"#,
+        ).unwrap();
+        for (mask, pred, expected) in [(0, 7, 1), (1, 7, 1), (2, 7, 16), (1, 0, 16)] {
+            let mut code = vec![0u8; 0x50];
+            for (i, word) in [0x01001061u32, 0, 1 << 24, 7 << 24, 1].iter().enumerate() {
+                code[4*i..4*i+4].copy_from_slice(&word.to_le_bytes());
+            }
+            let mov = (1u64 << 56) | (mask << 20) | (pred << 16) | 0xf003;
+            let ast = (0xeff0u64 << 48) | (0x3a0 << 20) | 0x7ff03;
+            let exit = (0xe300u64 << 48) | 0x7000f;
+            code.extend_from_slice(&pack_cs_insts(&[mov, ast, exit]));
+            let cfg = JobConfig::parse(&job, &code).unwrap();
+            let out = compile_shader(&code, &cfg).unwrap();
+            assert_eq!(out.res_json.geometry.unwrap().invocations, expected);
+            let words = spv_words(&out.spirv);
+            assert!(words.windows(4).any(|w| w[0] == (4 << 16 | 16) && w[2] == 0 && w[3] == expected));
+        }
+    }
+
+    #[test]
     fn test_gs_passthrough_viewport_mask_and_exact_lane_mask() {
         // Minimal kind-1 v3 passthrough GS SPH (0x50 bytes):
         // word0: kind=1, ver=3 (3<<5), stage=4 (4<<10), gp_passthrough=1 (1<<24)

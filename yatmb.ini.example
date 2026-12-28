@@ -81,6 +81,10 @@ fps_limit = 60
 pad_backend = auto
 pad_layout = auto
 stick_deadzone = 8
+# trigger_deadzone = 15 (1..99 % analog trigger pull threshold for ZL/ZR)
+trigger_deadzone = 15
+# menu_shortcut = auto (options: auto [Minus+Plus or Touchpad], combo, touchpad, guide [Home/Xbox/PS], f1 [keyboard F1 only])
+menu_shortcut = auto
 # dualsense = 0 (set to 1 for native Sony DualSense haptics & adaptive triggers; also toggleable in F1 -> Controls)
 dualsense = 0
 

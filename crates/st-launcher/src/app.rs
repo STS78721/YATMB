@@ -12,12 +12,13 @@ use crate::anim;
 use crate::ini::{read_ini_settings, save_ini_settings};
 use crate::manifest::{Palette, TitleManifest, blend, with_alpha};
 use crate::pipeline::{
-    InstallStatus, PipelineProgress, SharedProgress, inspect_install_status, launch_game_process,
-    open_folder_native, spawn_prewarm_shaders, spawn_relink_pipeline, spawn_setup_pipeline,
-    sync_runtime_assets,
+    InstallStatus, PipelineProgress, SharedProgress, backup_save_profile, inspect_install_status,
+    launch_game_process, open_folder_native, reset_save_profile, spawn_prewarm_shaders,
+    spawn_relink_pipeline, spawn_setup_pipeline, sync_runtime_assets,
 };
 use crate::updater::{
-    SharedUpdateState, UpdateState, spawn_check_update, spawn_download_and_apply,
+    SharedUpdateState, UpdateState, parse_github_owner_repo, spawn_check_update,
+    spawn_check_update_silent, spawn_download_and_apply,
 };
 use crate::vulkan::{VulkanAdapter, enumerate_vulkan_adapters};
 
@@ -73,11 +74,12 @@ pub struct LauncherApp {
     banner_tex: Option<TextureHandle>,
     textures_loaded: bool,
 
-    // Live state tracking & UX polish (YATMB #49, SMPJ #2)
+    // Live state tracking & UX polish (YATMB #49, SMPJ #2, #63)
     was_pipeline_running: bool,
     running_game: Option<std::process::Child>,
     gl_guard_cleared: bool,
     console_copied_until: f64,
+    confirm_reset_save: bool,
 
     // Screenshot automation state
     screenshot_out: Option<PathBuf>,
@@ -116,6 +118,15 @@ impl LauncherApp {
             }
         });
         let update_state = Arc::new(Mutex::new(UpdateState::Idle));
+        let auto_update_disabled = std::env::var("ST_NO_AUTO_UPDATE")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if cfg.screenshot_out.is_none()
+            && !auto_update_disabled
+            && parse_github_owner_repo(&cfg.manifest.repo_url).is_some()
+        {
+            spawn_check_update_silent(cfg.manifest.clone(), Arc::clone(&update_state));
+        }
 
         Self {
             manifest: cfg.manifest,
@@ -141,6 +152,7 @@ impl LauncherApp {
             running_game: None,
             gl_guard_cleared: false,
             console_copied_until: 0.0,
+            confirm_reset_save: false,
             screenshot_out: cfg.screenshot_out,
             frame_count: 0,
             screenshot_requested: false,
@@ -449,6 +461,7 @@ impl LauncherApp {
                             .min_size(vec2(0.0, 28.0));
                         if ui.add(btn).clicked() {
                             self.tab = tab_id;
+                            self.confirm_reset_save = false;
                             if tab_id == Tab::Diagnostics {
                                 self.game_log_preview =
                                     read_latest_log_preview(&self.manifest, &self.root_dir);
@@ -1227,11 +1240,7 @@ impl LauncherApp {
                             ("7680x4320", "7680x4320 (8K)"),
                         ],
                     );
-                    self.draw_combo_setting(
-                        ui,
-                        "set_aspect",
-                        "Aspect Ratio",
-                        "aspect",
+                    let aspect_choices: &[(&str, &str)] = if self.manifest.features.hud_position {
                         &[
                             ("fit", "Fit 16:9 (Default)"),
                             ("auto", "Auto (Match Display)"),
@@ -1241,7 +1250,19 @@ impl LauncherApp {
                             ("32:9", "32:9 Super Ultrawide"),
                             ("16:10", "16:10 (Steam Deck)"),
                             ("stretch", "Stretch"),
-                        ],
+                        ]
+                    } else {
+                        &[
+                            ("fit", "Fit 16:9 (Default)"),
+                            ("stretch", "Stretch"),
+                        ]
+                    };
+                    self.draw_combo_setting(
+                        ui,
+                        "set_aspect",
+                        "Aspect Ratio",
+                        "aspect",
+                        aspect_choices,
                     );
                     if self.manifest.features.hud_position {
                         self.draw_combo_setting(
@@ -1830,6 +1851,60 @@ impl LauncherApp {
                 }
                 if ui.button("Open Saves / Profile").clicked() {
                     open_folder_native(&self.root_dir.join("profile"));
+                }
+                if ui.button("Backup Saves").clicked() {
+                    self.confirm_reset_save = false;
+                    match backup_save_profile(&self.root_dir, &self.manifest.id) {
+                        Ok(dst) => {
+                            self.status_banner = Some((
+                                format!("Backed up save profile to {}", dst.display()),
+                                true,
+                            ));
+                        }
+                        Err(e) => {
+                            self.status_banner =
+                                Some((format!("Save backup note: {e:#}"), false));
+                        }
+                    }
+                }
+                if !self.confirm_reset_save {
+                    if ui.button("Reset Save Profile").clicked() {
+                        self.confirm_reset_save = true;
+                    }
+                } else {
+                    let confirm_btn = egui::Button::new(
+                        RichText::new("Confirm Reset (Auto-Backups First)")
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(self.pal.bad);
+                    if ui.add(confirm_btn).clicked() {
+                        self.confirm_reset_save = false;
+                        match reset_save_profile(&self.root_dir, &self.manifest.id) {
+                            Ok(Some(bak)) => {
+                                self.status_banner = Some((
+                                    format!(
+                                        "Reset save profile for a fresh start (backup saved to {}).",
+                                        bak.display()
+                                    ),
+                                    true,
+                                ));
+                            }
+                            Ok(None) => {
+                                self.status_banner = Some((
+                                    "Reset save profile for a fresh start.".to_owned(),
+                                    true,
+                                ));
+                            }
+                            Err(e) => {
+                                self.status_banner =
+                                    Some((format!("Reset save profile failed: {e:#}"), false));
+                            }
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_reset_save = false;
+                    }
                 }
                 if ui.button("Open Mods").clicked() {
                     open_folder_native(&self.root_dir.join("mods"));

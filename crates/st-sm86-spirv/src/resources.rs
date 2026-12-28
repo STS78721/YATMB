@@ -173,6 +173,7 @@ pub struct ResourceMap {
     pub uses_layer_out: bool,
     pub uses_viewport_index_out: bool,
     pub uses_gs_viewport_mask: bool,
+    pub gs_mask_may_multicast: bool,
     pub uses_point_size_out: bool,
     pub uses_clip_distance_mask: u8,
     pub uses_position_in: bool,
@@ -257,7 +258,7 @@ impl ResourceMap {
         }
 
         let (geometry_version, gs_input, geometry, gs_passthrough_skip) = if let Some(gs) = &job.gs {
-            let inv = if gs.version == 2 && self.uses_gs_viewport_mask {
+            let inv = if gs.version == 2 && self.gs_mask_may_multicast {
                 16
             } else {
                 sph.map(|h| h.threads_per_input_primitive.max(1)).unwrap_or(gs.invocations)
@@ -463,6 +464,7 @@ pub fn analyze_resources(cfg: &Cfg, job: &JobConfig, sph: Option<&ShaderHeader>)
         uses_layer_out: false,
         uses_viewport_index_out: false,
         uses_gs_viewport_mask: false,
+        gs_mask_may_multicast: false,
         uses_point_size_out: false,
         uses_clip_distance_mask: 0,
         uses_position_in: false,
@@ -1603,7 +1605,7 @@ pub fn analyze_resources(cfg: &Cfg, job: &JobConfig, sph: Option<&ShaderHeader>)
 
     // Pass A: collect textures, images, sbufs, cbufs, registers, attributes
     for blk in &cfg.blocks {
-        for inst in &blk.insts {
+        for (index, inst) in blk.insts.iter().enumerate() {
             if inst.is_always_false() {
                 continue;
             }
@@ -2140,6 +2142,10 @@ pub fn analyze_resources(cfg: &Cfg, job: &JobConfig, sph: Option<&ShaderHeader>)
                         for i in 0..(cnt as u32) {
                             let off = imm + i * 4;
                             record_attr(&mut map, off, true, job.stage);
+                            if off == 0x3a0 && job.stage == Stage::Geometry {
+                                let reg = inst.rd().saturating_add(i as u8);
+                                map.gs_mask_may_multicast |= !viewport_zero_or_cull(&blk.insts[..index], reg);
+                            }
                         }
                     }
                 }
@@ -2841,6 +2847,24 @@ fn detect_first_store(cfg: &Cfg, job: &JobConfig, map: &mut ResourceMap) {
             map.first_store_addrs.insert(addr);
         }
     }
+}
+
+// Replaying a passthrough GS for inactive viewports repeats its atomics before
+// clipping. Prove masks 0/1 locally, retaining multicast on any unknown writer,
+// conditional definition or incoming value. The epilogue still applies bit 0.
+fn viewport_zero_or_cull(before: &[DecodedInst], reg: u8) -> bool {
+    if reg == RZ {
+        return true;
+    }
+    for inst in before.iter().rev() {
+        match inst.kind {
+            OpKind::Mov32i if inst.rd() == reg => return inst.is_unconditional() && inst.imm32() <= 1,
+            OpKind::Mov32i | OpKind::IaddR | OpKind::Iadd32i if inst.rd() != reg => {}
+            OpKind::Stg | OpKind::Nop | OpKind::Ast => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn record_attr(map: &mut ResourceMap, offset: u32, is_output: bool, stage: Stage) {

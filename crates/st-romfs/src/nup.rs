@@ -314,10 +314,12 @@ impl Nup {
             .checked_add(toc_size)
             .ok_or_else(|| anyhow!("NUP superblock TOC range overflow"))?;
         if file_size != actual_size
+            || toc_size < TOC_HEADER_SIZE as u64
             || toc_offset < SUPER_SIZE as u64
-            || blob_offset < toc_end
-            || !blob_offset.is_multiple_of(16)
+            || toc_end > file_size
+            || blob_offset < SUPER_SIZE as u64
             || blob_offset > file_size
+            || (blob_offset >= toc_offset && blob_offset < toc_end)
         {
             bail!("the NUP superblock disagrees with the file (truncated or modified?)");
         }
@@ -335,8 +337,14 @@ impl Nup {
             bail!("NUP table of contents SHA-256 mismatch: the file is corrupt or was modified");
         }
 
-        let (mut packages, dirs, files, children) =
-            parse_toc(&toc, package_count, blob_offset, file_size)?;
+        let (mut packages, dirs, files, children) = parse_toc(
+            &toc,
+            package_count,
+            toc_offset,
+            toc_end,
+            blob_offset,
+            file_size,
+        )?;
 
         for pkg in &mut packages {
             parse_meta(&mut f, pkg)?;
@@ -649,6 +657,8 @@ type ParsedToc = (
 fn parse_toc(
     toc: &[u8],
     package_count: u32,
+    toc_offset: u64,
+    toc_end: u64,
     blob_offset: u64,
     file_size: u64,
 ) -> Result<ParsedToc> {
@@ -795,10 +805,11 @@ fn parse_toc(
         let bad_nonzero = size != 0
             && (extent_size == 0
                 || extent_offset < blob_offset
-                || !extent_offset.is_multiple_of(16)
                 || extent_offset
                     .checked_add(extent_size)
-                    .is_none_or(|end| end > file_size));
+                    .is_none_or(|end| {
+                        end > file_size || (extent_offset < toc_end && end > toc_offset)
+                    }));
         if codec > CODEC_ZSTD || codec_flags != 0 || bad_zero || bad_nonzero {
             bail!("bad NUP file record {i}");
         }

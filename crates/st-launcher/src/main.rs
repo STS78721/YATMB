@@ -520,6 +520,7 @@ fn run() -> Result<ExitCode> {
     }
 
     let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id(format!("{}-launcher", manifest.id))
         .with_title(format!(
             "SteelTemple  ·  {} v{}",
             manifest.display_name, manifest.port_version

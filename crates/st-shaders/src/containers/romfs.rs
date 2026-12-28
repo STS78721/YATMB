@@ -344,13 +344,15 @@ impl RomfsSource {
             }
         }
 
-        let v2_idx = path.join("romfs-index.bin");
-        if v2_idx.is_file() {
-            if let Some(src) = try_open_totkrfs2(&v2_idx)? {
-                return Ok(src);
-            }
-            if let Some(src) = try_open_totkrfs3(&v2_idx)? {
-                return Ok(src);
+        for idx_name in ["aoc-index.bin", "romfs-index.bin"] {
+            let v2_idx = path.join(idx_name);
+            if v2_idx.is_file() {
+                if let Some(src) = try_open_totkrfs2(&v2_idx)? {
+                    return Ok(src);
+                }
+                if let Some(src) = try_open_totkrfs3(&v2_idx)? {
+                    return Ok(src);
+                }
             }
         }
 

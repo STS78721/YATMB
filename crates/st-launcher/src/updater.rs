@@ -236,17 +236,33 @@ pub fn check_latest_release(manifest: &TitleManifest) -> Result<UpdateState> {
 }
 
 pub fn spawn_check_update(manifest: TitleManifest, state: SharedUpdateState) {
+    spawn_check_update_inner(manifest, state, false);
+}
+
+/// Non-blocking startup update check: stays quietly Idle if offline or rate-limited
+/// instead of flashing an error banner on launch.
+pub fn spawn_check_update_silent(manifest: TitleManifest, state: SharedUpdateState) {
+    spawn_check_update_inner(manifest, state, true);
+}
+
+fn spawn_check_update_inner(manifest: TitleManifest, state: SharedUpdateState, silent: bool) {
     if let Ok(mut s) = state.lock() {
         if matches!(*s, UpdateState::Checking | UpdateState::Downloading { .. }) {
             return;
         }
-        *s = UpdateState::Checking;
+        if !silent {
+            *s = UpdateState::Checking;
+        }
     }
     thread::spawn(move || {
         let res = check_latest_release(&manifest);
         if let Ok(mut s) = state.lock() {
+            if matches!(*s, UpdateState::Downloading { .. } | UpdateState::ReadyToRestart { .. }) {
+                return;
+            }
             *s = match res {
                 Ok(next) => next,
+                Err(_) if silent => UpdateState::Idle,
                 Err(e) => UpdateState::Error(format!("{e:#}")),
             };
         }
@@ -507,6 +523,32 @@ fn collect_staged_files(base: &Path, dir: &Path, out: &mut Vec<(PathBuf, PathBuf
     Ok(())
 }
 
+fn files_identical(a: &Path, b: &Path) -> bool {
+    use std::io::Read as _;
+    let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else {
+        return false;
+    };
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (fs::File::open(a), fs::File::open(b)) else {
+        return false;
+    };
+    let mut ba = [0u8; 65536];
+    let mut bb = [0u8; 65536];
+    loop {
+        let Ok(na) = fa.read(&mut ba) else {
+            return false;
+        };
+        if na == 0 {
+            return true;
+        }
+        if fb.read_exact(&mut bb[..na]).is_err() || ba[..na] != bb[..na] {
+            return false;
+        }
+    }
+}
+
 /// Applies all files from `stage_dir` into `root` in pure Rust (zero PowerShell / zero shell scripts).
 /// On Windows, a running executable or loaded DLL cannot be overwritten in place, but NTFS/ReFS allows
 /// renaming it to `<name>.st-old` while running so the new binary can be copied directly into place,
@@ -537,6 +579,13 @@ pub fn apply_staged_tree_in_place(
         }
         let rel_low = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
         let force_rename_swap = rel_low == launcher_low && dst.exists();
+
+        // Skip rewriting byte-identical files (preserves mtimes for runtime headers/llvm so
+        // Ninja relinks in ~2 s instead of recompiling unchanged lifted .o files).
+        if !force_rename_swap && dst.is_file() && files_identical(&src, &dst) {
+            applied += 1;
+            continue;
+        }
 
         if !force_rename_swap && fs::copy(&src, &dst).is_ok() {
             applied += 1;

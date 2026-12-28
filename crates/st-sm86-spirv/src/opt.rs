@@ -2238,9 +2238,34 @@ fn rewrite_nv_iabs_patterns(ctx: &mut ModuleCtx, func: &mut Function) -> bool {
 
     let mut bitcast_src: HashMap<u32, u32> = HashMap::new();
     let mut sneg_src: HashMap<u32, u32> = HashMap::new();
+    let mut fn_vars: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for b in &func.blocks {
+        for v in &b.vars {
+            if v.op == OP_VARIABLE && v.words.len() >= 4 && v.words[3] == SC_FUNCTION {
+                fn_vars.insert(v.words[2]);
+            }
+        }
+    }
+    let mut load_key: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut cur_epoch: u32 = 1;
+    for b in &func.blocks {
+        let mut var_epoch: HashMap<u32, u32> = HashMap::new();
+        cur_epoch += 1;
+        let mut blk_epoch = cur_epoch;
         for inst in &b.insts {
-            if inst.op == OP_BITCAST && inst.words.len() == 4 {
+            if inst.op == OP_VARIABLE && inst.words.len() >= 4 && inst.words[3] == SC_FUNCTION {
+                fn_vars.insert(inst.words[2]);
+            } else if inst.op == OP_FUNCTION_CALL {
+                // OpFunctionCall invalidates same-block local load equivalence conservatively.
+                cur_epoch += 1;
+                blk_epoch = cur_epoch;
+            } else if inst.op == OP_STORE && inst.words.len() >= 3 && fn_vars.contains(&inst.words[1]) {
+                cur_epoch += 1;
+                var_epoch.insert(inst.words[1], cur_epoch);
+            } else if inst.op == OP_LOAD && inst.words.len() >= 4 && fn_vars.contains(&inst.words[3]) {
+                let ve = var_epoch.get(&inst.words[3]).copied().unwrap_or(0);
+                load_key.insert(inst.words[2], (inst.words[3], ve.max(blk_epoch)));
+            } else if inst.op == OP_BITCAST && inst.words.len() == 4 {
                 bitcast_src.insert(inst.words[2], inst.words[3]);
             } else if inst.op == OP_S_NEGATE && inst.words.len() == 4 {
                 sneg_src.insert(inst.words[2], inst.words[3]);
@@ -2266,11 +2291,21 @@ fn rewrite_nv_iabs_patterns(ctx: &mut ModuleCtx, func: &mut Function) -> bool {
         id
     };
 
+    let same_val = |a: u32, b: u32| -> bool {
+        if a == b {
+            return true;
+        }
+        match (load_key.get(&a), load_key.get(&b)) {
+            (Some(ka), Some(kb)) => ka == kb,
+            _ => false,
+        }
+    };
+
     let is_neg_of = |neg_cand: u32, pos_cand: u32| -> bool {
         let neg_raw = strip_bitcast(neg_cand);
         let pos_raw = strip_bitcast(pos_cand);
         if let Some(&orig) = sneg_src.get(&neg_raw) {
-            strip_bitcast(orig) == pos_raw
+            same_val(strip_bitcast(orig), pos_raw)
         } else {
             false
         }

@@ -1150,5 +1150,14 @@ pub fn run_mkw_shaders(cfg: &MkwShadersConfig) -> Result<()> {
     if ok_total == 0 || fail_total > 0 {
         bail!("MKW shader compilation failed ({fail_total}/{total} stages failed)");
     }
+    let pack = st_shaders::pack_shader_cache(&cfg.out_dir, false)?;
+    println!(
+        "MKW shader pack: {} ({} entries, {:.1} MiB, {} loose files folded in {} ms)",
+        pack.pack_path.display(),
+        pack.total_entries,
+        pack.pack_bytes as f64 / (1024.0 * 1024.0),
+        pack.folded_loose_files,
+        pack.elapsed_ms,
+    );
     Ok(())
 }

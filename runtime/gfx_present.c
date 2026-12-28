@@ -73,6 +73,18 @@ void gfx_window_focus_changed(int in) {
     rt_log("gfx: window %s the focus", in ? "gained" : "lost");
 }
 
+// Hard exit watchdog: guarantees the process terminates within 4 seconds even if a driver/CRT/replay lock wedges
+// during shutdown after fs_save_flush() has already committed save data (YATMB #41).
+static void exit_watchdog_main(void *arg) {
+    (void)arg;
+    plat_sleep_ms(4000);
+#ifdef _WIN32
+    TerminateProcess(GetCurrentProcess(), 0);
+#else
+    _exit(0);
+#endif
+}
+
 // The window was closed: the process ends with it, as in MNG, once a save Commit still running in the background is
 // done.
 void gfx_window_closed(void) {
@@ -81,6 +93,7 @@ void gfx_window_closed(void) {
     rt_log("gfx: window closed; exiting");
     vk_pipeline_stop_background();
     fs_save_flush();
+    plat_thread_spawn(exit_watchdog_main, NULL, "exit watchdog", 0);
     vk_pipeline_save();
     gfx_shader_fold_user_pack();
     prof_write();   // plat_exit runs no atexit handlers

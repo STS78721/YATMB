@@ -112,6 +112,7 @@ struct GfxShader {
     int has_c0;
     uint64_t origin;                                       // NVN 2 stage origin, set by note_origin (DKB_DUMP_SPV naming only)
     int prepared;
+    uint8_t stereo_backdrop;                               // FS: screen-space UE5 BasePass sky/cloud backdrop (#62)
     uint64_t variant_of;
 };
 
@@ -1055,9 +1056,10 @@ static void add_res(GfxShader *s, int kind, const char *o, const char *e) {
 
 // SPIR-V opcodes and enumerants used below (SPIR-V 1.6 specification, section 3).
 enum { OP_ENTRY_POINT = 15, OP_EXECUTION_MODE = 16, OP_TYPE_INT = 21, OP_TYPE_FLOAT = 22, OP_TYPE_VECTOR = 23,
-       OP_TYPE_ARRAY = 28, OP_TYPE_STRUCT = 30, OP_TYPE_POINTER = 32, OP_CONSTANT = 43, OP_VARIABLE = 59, OP_DECORATE = 71,
-       OP_MEMBER_DECORATE = 72,
-       DEC_BUILTIN = 11, DEC_LOCATION = 30, DEC_COMPONENT = 31, SC_INPUT = 1, SC_OUTPUT = 3, EM_LOCAL_SIZE = 17 };
+       OP_TYPE_ARRAY = 28, OP_TYPE_STRUCT = 30, OP_TYPE_POINTER = 32, OP_CONSTANT = 43, OP_VARIABLE = 59,
+       OP_ACCESS_CHAIN = 65, OP_IN_BOUNDS_ACCESS_CHAIN = 66, OP_DECORATE = 71, OP_MEMBER_DECORATE = 72,
+       DEC_BUILTIN = 11, DEC_LOCATION = 30, DEC_COMPONENT = 31, DEC_BINDING = 33, SC_INPUT = 1, SC_OUTPUT = 3,
+       EM_LOCAL_SIZE = 17, BUILTIN_FRAGCOORD = 15 };
 
 // The service emits one ordinary GS main with four execution modes. Validate those against JSON on every disk
 // load, including private/by-IID loads which have no original request. This is protocol validation, not spirv-val.
@@ -1128,9 +1130,19 @@ static void reflect_spirv(GfxShader *s) {
     uint8_t *posdesc = portable ? calloc(bound, 1) : NULL, *poshas = portable ? calloc(bound, 1) : NULL;
     uint8_t *posvar = portable ? calloc(bound, 1) : NULL;
     uint32_t *posmember = portable ? calloc(bound, sizeof *posmember) : NULL;
+    int32_t c4_binding = -1;
+    if (s->stage == GFX_STAGE_FS) {
+        for (int k = 0; k < s->nres[GFX_RES_UBO]; k++)
+            if (s->res[GFX_RES_UBO][k].slot == 4) { c4_binding = s->res[GFX_RES_UBO][k].binding; break; }
+    }
+    uint8_t *c4_idx_tag = c4_binding >= 0 ? calloc(bound, 1) : NULL;
+    uint32_t c4_var = 0;
+    int has_fragcoord = 0, c4_flags = 0;
     s->geometry_position = 0;
+    s->stereo_backdrop = 0;
     if (!loc || !packed || !ttype || !tcomps || !width || !span || !length || !array_element_span || !pointee) goto out;
     if (portable && (!posdesc || !poshas || !posvar || !posmember)) goto out;
+    if (c4_binding >= 0 && !c4_idx_tag) goto out;
     for (uint64_t i = 5; i < n;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
         if (!len || i + len > n) break;
@@ -1141,6 +1153,8 @@ static void reflect_spirv(GfxShader *s) {
         } else if (op == OP_DECORATE && len >= 4 && id < bound) {
             if (a[1] == DEC_LOCATION) loc[id] = a[2] < 32 ? (int32_t)a[2] + 1 : 0;
             else if (a[1] == DEC_COMPONENT) packed[id] = 1;
+            else if (a[1] == DEC_BUILTIN && a[2] == BUILTIN_FRAGCOORD) has_fragcoord = 1;
+            else if (c4_binding >= 0 && a[1] == DEC_BINDING && (int32_t)a[2] == c4_binding) c4_var = id;
             else if (portable && a[1] == DEC_BUILTIN && a[2] == 0) posvar[id] = 1;
             if (portable && a[1] == DEC_LOCATION && a[2] >= 32) s->geometry_position |= 4;
         } else if (portable && op == OP_MEMBER_DECORATE && len >= 5 && id < bound && a[2] == DEC_BUILTIN && a[3] == 0) {
@@ -1165,8 +1179,16 @@ static void reflect_spirv(GfxShader *s) {
                 ((width[type] == 32 && len == 4 && value &&
                   (ttype[type] == GFX_TYPE_UINT || !(value >> 31))) ||
                  (width[type] == 64 && len == 5 && (value || a[3]) &&
-                  (ttype[type] == GFX_TYPE_UINT || !(a[3] >> 31)))))
+                  (ttype[type] == GFX_TYPE_UINT || !(a[3] >> 31))))) {
                 length[a[1]] = (width[type] == 64 && a[3]) || value > 32 ? 32 : (uint8_t)value;
+                if (c4_idx_tag && width[type] == 32 && len == 4) {
+                    if (value == 135) c4_idx_tag[a[1]] = 1;
+                    else if (value == 136) c4_idx_tag[a[1]] = 2;
+                }
+            }
+        } else if (c4_var && (op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN) && len >= 6 &&
+                   a[2] == c4_var && a[4] < bound) {
+            c4_flags |= c4_idx_tag[a[4]];
         } else if (op == OP_TYPE_ARRAY && len >= 4 && id < bound && a[1] < bound) {
             ttype[id] = ttype[a[1]], tcomps[id] = tcomps[a[1]], width[id] = width[a[1]];
             // A scalar/vector array consumes one location per element, including nested arrays (Vulkan Shader
@@ -1215,9 +1237,11 @@ static void reflect_spirv(GfxShader *s) {
         }
         i += len;
     }
+    if (s->stage == GFX_STAGE_FS && has_fragcoord && s->in_mask == 0 && (s->out_mask & 0xFu) == 0xFu && c4_flags == 3)
+        s->stereo_backdrop = 1;
 out:
     free(loc), free(packed), free(ttype), free(tcomps), free(width), free(span), free(length), free(array_element_span), free(pointee);
-    free(posdesc), free(poshas), free(posvar), free(posmember);
+    free(posdesc), free(poshas), free(posvar), free(posmember), free(c4_idx_tag);
 }
 
 // This ABI field is an exact JSON integer, not a numeric prefix such as 1.5 or 1e1. Missing means legacy version 0.
@@ -3418,6 +3442,8 @@ uint32_t gfx_shader_outputs(const GfxShader *s, GfxShaderIo io[32]) {
 }
 
 void gfx_shader_local_size(const GfxShader *s, uint32_t local[3]) { memcpy(local, s->local, sizeof s->local); }
+
+int gfx_shader_stereo_backdrop(const GfxShader *s) { return s ? s->stereo_backdrop : 0; }
 
 // ---- answers met in play
 // The translated-shader key includes the answers a draw's state implies, so a translation made without play (the

@@ -4386,7 +4386,7 @@ static struct {
     int threads;
     PlatThread *th[LB_MAX_THREADS];
     uint8_t clamp, poly, minus_w, samples;             // library state (GKey fields)
-    double t0, ms[3];                                  // ms: build time per kind (vertex, fragment, compute)
+    double t0, max_ms, ms[3];                          // ms: build time per kind (vertex, fragment, compute)
     // warmed: driver cache only; nolib: vertex and fragment variants skipped with the graphics pipeline library off
     uint64_t built[3], have[3], fail[3], warmed[3], noshader, nolib, done, cs_draw;
     double warm_ms[3];
@@ -4896,8 +4896,13 @@ static void cs_warm_stop(void) {
 // cache lock contention; merged into P.cache and saved to pipeline-cache.bin when all workers finish).
 static void lb_warm_worker(void *arg) {
     VkPipelineCache local_cache = arg ? *(VkPipelineCache *)arg : P.cache;
-    int progress_step = LB.n <= 8000 ? 500 : 4000;
+    int progress_step = LB.n <= 2000 ? 50 : LB.n <= 8000 ? 250 : 1000;
     for (;;) {
+        if (__atomic_load_n(&LB.stop, __ATOMIC_ACQUIRE)) return;
+        if (LB.max_ms > 0.0 && (now_ms() - LB.t0) >= LB.max_ms) {
+            plat_xchg32(&LB.stop, 1);
+            return;
+        }
         size_t i = (size_t)plat_inc64(&LB.next) - 1;
         if (i >= LB.n) return;
         int owned = 0;
@@ -4966,11 +4971,34 @@ static void lb_warm_prepared(const char *dir) {
         free(LB.e), LB.e = NULL;
         return;
     }
-    LB.n = n, LB.idle = 0, LB.t0 = now_ms();
+    // Stable-partition by priority (prio 0 = recorded gameplay shaders first, then 1, then 2+)
+    // so any time-bounded offline warm always compiles active gameplay compute shaders first.
+    if (n > 1) {
+        GfxWarmEnt *sorted = malloc(n * sizeof *sorted);
+        if (sorted) {
+            size_t out_i = 0;
+            for (int pr = 0; pr <= 2; pr++) {
+                for (size_t i = 0; i < n; i++) {
+                    int p = LB.e[i].prio > 2 ? 2 : (int)LB.e[i].prio;
+                    if (p == pr) sorted[out_i++] = LB.e[i];
+                }
+            }
+            free(LB.e);
+            LB.e = sorted;
+        }
+    }
+    const char *ms_env = cfg_get("TOTK_WARM_MAX_SECS");
+    double max_secs = (ms_env && *ms_env) ? atof(ms_env) : 0.0;
+    LB.n = n, LB.idle = 0, LB.next = 0, LB.done = 0, LB.stop = 0;
+    LB.t0 = now_ms();
+    LB.max_ms = max_secs > 0.0 ? max_secs * 1000.0 : 0.0;
     static const uint32_t no_pr[16], no_fs[4];
     lb_state(no_pr, no_fs);
+    float mem_used = 0.0f, mem_total = 0.0f, mem_proc = 0.0f;
+    plat_mem_info(&mem_used, &mem_total, &mem_proc);
+    int max_threads = (mem_total > 0.0f && mem_total <= 18.0f) ? 6 : 12;
     int cpus = (int)plat_cpu_usable(), k = 0;
-    if (cpus > 16) cpus = 16;   // cap worker fan-out to avoid driver thread-pool thrashing
+    if (cpus > max_threads) cpus = max_threads;   // bound concurrent driver compiler heaps & RAM footprint
     if ((size_t)cpus > n) cpus = (int)n;
     PlatThread *t[64];
     VkPipelineCache local_caches[64];
@@ -5001,16 +5029,21 @@ static void lb_warm_prepared(const char *dir) {
     }
     for (uint32_t i = 0; i < n_merge; i++) vkDestroyPipelineCache(P.device, to_merge[i], NULL);
     vk_pipeline_save_cache();
-    if (n_cs > 0) cs_warm_write_stamp((uint32_t)n_cs);
+    int capped = (__atomic_load_n(&LB.stop, __ATOMIC_ACQUIRE) != 0 && LB.done < LB.n);
+    if (n_cs > 0 && !capped) cs_warm_write_stamp((uint32_t)n_cs);
 
-    lb_report("preparation done");
-    if (LB.nolib)
+    lb_report(capped ? "preparation time-capped" : "preparation done");
+    if (capped)
+        printf("warm-shaders: saved %llu/%zu compute variants into pipeline-cache.bin on %d threads in %.1fs "
+               "(time budget reached; remaining variants compile on first use)\n",
+               (unsigned long long)LB.done, n, k, (now_ms() - LB.t0) / 1000.0);
+    else if (LB.nolib)
         printf("prepare-shaders: %zu variants on %d threads in %.0f ms, %llu vertex/fragment variants skipped (graphics "
                "pipeline library off, they build at their first draw)\n", n, k, now_ms() - LB.t0, (unsigned long long)LB.nolib);
     else
         printf("prepare-shaders: %zu variants built into pipeline-cache.bin on %d threads in %.0f ms\n", n, k, now_ms() - LB.t0);
     fflush(stdout);
-    free(LB.e), LB.e = NULL, LB.n = 0, LB.next = 0, LB.done = 0;
+    free(LB.e), LB.e = NULL, LB.n = 0, LB.next = 0, LB.done = 0, LB.stop = 0, LB.max_ms = 0.0;
 }
 
 // totk.exe --prepare-shaders (tools/prepare_shaders.py): the device sets the translator's host answers (they are in every

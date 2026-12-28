@@ -1001,6 +1001,11 @@ fn run_setup_pipeline_inner(
         );
         src_romfs.clone()
     };
+    let _ = fs::create_dir_all(root.join("work"));
+    let _ = fs::write(
+        root.join("work").join(".st-romfs-path"),
+        effective_romfs.display().to_string(),
+    );
 
     // Automatic Pure-Rust runtime NRO0 -> subsdk0 capture pass when the dump's ExeFS omits subsdk0
     // (e.g., Camelot titles like Mario Tennis Fever whose `basic.nrs` NRO0 lives inside RomFS archive `42`).
@@ -1238,34 +1243,68 @@ fn run_setup_pipeline_inner(
         false
     };
 
-    // Step 4: Lift ARM64 -> C
+    // Step 4: Lift ARM64 -> C (skip cleanly if existing lifted C already matches ExeFS + patches + NROs)
     let gen_dir = root.join("work").join("generated").join(&manifest.id);
     let build_out = root.join("work").join("build").join(&manifest.id);
     fs::create_dir_all(&gen_dir)?;
     fs::create_dir_all(&build_out)?;
 
-    set_stage(prog, "4/5 Lifting ARM64 modules to native C...", 0.60);
-    let mut lift_args = vec![
-        "lift".to_owned(),
-        "--exefs".to_owned(),
-        exefs_dir.display().to_string(),
-        "--out".to_owned(),
-        gen_dir.display().to_string(),
-        "--modules".to_owned(),
-        manifest.modules.join(","),
-    ];
-    if use_nro_dir {
-        lift_args.push("--nro-dir".to_owned());
-        lift_args.push(nro_dir.display().to_string());
-    }
-    if !manifest.patches_file.trim().is_empty() {
-        let patches = bundle_dir.join(&manifest.patches_file);
-        if patches.is_file() {
+    let patches_opt = if !manifest.patches_file.trim().is_empty() {
+        let p = bundle_dir.join(&manifest.patches_file);
+        p.is_file().then_some(p)
+    } else {
+        None
+    };
+    let lift_stamp_path = gen_dir.join(".st-lift-stamp");
+    let expected_lift_stamp = compute_lift_stamp(
+        &manifest.modules,
+        &expected,
+        patches_opt.as_deref(),
+        use_nro_dir.then_some(nro_dir.as_path()),
+        &st_recomp,
+    );
+    let lift_ready = lift_stamp_path.is_file()
+        && gen_dir.join("layout.json").is_file()
+        && manifest
+            .modules
+            .iter()
+            .all(|m| gen_dir.join(m).join("manifest.json").is_file())
+        && fs::read_to_string(&lift_stamp_path)
+            .ok()
+            .is_some_and(|s| s.trim() == expected_lift_stamp);
+
+    if lift_ready {
+        set_stage(
+            prog,
+            "4/5 Lifted C modules already up to date (fast relink)...",
+            0.70,
+        );
+        push_log(
+            prog,
+            "Skipping ARM64 re-lift: existing generated C matches ExeFS, patches, and toolchain.",
+        );
+    } else {
+        set_stage(prog, "4/5 Lifting ARM64 modules to native C...", 0.60);
+        let mut lift_args = vec![
+            "lift".to_owned(),
+            "--exefs".to_owned(),
+            exefs_dir.display().to_string(),
+            "--out".to_owned(),
+            gen_dir.display().to_string(),
+            "--modules".to_owned(),
+            manifest.modules.join(","),
+        ];
+        if use_nro_dir {
+            lift_args.push("--nro-dir".to_owned());
+            lift_args.push(nro_dir.display().to_string());
+        }
+        if let Some(ref patches) = patches_opt {
             lift_args.push("--patches".to_owned());
             lift_args.push(patches.display().to_string());
         }
+        run_streaming_command(&st_recomp, &lift_args, root, &[], prog)?;
+        let _ = fs::write(&lift_stamp_path, format!("{expected_lift_stamp}\n"));
     }
-    run_streaming_command(&st_recomp, &lift_args, root, &[], prog)?;
 
     // Step 5: Compile & link via st-recomp build
     set_stage(
@@ -1521,7 +1560,7 @@ pub fn run_prepare_headless(
     }));
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let printer = spawn_progress_printer(Arc::clone(&warm), 0.9, 0.1, Arc::clone(&done));
-    let warm_res = run_prewarm_inner(manifest, root, bundle_dir, &warm);
+    let warm_res = run_prewarm_inner(manifest, root, bundle_dir, &warm, true);
     done.store(true, Ordering::Release);
     let _ = printer.join();
     if let Err(err) = warm_res {
@@ -1544,6 +1583,128 @@ pub fn spawn_relink_pipeline(
     spawn_setup_pipeline(manifest, root.clone(), bundle_dir, root, prog);
 }
 
+fn compute_lift_stamp(
+    modules: &[String],
+    expected_json: &Path,
+    patches: Option<&Path>,
+    nro_dir: Option<&Path>,
+    st_recomp: &Path,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"st-lift-stamp-v1\n");
+    h.update(modules.join(",").as_bytes());
+    h.update(b"\n");
+    if let Ok(bytes) = fs::read(expected_json) {
+        h.update(&bytes);
+    }
+    h.update(b"\n");
+    if let Some(p) = patches
+        && let Ok(bytes) = fs::read(p)
+    {
+        h.update(&bytes);
+    }
+    h.update(b"\n");
+    if let Some(dir) = nro_dir
+        && let Ok(rd) = fs::read_dir(dir)
+    {
+        let mut names: Vec<(String, u64)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|x| x.eq_ignore_ascii_case("nro"))
+                {
+                    let len = e.metadata().ok().map(|m| m.len()).unwrap_or(0);
+                    Some((e.file_name().to_string_lossy().into_owned(), len))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        names.sort();
+        for (n, len) in names {
+            h.update(n.as_bytes());
+            h.update(&len.to_le_bytes());
+        }
+    }
+    // Include st-recomp's reported version string so lifter codegen bumps re-lift cleanly,
+    // while runtime-only or launcher-only point updates skip re-lifting.
+    let ver = Command::new(st_recomp)
+        .arg("--version")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+    h.update(ver.as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize> {
+    let mut files = 0usize;
+    fs::create_dir_all(dst).with_context(|| format!("create {}", dst.display()))?;
+    for entry in fs::read_dir(src).with_context(|| format!("read {}", src.display()))? {
+        let entry = entry?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        if sp.is_dir() {
+            files += copy_dir_recursive(&sp, &dp)?;
+        } else if sp.is_file() {
+            fs::copy(&sp, &dp)
+                .with_context(|| format!("copy {} -> {}", sp.display(), dp.display()))?;
+            files += 1;
+        }
+    }
+    Ok(files)
+}
+
+fn backup_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{secs}")
+}
+
+/// Copies `root/profile` into a timestamped folder under `root/profile-backups/`.
+pub fn backup_save_profile(root: &Path, title_id: &str) -> Result<PathBuf> {
+    let profile_dir = root.join("profile");
+    if !profile_dir.is_dir() {
+        bail!("No save profile folder exists yet at {}", profile_dir.display());
+    }
+    let backups_root = root.join("profile-backups");
+    let dst = backups_root.join(format!("{title_id}-backup-{}", backup_timestamp()));
+    let copied = copy_dir_recursive(&profile_dir, &dst)?;
+    if copied == 0 {
+        let _ = fs::remove_dir_all(&dst);
+        bail!("Save profile folder is currently empty (nothing to back up).");
+    }
+    Ok(dst)
+}
+
+/// Automatically backs up `root/profile` first (if non-empty), then resets `profile/save` and
+/// `profile/save-tx` so the game starts cleanly with a fresh save profile (YATMB #63).
+pub fn reset_save_profile(root: &Path, title_id: &str) -> Result<Option<PathBuf>> {
+    let profile_dir = root.join("profile");
+    let backup = if profile_dir.is_dir() {
+        match backup_save_profile(root, title_id) {
+            Ok(p) => Some(p),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    for sub in ["save", "save-tx"] {
+        let p = profile_dir.join(sub);
+        if p.exists() {
+            fs::remove_dir_all(&p)
+                .with_context(|| format!("remove {} while resetting save profile", p.display()))?;
+        }
+    }
+    Ok(backup)
+}
+
 pub fn spawn_prewarm_shaders(
     manifest: TitleManifest,
     root: PathBuf,
@@ -1562,7 +1723,7 @@ pub fn spawn_prewarm_shaders(
     }
 
     thread::spawn(move || {
-        let res = run_prewarm_inner(&manifest, &root, &bundle_dir, &prog);
+        let res = run_prewarm_inner(&manifest, &root, &bundle_dir, &prog, false);
         if let Ok(mut p) = prog.lock() {
             p.running = false;
             match res {
@@ -1581,11 +1742,78 @@ pub fn spawn_prewarm_shaders(
     });
 }
 
+fn compute_prewarm_stamp(
+    root: &Path,
+    romfs: &Path,
+    sh: &crate::manifest::ShaderPrewarmConfig,
+    st_recomp: &Path,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"st-prewarm-stamp-v1\n");
+    for xid_cand in [root.join("ns2_xlate.id"), root.join("bin").join("ns2_xlate.id")] {
+        if let Ok(bytes) = fs::read(&xid_cand) {
+            h.update(&bytes);
+            break;
+        }
+    }
+    h.update(b"\n");
+    let romfs_idx = root.join("romfs-index.bin");
+    if let Ok(bytes) = fs::read(&romfs_idx) {
+        h.update(&bytes);
+    } else if romfs.is_dir() {
+        for name in ["index.json", "romfs-index.bin", "romfs.bin"] {
+            if let Ok(meta) = fs::metadata(romfs.join(name)) {
+                h.update(name.as_bytes());
+                h.update(&meta.len().to_le_bytes());
+            }
+        }
+    } else if let Ok(meta) = fs::metadata(romfs) {
+        h.update(&meta.len().to_le_bytes());
+    }
+    h.update(b"\n");
+    if let Ok(rd) = fs::read_dir(root) {
+        let mut aocs: Vec<(String, u64)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().starts_with("aoc-"))
+                {
+                    let sz = fs::metadata(p.join("romfs.bin")).map(|m| m.len()).unwrap_or(0);
+                    Some((e.file_name().to_string_lossy().into_owned(), sz))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        aocs.sort();
+        for (n, sz) in aocs {
+            h.update(n.as_bytes());
+            h.update(&sz.to_le_bytes());
+        }
+    }
+    h.update(b"\n");
+    h.update(if sh.separate_samplers { b"1" } else { b"0" });
+    h.update(if sh.no_iostore { b"1" } else { b"0" });
+    h.update(&sh.max_code_bytes.unwrap_or(0).to_le_bytes());
+    let ver = Command::new(st_recomp)
+        .arg("--version")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+    h.update(ver.as_bytes());
+    hex::encode(h.finalize())
+}
+
 fn run_prewarm_inner(
     manifest: &TitleManifest,
     root: &Path,
     bundle_dir: &Path,
     prog: &SharedProgress,
+    skip_if_fresh: bool,
 ) -> Result<()> {
     let exe = root.join(manifest.platform_exe_name());
     if !exe.is_file() {
@@ -1604,6 +1832,12 @@ fn run_prewarm_inner(
         .filter(|p| p.is_dir())
     {
         loose
+    } else if let Some(saved) = fs::read_to_string(root.join("work").join(".st-romfs-path"))
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.exists())
+    {
+        saved
     } else {
         root.join("romfs")
     };
@@ -1696,6 +1930,30 @@ fn run_prewarm_inner(
     }
 
     if let Some(st_recomp) = find_st_recomp(root, bundle_dir) {
+        let work_dir = root.join("work");
+        let prewarm_stamp_path = work_dir.join(".st-prewarm-stamp");
+        let expected_prewarm_stamp = compute_prewarm_stamp(root, &romfs, sh, &st_recomp);
+        let pack_ok = fs::metadata(root.join("shader-cache").join("shader-cache.pack"))
+            .map(|m| m.len() > 16)
+            .unwrap_or(false);
+        let prepared_ok = fs::metadata(root.join("shader-prepared.bin"))
+            .map(|m| m.len() > 16)
+            .unwrap_or(false);
+        let stamp_matches = pack_ok
+            && prepared_ok
+            && fs::read_to_string(&prewarm_stamp_path)
+                .ok()
+                .is_some_and(|s| s.trim() == expected_prewarm_stamp);
+        if skip_if_fresh && stamp_matches {
+            push_log(
+                prog,
+                "Shader cache already matches current translator & RomFS (shader-cache.pack up to date); skipping rescan."
+                    .to_owned(),
+            );
+            set_stage(prog, "Shader cache already up to date", 0.95);
+            return Ok(());
+        }
+
         set_stage(
             prog,
             format!(
@@ -1772,6 +2030,8 @@ fn run_prewarm_inner(
 
         // Warm the GPU Vulkan driver's compute pipeline cache offline (per-thread VkPipelineCaches merged into
         // pipeline-cache.bin) so first-time UE5 Niagara/post-process compute shaders never hitch during gameplay.
+        // Cap automatic headless --prepare warming at 45s (GUI button at 90s) unless overridden by TOTK_WARM_MAX_SECS
+        // so compact titles warm 100% in seconds while massive UE5 titles (6,500+ CS) never stall at 99%.
         if root.join("shader-prepared.bin").is_file() {
             set_stage(
                 prog,
@@ -1781,8 +2041,13 @@ fn run_prewarm_inner(
                 ),
                 0.88,
             );
+            let warm_budget = std::env::var("TOTK_WARM_MAX_SECS")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| if skip_if_fresh { "45".to_owned() } else { "90".to_owned() });
             let env_warm = [
                 ("TOTK_WARM_COMPUTE_ONLY", "1".to_owned()),
+                ("TOTK_WARM_MAX_SECS", warm_budget),
                 ("TOTK_VOLUME", "0".to_owned()),
                 ("NS2_VOLUME", "0".to_owned()),
             ];
@@ -1801,6 +2066,16 @@ fn run_prewarm_inner(
                     ),
                 );
             }
+        }
+        if fs::metadata(root.join("shader-cache").join("shader-cache.pack"))
+            .map(|m| m.len() > 16)
+            .unwrap_or(false)
+            && fs::metadata(root.join("shader-prepared.bin"))
+                .map(|m| m.len() > 16)
+                .unwrap_or(false)
+        {
+            let _ = fs::create_dir_all(&work_dir);
+            let _ = fs::write(&prewarm_stamp_path, format!("{expected_prewarm_stamp}\n"));
         }
         return Ok(());
     }

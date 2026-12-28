@@ -796,8 +796,8 @@ fn run() -> Result<ExitCode> {
                             && p.file_name()
                                 .and_then(|n| n.to_str())
                                 .is_some_and(|n| n.to_ascii_lowercase().starts_with("aoc-"))
-                            && p.join("romfs.bin").is_file()
-                            && (p.join("aoc-index.bin").is_file() || p.join("index.json").is_file())
+                            && (p.join("aoc-index.bin").is_file()
+                                || (p.join("romfs.bin").is_file() && p.join("index.json").is_file()))
                     })
                     .collect();
                 aocs.sort();

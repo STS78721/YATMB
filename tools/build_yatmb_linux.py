@@ -184,6 +184,7 @@ Name=SteelTemple YATMB
 Comment=Yoshi and the Mysterious Book PC Launcher and Setup Hub
 Exec=AppRun
 Icon=steeltemple-yatmb
+StartupWMClass=yatmb-launcher
 Categories=Game;
 Terminal=false
 """
@@ -821,6 +822,8 @@ def stage_sources_and_assets(appdir: Path, sysroot: Path, dl_dir: Path, work_dir
     (appdir / "title.json").write_text(json.dumps(title_data, indent=2) + "\n", encoding="utf-8")
 
     shutil.copy2(ROOT / "yatmb.ini.example", appdir / "yatmb.ini.example")
+    if (ROOT / "recomplauncher.json").is_file():
+        shutil.copy2(ROOT / "recomplauncher.json", appdir / "recomplauncher.json")
     (appdir / "VERSION").write_text(ver + "\n", encoding="utf-8")
     shutil.copy2(ROOT / "LICENSE", appdir / "LICENSE")
     shutil.copy2(ROOT / "THIRD_PARTY_NOTICES.md", appdir / "THIRD_PARTY_NOTICES.md")

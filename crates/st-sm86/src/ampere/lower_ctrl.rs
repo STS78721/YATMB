@@ -277,11 +277,16 @@ impl<'a> LowerCtx<'a> {
                     target: target / 16,
                 });
                 self.emit(0xe240_0000_0000_000fu64 | branch_predicate);
-                if self.computed_branch
-                    && target == (index as i64) * 16
-                    && branch_predicate == (7u64 << 16)
-                {
-                    return InsnFlow::Finish(index);
+                if target == (index as i64) * 16 && branch_predicate == (7u64 << 16) {
+                    if self.computed_branch {
+                        return InsnFlow::Finish(index);
+                    }
+                    let only_nops = self.code[(index as usize + 1)..]
+                        .iter()
+                        .all(|k| k.bits(0, 12) == 0x918 || k.bits(12, 4) == 15);
+                    if only_nops {
+                        return InsnFlow::Finish(index);
+                    }
                 }
                 InsnFlow::Break
             }

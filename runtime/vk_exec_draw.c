@@ -183,7 +183,7 @@ static struct {
 // handles. sup and c0: the support inputs and the base instance count too. p: storage buffers whose address the shader
 // loads from a user uniform block; the address read from the block counts too. ok 0: never skipped (too many
 // descriptors or such buffers).
-#define RS_PTRS 32
+#define RS_PTRS 64
 typedef struct { uint32_t off, len; } RsRange;
 typedef struct { int st; const GfxShaderRes *res; int tex; } RsPtr;   // tex: a texture handle (ubo_handle)
 typedef struct { uint32_t n, bytes; uint8_t sup, c0, ok, np; RsPtr p[RS_PTRS]; RsRange r[]; } RsList;
@@ -279,17 +279,27 @@ static uint8_t *scratch_aligned(VkExec *ex, uint64_t size, uint64_t align, VkBuf
                                           VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                           VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT};
-        // Prefer host-visible device-local (ReBAR) memory for GPU-read transient buffers (c0, support, UBOs, IBs),
-        // cleanly falling back to host memory on GPUs without ReBAR or when the BAR aperture is full.
-        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
-                                      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
-                                               VMA_ALLOCATION_CREATE_MAPPED_BIT};
+        // Prefer host-visible device-local (ReBAR) memory only when the GPU exposes full ReBAR (>= 512 MiB) or UMA;
+        // on 214-256 MiB non-ReBAR PCIe apertures, use host memory so transient scratch never saturates heap 2 (#64).
+        VkCtx *vc = vk_ctx();
+        uint64_t rebar_mib = 0;
+        for (uint32_t ti = 0; ti < vc->mem_props.memoryTypeCount; ti++) {
+            VkMemoryPropertyFlags pf = vc->mem_props.memoryTypes[ti].propertyFlags;
+            if ((pf & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) ==
+                (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+                uint64_t mib = vc->mem_props.memoryHeaps[vc->mem_props.memoryTypes[ti].heapIndex].size >> 20;
+                if (mib > rebar_mib) rebar_mib = mib;
+            }
+        }
+        VmaAllocationCreateInfo ai = {
+            .usage = rebar_mib >= 512 ? VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE : VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+            .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
         VmaAllocationInfo info;
-        VkResult res = vmaCreateBuffer(vk_ctx()->vma, &bi, &ai, &c->buf, &c->alloc, &info);
+        VkResult res = vmaCreateBuffer(vc->vma, &bi, &ai, &c->buf, &c->alloc, &info);
         if (res != VK_SUCCESS) {
             ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
             ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-            res = vmaCreateBuffer(vk_ctx()->vma, &bi, &ai, &c->buf, &c->alloc, &info);
+            res = vmaCreateBuffer(vc->vma, &bi, &ai, &c->buf, &c->alloc, &info);
         }
         if (res != VK_SUCCESS) rt_fatal("vk: transient buffer of %llu bytes failed (%d)", (unsigned long long)n, (int)res);
         c->map = info.pMappedData, c->size = n, c->used = 0, c->flushed = 0;
@@ -436,7 +446,7 @@ static const struct { VkImageType t; VkImageViewType vt; uint32_t layers; VkSamp
 
 // A 1x1 stand-in image of view type dinfo[i] in `fmt`, moved to GENERAL by the upload batch (which reaches the queue before
 // the submission that uses it). *sview is the view a storage descriptor takes (a cube becomes a 2D array).
-static void make_dummy(int i, VkFormat fmt, VkImage *image, VmaAllocation *alloc, VkImageView *view, VkImageView *sview) {
+static int try_make_dummy(int i, VkFormat fmt, VkImage *image, VmaAllocation *alloc, VkImageView *view, VkImageView *sview) {
     VkCtx *c = vk_ctx();
     int ms = dinfo[i].s != VK_SAMPLE_COUNT_1_BIT;
     VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = dinfo[i].f, .imageType = dinfo[i].t,
@@ -445,15 +455,24 @@ static void make_dummy(int i, VkFormat fmt, VkImage *image, VmaAllocation *alloc
                             .usage = VK_IMAGE_USAGE_SAMPLED_BIT | (ms ? 0 : VK_IMAGE_USAGE_STORAGE_BIT),
                             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     VmaAllocationCreateInfo ia = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-    if (vmaCreateImage(c->vma, &ii, &ia, image, alloc, NULL) != VK_SUCCESS) rt_fatal("vk: stand-in image %d failed", i);
+    if (vmaCreateImage(c->vma, &ii, &ia, image, alloc, NULL) != VK_SUCCESS) return 0;
     VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = *image,
                                 .viewType = dinfo[i].vt, .format = fmt,
                                 .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, dinfo[i].layers}};
-    if (vkCreateImageView(c->device, &vi, NULL, view) != VK_SUCCESS) rt_fatal("vk: stand-in view failed");
+    if (vkCreateImageView(c->device, &vi, NULL, view) != VK_SUCCESS) {
+        vmaDestroyImage(c->vma, *image, *alloc);
+        *image = VK_NULL_HANDLE, *alloc = NULL;
+        return 0;
+    }
     *sview = *view;
     if (!ms && (dinfo[i].vt == VK_IMAGE_VIEW_TYPE_CUBE || dinfo[i].vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)) {
         vi.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-        if (vkCreateImageView(c->device, &vi, NULL, sview) != VK_SUCCESS) rt_fatal("vk: stand-in view failed");
+        if (vkCreateImageView(c->device, &vi, NULL, sview) != VK_SUCCESS) {
+            vkDestroyImageView(c->device, *view, NULL);
+            vmaDestroyImage(c->vma, *image, *alloc);
+            *image = VK_NULL_HANDLE, *alloc = NULL, *view = VK_NULL_HANDLE, *sview = VK_NULL_HANDLE;
+            return 0;
+        }
     }
     VkImageMemoryBarrier2 bar = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
                                  .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -465,6 +484,11 @@ static void make_dummy(int i, VkFormat fmt, VkImage *image, VmaAllocation *alloc
     VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &bar};
     vkCmdPipelineBarrier2(cb, &di);
     vk_upload_end();
+    return 1;
+}
+
+static void make_dummy(int i, VkFormat fmt, VkImage *image, VmaAllocation *alloc, VkImageView *view, VkImageView *sview) {
+    if (!try_make_dummy(i, fmt, image, alloc, view, sview)) rt_fatal("vk: stand-in image/view %d failed", i);
 }
 
 // Storage image stand-ins in the format a shader declares (GfxShaderRes.format: Ryujinx TextureFormat order); Vulkan wants
@@ -484,13 +508,24 @@ static struct { int used, di; VkFormat fmt; VkImage image; VmaAllocation alloc; 
 static VkImageView storage_dummy(int di, int code) {
     VkFormat fmt = code > 0 && code < 40 ? tex_format[code] : VK_FORMAT_R8G8B8A8_UNORM;
     if (fmt == VK_FORMAT_R8G8B8A8_UNORM || dinfo[di].s != VK_SAMPLE_COUNT_1_BIT) return Z.img[di].sview;
+    for (int i = 0; i < 48 && SD[i].used; i++) {
+        if (SD[i].di == di && SD[i].fmt == fmt) return SD[i].sview ? SD[i].sview : Z.img[di].sview;
+    }
+    VkCtx *c = vk_ctx();
+    VkFormatProperties fp;
+    vkGetPhysicalDeviceFormatProperties(c->phys, fmt, &fp);
+    VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
     for (int i = 0; i < 48; i++) {
         if (!SD[i].used) {
             SD[i].used = 1, SD[i].di = di, SD[i].fmt = fmt;
-            make_dummy(di, fmt, &SD[i].image, &SD[i].alloc, &SD[i].view, &SD[i].sview);
+            if ((fp.optimalTilingFeatures & need) != need ||
+                !try_make_dummy(di, fmt, &SD[i].image, &SD[i].alloc, &SD[i].view, &SD[i].sview)) {
+                SD[i].image = VK_NULL_HANDLE, SD[i].alloc = NULL;
+                SD[i].view = VK_NULL_HANDLE, SD[i].sview = VK_NULL_HANDLE;
+                return Z.img[di].sview;
+            }
             return SD[i].sview;
         }
-        if (SD[i].di == di && SD[i].fmt == fmt) return SD[i].sview;
     }
     return Z.img[di].sview;
 }
@@ -1621,6 +1656,11 @@ static VkBufferView texel_buf_info(VkExec *ex, const GfxShaderRes *r, uint64_t h
     return zbuf_view_for(r, storage);
 }
 
+// When non-zero during bind_resources(), the active graphics draw is a UE5 BasePass screen-space sky/cloud backdrop
+// under native stereo (#62): ubo_info() shifts c4[135].x (View.ViewRectMin.x) by +0.5 * shear * view_w on a scratch
+// copy so the clouds sit at infinity disparity behind the farthest 3D islands instead of flat at screen depth.
+static int stereo_backdrop_active;
+
 static VkDescriptorBufferInfo ubo_info(VkExec *ex, int st, int slot) {
     if (!__atomic_load_n(&LIM.ubo_max, __ATOMIC_ACQUIRE)) limits_init();
     uint64_t max = LIM.ubo_max, align = LIM.ubo_align;
@@ -1681,6 +1721,40 @@ static VkDescriptorBufferInfo ubo_info(VkExec *ex, int st, int slot) {
         return (VkDescriptorBufferInfo){b, o, sizeof blk};
     } else if (slot >= 3 && slot - 3 < 18) {
         const p_bind_buf *b = &ex->ubo[st][slot - 3];
+        if (stereo_backdrop_active && st == NVN_STAGE_FS && slot == 4 && b->size >= 137u * 16u) {
+            uint64_t len = b->size < max ? b->size : max;
+            const uint8_t *src = vk_usnap_bytes(b->addr, len);
+            if (!src && plat_mem_readable(b->addr, len)) src = (const uint8_t *)(uintptr_t)b->addr;
+            if (src) {
+                float rect_x, rect_y, view_w, inv_w;
+                memcpy(&rect_x, src + 135u * 16u + 0u, 4);
+                memcpy(&rect_y, src + 135u * 16u + 4u, 4);
+                memcpy(&view_w, src + 136u * 16u + 0u, 4);
+                memcpy(&inv_w, src + 136u * 16u + 8u, 4);
+                if (view_w > 16.0f && fabsf(view_w * inv_w - 1.0f) < 0.02f) {
+                    StereoSettings set;
+                    stereo_settings(&set);
+                    int over_under = stereo_over_under();
+                    int half = over_under ? (rect_y >= (float)ex->pass_h * 0.25f) : (rect_x >= (float)ex->pass_w * 0.25f);
+                    int eye = set.swap ? !half : half;   // 0: left, 1: right
+                    float shear = eye ? set.depth : -set.depth;
+                    float new_rect_x = rect_x + 0.5f * shear * view_w;
+                    static int logged;
+                    if (logged < 2) {
+                        logged++;
+                        rt_log("stereo: sky/cloud backdrop shift (%s half=%d eye=%d view=%.0fx%.0f rect_x %.1f->%.1f shear=%+.4f)",
+                               over_under ? "ou" : "sbs", half, eye, view_w, (float)ex->pass_h, rect_x, new_rect_x, shear);
+                    }
+                    VkBuffer sb;
+                    VkDeviceSize so;
+                    RS.volatile_ = 1;
+                    uint8_t *dst = scratch(ex, len, &sb, &so);
+                    memcpy(dst, src, len);
+                    memcpy(dst + 135u * 16u + 0u, &new_rect_x, 4);
+                    return (VkDescriptorBufferInfo){sb, so, len};
+                }
+            }
+        }
         if (b->size && vk_usnap_find(b->addr, b->size < max ? b->size : max, align, &bi)) {   // as of the submit call
             count_use(VK_MCLS_SCRATCH, VK_MUSE_UBO, bi.range);
             return bi;
@@ -2688,7 +2762,7 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
     if (info->n_bindings > MAX_BINDINGS) rt_fatal("vk: %u descriptor bindings exceed the replay's %d", info->n_bindings, MAX_BINDINGS);
     bind_stats(info);
     int gfx = info->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS;
-    int skip = gfx ? bind_skip_on() : 0, same = 0, was_valid = B.res_valid;
+    int skip = (gfx && !stereo_backdrop_active) ? bind_skip_on() : 0, same = 0, was_valid = B.res_valid;
     if (skip) {
         same = bind_sig(ex, info);
         if (same && was_valid && skip == 1) {
@@ -3622,7 +3696,9 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     }
     record_fixed(ex);
     repeat_stats(ex, info);
+    stereo_backdrop_active = stereo_active() && fs && gfx_shader_stereo_backdrop(fs) && ex->rt.n >= 4 && ex->rt.depth != NULL;
     bind_resources(ex, info);
+    stereo_backdrop_active = 0;
     if (fbl & ex->fb_dirty) feedback_barrier(ex);
     feedback_written(ex, &s);
     bind_vertex_buffers(ex);

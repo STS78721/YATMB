@@ -728,4 +728,155 @@ mod tests {
         assert_eq!(u64::from_le_bytes(v2[r1..r1 + 8].try_into().unwrap()), 128);
         assert_eq!(v2[r1 + 30], CODEC_RAW);
     }
+
+    #[test]
+    fn test_trailing_toc_nup_and_unaligned_extents() {
+        use sha2::{Digest, Sha256};
+        let tmp = TempDir::new("trailing-toc-nup");
+        let raw_payload = b"TRAILING TOC RAW FILE 0123456789";
+        let zstd_payload = b"ZSTD PAYLOAD AT 4-BYTE ALIGNED OFFSET REPEATED REPEATED!!!";
+        let zstd_compressed = zstd::bulk::compress(zstd_payload, 3).unwrap();
+
+        let mut pool = Vec::new();
+        let mut add_str = |s: &str| -> (u32, u32) {
+            let off = pool.len() as u32;
+            pool.extend_from_slice(s.as_bytes());
+            (off, s.len() as u32)
+        };
+        let s_root = add_str("");
+        let s_exefs = add_str("exefs");
+        let s_romfs = add_str("romfs");
+        let s_main = add_str("main");
+        let s_data = add_str("data.bin");
+
+        let dir_count: u64 = 3;
+        let file_count: u64 = 2;
+        let pkg_count: u32 = 1;
+        let children: [u32; 2] = [3, 4];
+
+        let needed = nup::TOC_HEADER_SIZE
+            + (pkg_count as usize) * nup::PACKAGE_SIZE
+            + (dir_count as usize) * nup::DIR_SIZE
+            + (file_count as usize) * nup::FILE_SIZE;
+        let pool_off = needed + children.len() * 4;
+        let toc_size = pool_off + pool.len();
+
+        // Trailing-TOC layout (mirrors Switch 2 BotW v1.9.0 .nup):
+        // [0..0x80] superblock
+        // [0x80..0x180] dummy stale header/region
+        // [0x180..toc_offset] blobs (with 4-byte-aligned zstd extent_offset % 16 == 12!)
+        // [toc_offset..file_size] hash-covered TOC at end of file
+        let blob_offset: u64 = 0x180;
+        let zstd_off: u64 = blob_offset + 12; // 4-byte aligned, NOT 16-byte aligned!
+        let raw_off: u64 = zstd_off + zstd_compressed.len() as u64 + 3; // arbitrary offset
+        let toc_offset: u64 = raw_off + raw_payload.len() as u64;
+        let file_size: u64 = toc_offset + toc_size as u64;
+
+        let mut toc = Vec::with_capacity(toc_size);
+        toc.extend_from_slice(&nup::TOC_MAGIC.to_le_bytes());
+        toc.extend_from_slice(&pkg_count.to_le_bytes());
+        toc.extend_from_slice(&dir_count.to_le_bytes());
+        toc.extend_from_slice(&file_count.to_le_bytes());
+        toc.extend_from_slice(&(pool_off as u64).to_le_bytes());
+        toc.extend_from_slice(&(pool.len() as u64).to_le_bytes());
+        toc.extend_from_slice(&0u64.to_le_bytes());
+
+        let mut pkg = [0u8; nup::PACKAGE_SIZE];
+        pkg[0..8].copy_from_slice(&0x0400_7EF0_0011_E001u64.to_le_bytes());
+        pkg[8..12].copy_from_slice(&0u32.to_le_bytes());
+        pkg[12..16].copy_from_slice(&1u32.to_le_bytes());
+        pkg[16..20].copy_from_slice(&2u32.to_le_bytes());
+        toc.extend_from_slice(&pkg);
+
+        let push_dir = |buf: &mut Vec<u8>, name: (u32, u32), first: u32, count: u32| {
+            buf.extend_from_slice(&name.0.to_le_bytes());
+            buf.extend_from_slice(&name.1.to_le_bytes());
+            buf.extend_from_slice(&first.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+        };
+        push_dir(&mut toc, s_root, 0, 0);
+        push_dir(&mut toc, s_exefs, 0, 1);
+        push_dir(&mut toc, s_romfs, 1, 1);
+
+        let push_file = |buf: &mut Vec<u8>,
+                         name: (u32, u32),
+                         size: u64,
+                         ext_off: u64,
+                         ext_size: u64,
+                         sha: [u8; 32],
+                         codec: u8| {
+            buf.extend_from_slice(&name.0.to_le_bytes());
+            buf.extend_from_slice(&name.1.to_le_bytes());
+            buf.extend_from_slice(&size.to_le_bytes());
+            buf.extend_from_slice(&ext_off.to_le_bytes());
+            buf.extend_from_slice(&ext_size.to_le_bytes());
+            buf.extend_from_slice(&sha);
+            buf.push(codec);
+            buf.push(0);
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&[0u8; 12]);
+        };
+        let zstd_sha: [u8; 32] = Sha256::digest(zstd_payload).into();
+        let raw_sha: [u8; 32] = Sha256::digest(raw_payload).into();
+        push_file(
+            &mut toc,
+            s_main,
+            zstd_payload.len() as u64,
+            zstd_off,
+            zstd_compressed.len() as u64,
+            zstd_sha,
+            CODEC_ZSTD,
+        );
+        push_file(
+            &mut toc,
+            s_data,
+            raw_payload.len() as u64,
+            raw_off,
+            raw_payload.len() as u64,
+            raw_sha,
+            CODEC_RAW,
+        );
+        for c in children {
+            toc.extend_from_slice(&c.to_le_bytes());
+        }
+        toc.extend_from_slice(&pool);
+        assert_eq!(toc.len(), toc_size);
+
+        let toc_sha: [u8; 32] = Sha256::digest(&toc).into();
+        let mut image = vec![0u8; file_size as usize];
+        image[0..4].copy_from_slice(nup::SUPER_MAGIC);
+        image[4..6].copy_from_slice(&(nup::SUPER_SIZE as u16).to_le_bytes());
+        image[6..8].copy_from_slice(&1u16.to_le_bytes());
+        image[8..16].copy_from_slice(&toc_offset.to_le_bytes());
+        image[16..24].copy_from_slice(&(toc_size as u64).to_le_bytes());
+        image[24..56].copy_from_slice(&toc_sha);
+        image[56..64].copy_from_slice(&blob_offset.to_le_bytes());
+        image[64..72].copy_from_slice(&file_size.to_le_bytes());
+        image[72..76].copy_from_slice(&pkg_count.to_le_bytes());
+        image[76..80].copy_from_slice(&0u32.to_le_bytes());
+        image[zstd_off as usize..zstd_off as usize + zstd_compressed.len()]
+            .copy_from_slice(&zstd_compressed);
+        image[raw_off as usize..raw_off as usize + raw_payload.len()].copy_from_slice(raw_payload);
+        image[toc_offset as usize..toc_offset as usize + toc_size].copy_from_slice(&toc);
+
+        let nup_path = tmp.path().join("trailing_toc.nup");
+        fs::write(&nup_path, &image).unwrap();
+
+        let info = inspect_nup(&nup_path).expect("trailing-TOC nup must inspect cleanly");
+        assert_eq!(info.packages.len(), 1);
+        assert_eq!(info.packages[0].exefs_file_count, 1);
+        assert_eq!(info.packages[0].romfs_file_count, 1);
+
+        let out = tmp.path().join("extracted");
+        extract_nup(&nup_path, &out, &ExtractOptions::default())
+            .expect("trailing-TOC nup with 4-byte-aligned zstd extent must extract & verify SHA-256");
+        assert_eq!(fs::read(out.join("exefs/main")).unwrap(), zstd_payload);
+        assert_eq!(fs::read(out.join("romfs/data.bin")).unwrap(), raw_payload);
+
+        let idx_dir = tmp.path().join("idx");
+        let idx = write_romfs_index_from_nup(&nup_path, &idx_dir, None)
+            .expect("TOTKRFS2 direct-NUP index from trailing-TOC nup");
+        assert_eq!(idx.file_count, 1);
+    }
 }

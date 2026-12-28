@@ -246,11 +246,14 @@ impl<'a> ChunkEmitter<'a> {
         for words in [std::slice::from_ref(ins), repls.as_slice()] {
             let mut fx = Vec::new();
             for w in words {
-                if let Insn::Op(code) = w {
-                    let e = flags::effect(code)?;
-                    if e.reads || e.writes.is_some() {
-                        fx.push(e);
+                match w {
+                    Insn::Op(code) | Insn::Bcond { cond: code, .. } => {
+                        let e = flags::effect(code)?;
+                        if e.reads || e.writes.is_some() {
+                            fx.push(e);
+                        }
                     }
+                    _ => {}
                 }
             }
             if fx.len() > 1 {
@@ -290,6 +293,19 @@ impl<'a> ChunkEmitter<'a> {
         let mut fn_tables: Option<HashMap<u64, Option<Vec<u64>>>> = None;
 
         for (i, ins) in insns.iter().enumerate() {
+            let a = entry + 4 * i as u64;
+            if self.ctx.patched.contains_key(&a)
+                && let Ok(repls) = self.replacements(a)
+            {
+                for r in &repls {
+                    if let Insn::B(t) | Insn::Bcond { target: t, .. } = r
+                        && *t >= entry
+                        && *t < end
+                    {
+                        labels.insert(*t);
+                    }
+                }
+            }
             match ins {
                 Insn::B(t) | Insn::Bcond { target: t, .. } => {
                     if *t >= entry && *t < end {
@@ -400,12 +416,14 @@ impl<'a> ChunkEmitter<'a> {
             }
             if self.ctx.patched.contains_key(&a) {
                 effects.push(self.patched_effect(ins, a)?);
-                if self
-                    .replacements(a)?
-                    .iter()
-                    .any(|r| matches!(r, Insn::Bl(_)))
-                {
-                    calls[i] = true;
+                for r in self.replacements(a)? {
+                    match r {
+                        Insn::Bl(_) => calls[i] = true,
+                        Insn::B(t) | Insn::Bcond { target: t, .. } if t < entry || t >= end => {
+                            exits.push(i);
+                        }
+                        _ => {}
+                    }
                 }
             } else {
                 let text = match ins {
@@ -487,6 +505,31 @@ impl<'a> ChunkEmitter<'a> {
                 let gi = ((ga - entry) >> 2) as usize;
                 let ti = ((g.target - entry) >> 2) as usize;
                 sc[gi].push(ti);
+            }
+            for (i, _) in insns.iter().enumerate() {
+                let a = entry + 4 * i as u64;
+                if self.ctx.patched.contains_key(&a) {
+                    for r in self.replacements(a)? {
+                        match r {
+                            Insn::B(t) | Insn::Bcond { target: t, .. } => {
+                                if t >= entry && t < end {
+                                    let ti = ((t - entry) >> 2) as usize;
+                                    if !sc[i].contains(&ti) {
+                                        sc[i].push(ti);
+                                    }
+                                }
+                                if matches!(r, Insn::Bcond { .. }) && !sc[i].contains(&(i + 1)) {
+                                    sc[i].push(i + 1);
+                                }
+                            }
+                            _ => {
+                                if !sc[i].contains(&(i + 1)) {
+                                    sc[i].push(i + 1);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             Some(sc)
         } else {
@@ -719,7 +762,7 @@ impl<'a> ChunkEmitter<'a> {
 
             if self.ctx.patched.contains_key(&a) {
                 let (k, words) = &self.ctx.patched[&a];
-                if !matches!(ins, Insn::Op(_) | Insn::Bl(_)) {
+                if !matches!(ins, Insn::Op(_) | Insn::Bl(_) | Insn::B(_) | Insn::Bcond { .. }) {
                     bail!("{a:#x}: patched instruction is a {}", ins.kind_name());
                 }
                 let repls = self.replacements(a)?;
@@ -752,6 +795,39 @@ impl<'a> ChunkEmitter<'a> {
                             };
                             repl_parts.push(stmt);
                         }
+                        Insn::B(t) if j + 1 == words.len() => {
+                            let stmt = if *t >= entry && *t < end {
+                                format!("goto L_{t:x};")
+                            } else if starts.contains(t) {
+                                refs.insert(*t);
+                                format!("{}{spill_tok}{MUSTTAIL} {}(c);", publish(i), fname(*t))
+                            } else {
+                                self.stats.external_branches += 1;
+                                format!(
+                                    "{}{spill_tok}c->pc = {}; {MUSTTAIL} rt_dispatch(c);",
+                                    publish(i),
+                                    hx(*t)
+                                )
+                            };
+                            repl_parts.push(stmt);
+                        }
+                        Insn::Bcond { target: t, cond } if j + 1 == words.len() => {
+                            let jstmt = if *t >= entry && *t < end {
+                                format!("goto L_{t:x};")
+                            } else if starts.contains(t) {
+                                refs.insert(*t);
+                                format!("{}{spill_tok}{MUSTTAIL} {}(c);", publish(i), fname(*t))
+                            } else {
+                                self.stats.external_branches += 1;
+                                format!(
+                                    "{}{spill_tok}c->pc = {}; {MUSTTAIL} rt_dispatch(c);",
+                                    publish(i),
+                                    hx(*t)
+                                )
+                            };
+                            let cnd = fx(i, cond)?;
+                            repl_parts.push(format!("if ({cnd}) {{ {jstmt} }}"));
+                        }
                         _ => bail!("{a:#x}: replacement word {w:08x} is a {}", r.kind_name()),
                     }
                 }
@@ -780,6 +856,38 @@ impl<'a> ChunkEmitter<'a> {
                                 hx(*t)
                             )
                         }
+                    }
+                    Insn::B(t) => {
+                        if *t >= entry && *t < end {
+                            format!("goto L_{t:x};")
+                        } else if starts.contains(t) {
+                            refs.insert(*t);
+                            format!("{}{spill_tok}{MUSTTAIL} {}(c);", publish(i), fname(*t))
+                        } else {
+                            self.stats.external_branches += 1;
+                            format!(
+                                "{}{spill_tok}c->pc = {}; {MUSTTAIL} rt_dispatch(c);",
+                                publish(i),
+                                hx(*t)
+                            )
+                        }
+                    }
+                    Insn::Bcond { target: t, cond } => {
+                        let jstmt = if *t >= entry && *t < end {
+                            format!("goto L_{t:x};")
+                        } else if starts.contains(t) {
+                            refs.insert(*t);
+                            format!("{}{spill_tok}{MUSTTAIL} {}(c);", publish(i), fname(*t))
+                        } else {
+                            self.stats.external_branches += 1;
+                            format!(
+                                "{}{spill_tok}c->pc = {}; {MUSTTAIL} rt_dispatch(c);",
+                                publish(i),
+                                hx(*t)
+                            )
+                        };
+                        let cnd = fx(i, cond)?;
+                        format!("if ({cnd}) {{ {jstmt} }}")
                     }
                     _ => unreachable!(),
                 };
@@ -1308,8 +1416,17 @@ pub fn run_lift(cfg: &LiftConfig) -> Result<LiftReport> {
     };
     layout::write_with_nros(&mods, &nros, &cfg.out)?;
 
+    let mut all_mods: Vec<ModuleLayout> = Vec::with_capacity(mods.len() + nros.len());
+    all_mods.extend(mods.iter().cloned());
+    for n in &nros {
+        all_mods.push(ModuleLayout {
+            name: n.name.clone(),
+            base: n.base,
+            size: n.size,
+        });
+    }
     let mut table = if let Some(ref p) = cfg.patches {
-        patches::load(p, &mods)?
+        patches::load(p, &all_mods)?
     } else {
         PatchTable::default()
     };
