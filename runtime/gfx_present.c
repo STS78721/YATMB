@@ -42,6 +42,8 @@
 #endif
 #include <windows.h>
 #include <vulkan/vulkan_win32.h>
+#else
+#include <unistd.h>
 #endif
 
 #define FRAMES 8
