@@ -1,5 +1,27 @@
 # Changelog
 
+## SteelTemple YATMB 0.6.10 — Direct-`.nup` ZSTD RomFS RAM Cache, Recycled Volume Zero Verification, Coalesced Memory Thaw, Stage-Wide Stereo 3D Clouds & Kernel Handle Safety
+
+Runtime stability, frame-pacing, and Stereoscopic 3D update integrating hardened fixes for direct-`.nup` mid-level ZSTD re-decompression hitches and level re-entry stalls ([#66](https://github.com/STS78721/YATMB/issues/66), [#65](https://github.com/STS78721/YATMB/issues/65), [#60](https://github.com/STS78721/YATMB/issues/60) — huge thanks to `@Lexyana82` for detailed frame-time profiling and patch contributions), Level 1 & stage-wide Stereoscopic 3D cloud depth ([#62](https://github.com/STS78721/YATMB/issues/62) — thanks to `@guitarlickz` for Level 1 photos and settings), and generation-counted kernel system-event handle safety. Because different setups and `.nup` vs loose dumps behave differently, please test `0.6.10` on your setup and share feedback on GitHub.
+
+### Changes & Measured Improvements
+
+- **Direct-`.nup` (`TOTKRFS2`) ZSTD RomFS RAM Cache ([#66](https://github.com/STS78721/YATMB/issues/66), [#65](https://github.com/STS78721/YATMB/issues/65), [#60](https://github.com/STS78721/YATMB/issues/60), `runtime/romfs.c`, `runtime/cfg.c`):**
+  - Pre-decompresses eligible `TOTKRFS2` ZSTD entries once at startup into immutable read-only RAM buffers so repeated `romfs_open()` calls on ~100 MiB `.pak` archives serve directly from memory instead of re-decompressing for `93–122 ms` mid-level and freeing on `romfs_close()`.
+  - Automatically skips streaming video extensions (`.mp4`, `.usm`, `.webm`, `.bk2`, `.bik`, `.ivf`, `.m4v`), enforces RAM-aware memory budgets (`128 MiB` on `<12 GiB` RAM, `256 MiB` on `12–20 GiB` / Steam Deck, `512 MiB` on `>=20 GiB`, overridable via `romfs_cache_mb` / `YATMB_ROMFS_CACHE_MB` or disabled via `YATMB_RAM_WARM=0`), falls back cleanly to on-demand decode if an entry exceeds budget or allocation fails, and supports explicit byte-for-byte startup verification (`YATMB_RAM_VERIFY=1`).
+- **Alias-Page Zero Verification, Coalesced Memory Thaw & Cached 3D Volume Staging ([#66](https://github.com/STS78721/YATMB/issues/66), `runtime/vk_memory.c`, `runtime/vk_texture.c`, `runtime/memory.c`, `runtime/main.c`):**
+  - Tracks physical alias commit/unmap transitions alongside page generations so recycled large non-linear textures (`8–512 MiB`, such as 256 MiB R8 3D volumes on level re-entry) whose touched pages (up to 8 MiB scan budget) are confirmed all-zero with zero pending OS write-watch pages take the fast GPU clear path (`"remap checked"`) instead of staging a 256 MiB CPU upload. Verified by synthetic `check_volume_pages()` tests in `--selftest`.
+  - Coalesces contiguous frozen 2 MiB runs in `thaw_range_locked()` (`runtime/memory.c`) into a single `plat_mem_protect()` call (cutting 64 TLB shootdowns to 1 for a 128 MiB thaw while keeping default `freeze_idle = 60`), and uses host-cached system-RAM staging (`volume_staging_cached()`) when large `>= 64 MiB` 3D volumes contain real non-zero data.
+- **Stage-Wide Stereoscopic 3D Cloud Depth ([#62](https://github.com/STS78721/YATMB/issues/62), `runtime/gfx_shader.c`, `runtime/vk_exec_draw.c`):**
+  - Extended SPIR-V reflection (`gfx_shader_stereo_backdrop()`) to detect **all** unlit UE5 BasePass screen-space sky/cloud backdrop shaders (`Location 0` non-zero emissive, `Locations 1–3` constant-zero GBuffer, reading `gl_FragCoord` + `c4[135]`/`c4[136]`), covering Level 1 Wildwoods (`ins=[1, 3]`), Chapter 6 (`ins=[2]`), and Book Hub / Goonie (`ins=[]`) with zero false positives on lit 3D terrain shaders.
+  - Added a split-half viewport guard (`view_h <= 0.6 * pass_h` in Over/Under, `view_w <= 0.6 * pass_w` in Side-by-Side/Leia) so mono render-to-texture portals and thumbnails are never shifted.
+  - Verified on Level 1 Wildwoods (`Top-Bottom, depth=100, convergence=70, ui_depth=50, 1080p`): top-left white clouds moved from **`+0 px`** (flat at screen depth) to **`+91 px`** (true infinity behind the `+76 px` green hill and `+87 px` yellow tree) with `0 px` change on Yoshi, terrain, or HUD.
+  - *(Note on egg-aiming line in `#62`: verified via frame-pass capture that the green aiming dots and reticle are standard UE5 3D translucent meshes placed by the game in the foreground so grass does not occlude them; lowering Stereo Depth or adjusting Convergence reduces foreground pop-out.)*
+- **Generation-Counted System Event Handles (`runtime/kernel.c`):**
+  - Added monotonic handle generations (`g_h[i].gen`) checked on `kern_bind_system_event()` / `kern_signal_system_event()` so a stale host-service event binding can never close or signal a recycled live thread or object handle.
+
+---
+
 ## SteelTemple YATMB 0.6.9 — CPU Codegen & Runtime Acceleration Stack, Faster Boot & Stage Transitions, Faster Quit
 
 CPU codegen, runtime hot-path, and shutdown responsiveness update targeting level-transition hitch duration ([#60](https://github.com/STS78721/YATMB/issues/60)) and slow Quit Game exits ([#41](https://github.com/STS78721/YATMB/issues/41)). In local headless benchmarks, boot spikes dropped by 46%, UE5 garbage-collection pauses dropped up to 6.3×, stage-entry transition spikes dropped by 38% (from ~1,749 ms to ~1,086 ms across the two-frame transition pair — single-threaded UE5 transition GC/streaming work is still present, so please test on your setup and share feedback), and **Quit Game** hid the window in ~5.5 ms with ~333 ms process exit.

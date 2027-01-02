@@ -919,9 +919,45 @@ static uint32_t reg_max[RT_ADDRESS_LIMIT >> REG_SHIFT];
 // mirror summary, all consumers together; the queries that found written pages (they also flush TLBs) apart.
 static uint64_t ww_calls, ww_bytes, ww_ticks, ww_dirty_calls, ww_dirty_ticks, ww_pages;
 
+// Alias-page zero tracker (YATMB #66): keeps existing generation stamps intact while tracking
+// newly committed, write-watched physical alias runs so recycled large textures (e.g. 256 MiB
+// R8 3D volumes on level re-entry) with only a few zero-filled touched pages can still use the
+// GPU clear fast path instead of staging 256 MiB.
+// 0 = unknown, 1 = fresh since commit, 2 = observed write. All state is guarded by gen_lock.
+#define VOL_PAGES (1u << 24)
+static uint8_t volume_map[VOL_PAGES];
+static uint64_t volume_base;
+static int volume_disabled;
+
+void volume_alias_transition(uint64_t a, uint64_t size, int commit) {
+    const RtGuestLayout *g = mem_layout();
+    uint64_t off = a - g->alias.base;
+    plat_mutex_lock(&gen_lock);
+    if (!g->alias.base || g->alias.size != ((uint64_t)VOL_PAGES << 12) ||
+        ((a | size) & 4095u) || size > g->alias.size || off > g->alias.size - size ||
+        (volume_base && volume_base != g->alias.base)) {
+        volume_disabled = 1;
+    } else {
+        volume_base = g->alias.base;
+        memset(volume_map + (off >> 12), commit ? 1 : 0, (size_t)(size >> 12));
+    }
+    plat_mutex_unlock(&gen_lock);
+}
+
+static void volume_unknown(uint64_t a, uint64_t size) {
+    if (!volume_base || !size) return;
+    if (a + size < a) { volume_disabled = 1; return; }
+    uint64_t e = volume_base + ((uint64_t)VOL_PAGES << 12);
+    if (a + size <= volume_base || a >= e) return;
+    uint64_t first = a > volume_base ? (a - volume_base) >> 12 : 0;
+    uint64_t last = a + size >= e ? VOL_PAGES : (a + size - volume_base + 4095) >> 12;
+    memset(volume_map + first, 0, (size_t)(last - first));
+}
+
 static uint64_t ww_query(uint64_t addr, uint64_t size) {
     uint64_t t0 = qpc();
     uint64_t n = mem_written_pages(addr, size, gen_pages, sizeof gen_pages / sizeof *gen_pages);
+    if (n == UINT64_MAX) volume_unknown(addr, size);
     uint64_t dt = qpc() - t0;
     ww_ticks += dt, ww_calls++, ww_bytes += size;
     if (n && n != UINT64_MAX) ww_dirty_calls++, ww_dirty_ticks += dt, ww_pages += n;
@@ -956,10 +992,61 @@ static uint32_t *gen_slot(uint64_t page_addr, int create) {
     return &gen_chunk[ci][(page_addr >> GEN_PAGE_SHIFT) & (GEN_PER_CHUNK - 1)];
 }
 
+// Called for a first upload of a large mirrored non-linear texture in recycled alias memory
+// after regular generation checking reported first_ch == 1. Byte-scans every observed written
+// page (capped at 2048 pages / 8 MiB) and confirms zero pending OS write-watch pages without
+// resetting write-watch bits. Rejects cleanly on any uncertainty, non-zero byte, or OS fallback.
+int volume_confirm_zero(uint64_t addr, uint64_t size) {
+    uint64_t first = 0, pending_page = 0;
+    uint64_t npages = size >> 12;
+    uint32_t historical = 0, fresh = 0, touched = 0, unknown = 0;
+    int clear = 0;
+    if (!size || (size & 4095u) || size < (8ull << 20) || size > (512ull << 20)) return 0;
+    plat_mutex_lock_shared(&gen_lock);
+    if (!volume_base || volume_disabled || (addr & 4095u) || addr < volume_base ||
+        npages > VOL_PAGES || (first = (addr - volume_base) >> 12) > VOL_PAGES - npages)
+        goto done;
+    for (uint64_t i = 0; i < npages; ++i) {
+        uint8_t flag = volume_map[first + i];
+        const uint32_t *s = gen_slot(addr + (i << 12), 0);
+        int seen = (s && *s);
+        historical += (uint32_t)seen;
+        if (flag == 1) ++fresh;
+        else if (flag == 2) ++touched;
+        else ++unknown;
+    }
+    if (unknown || (uint64_t)fresh + touched != npages) goto done;
+    if (touched > 2048) goto done;
+    if (!historical) goto done;
+    if (touched) {
+        for (uint64_t i = 0; i < npages; ++i) {
+            if (volume_map[first + i] != 2) continue;
+            const uint8_t *p = (const uint8_t *)(uintptr_t)(addr + (i << 12));
+            uint64_t acc = 0;
+            for (size_t j = 0; j < 4096; j += 8) {
+                uint64_t w;
+                memcpy(&w, p + j, sizeof w);
+                acc |= w;
+            }
+            if (acc) goto done;
+        }
+    }
+    // Read-only peek (no reset). Any late write or unavailable write-watch (UINT64_MAX) rejects the shortcut.
+    if (mem_written_peek(addr, size, &pending_page, 1) != 0) goto done;
+    clear = 1;
+done:
+    plat_mutex_unlock_shared(&gen_lock);
+    return clear;
+}
+
 // gen_lock held exclusively; g is the newest generation handed out.
 static void stamp_page(uint64_t a, uint32_t g) {
     uint32_t *s = gen_slot(a, 1);
     if (!s) return;
+    if (volume_base && a >= volume_base) {
+        uint64_t idx = (a - volume_base) >> 12;
+        if (idx < VOL_PAGES && volume_map[idx]) volume_map[idx] = 2;
+    }
     *s = g;
     reg_max[a >> REG_SHIFT] = g;
     reg_last[a >> REG_SHIFT] = ww_ep;
@@ -1214,6 +1301,7 @@ static int import_pool_preserve_ww(VkCtx *c, PoolRec *r) {
     hash_pool_pages(lo, hi, hb);
     plat_mutex_lock(&gen_lock);
     int tracked = query_stamp(lo, hi, ++gen_now);
+    volume_unknown(lo, hi - lo);   // import may drain OS write-watch bits instead of stamping every page
     int ok = import_pool(c, r, r->lo, r->size);
     if (tracked) {
         for (;;) {
@@ -3136,6 +3224,58 @@ static void *staging_alloc(VkDeviceSize size, VkBufferUsageFlags usage, VmaMemor
     return info.pMappedData;
 }
 
+// Host-cached system-RAM staging buffer for very large (>= 64 MiB) 3D volume uploads when actually non-zero,
+// avoiding ReBAR/WC contention stalls. Caller holds cmd_lock via vk_upload_begin().
+static void *volume_ram_alloc(VkDeviceSize n, VkBuffer *buf, VmaAllocation *allocation) {
+    VkCtx *c = vk_ctx();
+    const VkPhysicalDeviceMemoryProperties *m = &c->mem_props;
+    uint32_t allowed = 0;
+    const VkMemoryPropertyFlags req = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    for (uint32_t i = 0; i < m->memoryTypeCount && i < 32; ++i) {
+        const VkMemoryType *ty = &m->memoryTypes[i];
+        if ((ty->propertyFlags & req) == req &&
+            !(ty->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+            !(m->memoryHeaps[ty->heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
+            allowed |= 1u << i;
+    }
+    if (!allowed) return NULL;
+    VkBufferCreateInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = n,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    };
+    VmaAllocationCreateInfo aci = {
+        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+        .requiredFlags = req,
+        .memoryTypeBits = allowed,
+        .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+    };
+    VmaAllocationInfo info = {0};
+    VkBuffer tmp = VK_NULL_HANDLE;
+    VmaAllocation alloc = NULL;
+    if (vmaCreateBuffer(c->vma, &bi, &aci, &tmp, &alloc, &info) != VK_SUCCESS) return NULL;
+    if (!info.pMappedData || info.memoryType >= 32 || !(allowed & (1u << info.memoryType))) {
+        vmaDestroyBuffer(c->vma, tmp, alloc);
+        return NULL;
+    }
+    *buf = tmp;
+    *allocation = alloc;
+    return info.pMappedData;
+}
+
+void *volume_staging_cached(VkDeviceSize n, VkBuffer *buf) {
+    VkBuffer tmp = VK_NULL_HANDLE;
+    VmaAllocation alloc = NULL;
+    void *p = volume_ram_alloc(n, &tmp, &alloc);
+    if (!p) return vk_staging(n, buf, NULL);
+    if (open_b.nstg == open_b.cap) grow((void **)&open_b.stg, &open_b.cap, sizeof *open_b.stg);
+    open_b.stg[open_b.nstg++] = (Staging){tmp, alloc};
+    plat_add64(&up_bytes, (int64_t)n);
+    *buf = tmp;
+    return p;
+}
+
 void *vk_staging_upload(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc) {
     VkCtx *c = vk_ctx();
     const VkPhysicalDeviceMemoryProperties *m = NULL;
@@ -3325,5 +3465,6 @@ void vk_mem_shutdown(void) {
     plat_mutex_unlock(&pool_lock);
     plat_mutex_lock(&gen_lock);
     for (uint64_t i = 0; i < GEN_CHUNKS; i++) free(gen_chunk[i]), gen_chunk[i] = NULL;
+    memset(volume_map, 0, sizeof volume_map);
     plat_mutex_unlock(&gen_lock);
 }

@@ -1726,15 +1726,18 @@ static VkDescriptorBufferInfo ubo_info(VkExec *ex, int st, int slot) {
             const uint8_t *src = vk_usnap_bytes(b->addr, len);
             if (!src && plat_mem_readable(b->addr, len)) src = (const uint8_t *)(uintptr_t)b->addr;
             if (src) {
-                float rect_x, rect_y, view_w, inv_w;
+                float rect_x, rect_y, view_w, view_h, inv_w;
                 memcpy(&rect_x, src + 135u * 16u + 0u, 4);
                 memcpy(&rect_y, src + 135u * 16u + 4u, 4);
                 memcpy(&view_w, src + 136u * 16u + 0u, 4);
+                memcpy(&view_h, src + 136u * 16u + 4u, 4);
                 memcpy(&inv_w, src + 136u * 16u + 8u, 4);
-                if (view_w > 16.0f && fabsf(view_w * inv_w - 1.0f) < 0.02f) {
+                int over_under = stereo_over_under();
+                int split_half = over_under ? (view_h > 16.0f && view_h <= (float)ex->pass_h * 0.6f)
+                                            : (view_w > 16.0f && view_w <= (float)ex->pass_w * 0.6f);
+                if (split_half && view_w > 16.0f && fabsf(view_w * inv_w - 1.0f) < 0.02f) {
                     StereoSettings set;
                     stereo_settings(&set);
-                    int over_under = stereo_over_under();
                     int half = over_under ? (rect_y >= (float)ex->pass_h * 0.25f) : (rect_x >= (float)ex->pass_w * 0.25f);
                     int eye = set.swap ? !half : half;   // 0: left, 1: right
                     float shear = eye ? set.depth : -set.depth;
@@ -1743,7 +1746,7 @@ static VkDescriptorBufferInfo ubo_info(VkExec *ex, int st, int slot) {
                     if (logged < 2) {
                         logged++;
                         rt_log("stereo: sky/cloud backdrop shift (%s half=%d eye=%d view=%.0fx%.0f rect_x %.1f->%.1f shear=%+.4f)",
-                               over_under ? "ou" : "sbs", half, eye, view_w, (float)ex->pass_h, rect_x, new_rect_x, shear);
+                               over_under ? "ou" : "sbs", half, eye, view_w, view_h, rect_x, new_rect_x, shear);
                     }
                     VkBuffer sb;
                     VkDeviceSize so;

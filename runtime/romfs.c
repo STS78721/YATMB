@@ -26,6 +26,7 @@
 #include "fs.h"
 #include "game_profile.h"
 #include "host.h"
+#include "nvn_api.h"
 #include "romfs_config.h"
 #include "romfs_path.h"
 #include "platform/platform.h"
@@ -115,47 +116,59 @@ static int64_t read_at(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
 static PlatFile *open_read(const char *path) { return plat_file_open(path); }
 
 // Reads and (for TOTKRFS2 CODEC_ZSTD) decompresses a RomFS entry into a freshly malloc'd buffer.
-static uint8_t *read_entry_alloc(Entry e) {
+// When optional != 0 (used during RAM preload), allocation/read/decode failure returns NULL instead of aborting.
+static uint8_t *read_entry_impl(Entry e, int optional) {
     if (e.size == 0) {
         uint8_t *empty = malloc(1);
+        if (!empty && optional) return NULL;
         need(empty != NULL, "zstd empty buffer");
         return empty;
     }
     if (e.codec == 0) {
         uint8_t *buf = malloc((size_t)e.size);
+        if (!buf && optional) return NULL;
         need(buf != NULL, "entry read buffer");
         uint64_t done = 0;
         while (done < e.size) {
             uint32_t chunk = e.size - done > READ_CHUNK ? READ_CHUNK : (uint32_t)(e.size - done);
             int64_t r = read_at(image, buf + done, chunk, e.offset + done);
+            if (r <= 0 && optional) { free(buf); return NULL; }
             if (r <= 0) rt_fatal("RomFS read failure at %#llx", (unsigned long long)(e.offset + done));
             done += (uint64_t)r;
         }
         return buf;
     }
     if (e.codec == 1) {
+        if (optional && e.size > (512ull << 20)) return NULL;
         need(e.size <= (512ull << 20), "zstd entry too large");
         uint8_t *cmp = malloc((size_t)(e.stored_size ? e.stored_size : 1));
+        if (!cmp && optional) return NULL;
         need(cmp != NULL, "zstd compressed buffer");
         uint64_t done = 0;
         while (done < e.stored_size) {
             uint32_t chunk = e.stored_size - done > READ_CHUNK ? READ_CHUNK : (uint32_t)(e.stored_size - done);
             int64_t r = read_at(image, cmp + done, chunk, e.offset + done);
+            if (r <= 0 && optional) { free(cmp); return NULL; }
             if (r <= 0) rt_fatal("RomFS zstd read failure at %#llx", (unsigned long long)(e.offset + done));
             done += (uint64_t)r;
         }
         uint8_t *out = malloc((size_t)e.size);
+        if (!out && optional) { free(cmp); return NULL; }
         need(out != NULL, "zstd output buffer");
         size_t dec = ZSTD_decompress(out, (size_t)e.size, cmp, (size_t)e.stored_size);
         free(cmp);
+        if (optional && (ZSTD_isError(dec) || dec != (size_t)e.size)) { free(out); return NULL; }
         if (ZSTD_isError(dec) || dec != (size_t)e.size)
             rt_fatal("RomFS direct-NUP zstd decode failed (%s, got %zu expected %llu)",
                      ZSTD_getErrorName(dec), dec, (unsigned long long)e.size);
         return out;
     }
+    if (optional) return NULL;
     rt_fatal("RomFS: unsupported entry codec %u", (unsigned)e.codec);
     return NULL;
 }
+
+static uint8_t *read_entry_alloc(Entry e) { return read_entry_impl(e, 0); }
 
 static Identity identity_of(PlatFile *f) {
     PlatFileId i;
@@ -639,6 +652,101 @@ static int ends_with_nup(const char *s) {
     return n >= 4 && !strcasecmp(s + n - 4, ".nup");
 }
 
+// Skip large streaming cutscene videos when preloading ZSTD direct-NUP entries into RAM so
+// repeatedly opened gameplay .pak/.utoc/.ucas archives fit comfortably even on 16 GB / Steam Deck systems.
+static int is_streaming_movie_name(const char *name) {
+    if (!name) return 0;
+    size_t n = strlen(name);
+    static const char *const exts[] = {".mp4", ".usm", ".webm", ".bk2", ".bik", ".ivf", ".m4v"};
+    for (size_t i = 0; i < sizeof exts / sizeof *exts; i++) {
+        size_t el = strlen(exts[i]);
+        if (n > el && !strcasecmp(name + n - el, exts[i])) return 1;
+    }
+    return 0;
+}
+
+// Built once by init_once after stock image verification and overlay setup (YATMB #66 / #60).
+// Eliminates recurring 90-125 ms mid-level hitches from re-decompressing 100+ MiB ZSTD direct-NUP
+// entries on every romfs_open(). Immutable buffers live for the process lifetime and never enter
+// handle_buf[], so romfs_close() only frees uncached on-demand fallback buffers.
+typedef struct {
+    const uint8_t *bytes;
+    uint32_t hits;
+} WarmRow;
+static WarmRow *warm_rows;
+static uint32_t warm_log_count;
+static int warm_verify;
+static int warm_testing;
+static double warm_init_time;
+
+static uint64_t warm_budget_bytes(void) {
+    const char *w = cfg_get("TOTK_RAM_WARM");
+    if (w && !strcmp(w, "0")) return 0;
+    const char *mb = cfg_get("TOTK_ROMFS_CACHE_MB");
+    if (mb && *mb) {
+        long v = strtol(mb, NULL, 10);
+        if (v <= 0) return 0;
+        if (v > 2048) v = 2048;
+        return (uint64_t)v << 20;
+    }
+    float used_mb = -1.0f, total_mb = -1.0f, proc_mb = -1.0f;
+    plat_mem_info(&used_mb, &total_mb, &proc_mb);
+    if (total_mb > 0.0f && total_mb < 12288.0f) return 128ull << 20;   // < 12 GiB RAM
+    if (total_mb > 0.0f && total_mb < 20480.0f) return 256ull << 20;   // 12-20 GiB RAM (e.g. Steam Deck 16 GB)
+    return 512ull << 20;                                               // >= 20 GiB RAM (or unknown)
+}
+
+static void warm_romfs(void) {
+    if (!index_v2 || !image || !file_count || file_count > 1000000) return;
+    uint64_t cap = warm_budget_bytes();
+    if (!cap) {
+        rt_log("RomFS ZSTD RAM cache: off (on-demand decode)");
+        return;
+    }
+    const char *v = cfg_get("TOTK_RAM_VERIFY");
+    warm_verify = (v && !strcmp(v, "1"));
+    warm_init_time = now_s();
+    WarmRow *rows = calloc((size_t)file_count, sizeof *rows);
+    if (!rows) { rt_log("RomFS ZSTD RAM cache: allocation failed, using on-demand reads"); return; }
+    uint64_t bytes = 0;
+    unsigned loaded = 0, eligible = 0, skipped = 0, movies = 0;
+    for (uint64_t i = 0; i < file_count; ++i) {
+        Entry e = entry(i);
+        if (e.codec != 1 || overlay_slot(i)) continue;
+        if (is_streaming_movie_name(entry_name(e))) { ++movies; continue; }
+        ++eligible;
+        if (e.size > cap - bytes || e.stored_size > cap) { ++skipped; continue; }
+        rows[i].bytes = read_entry_impl(e, 1);
+        if (!rows[i].bytes) { ++skipped; continue; }
+        ++loaded;
+        bytes += e.size;
+    }
+    if (!loaded) {
+        free(rows);
+        if (eligible)
+            rt_log("RomFS ZSTD RAM cache: 0/%u entries cached (%u movies skipped, cap %.0f MiB)",
+                   eligible, movies, (double)cap / 1048576.0);
+        return;
+    }
+    warm_rows = rows;
+    rt_log("RomFS ZSTD RAM cache: ready %u/%u entries (%u movies skipped); %.2f/%.0f MiB, %u fallbacks, %.1f ms",
+           loaded, eligible, movies, (double)bytes / 1048576.0, (double)cap / 1048576.0, skipped,
+           1000.0 * (now_s() - warm_init_time));
+}
+
+static int warm_hit(uint64_t i) {
+    if (!warm_rows || i >= file_count || !warm_rows[i].bytes) return 0;
+    if (!__atomic_load_n(&warm_testing, __ATOMIC_ACQUIRE)) {
+        uint32_t n = __atomic_add_fetch(&warm_rows[i].hits, 1, __ATOMIC_RELAXED);
+        if (n <= 4 && __atomic_add_fetch(&warm_log_count, 1, __ATOMIC_RELAXED) <= 32) {
+            rt_log("RomFS ZSTD RAM cache: hit frame=%llu row=%llu MiB=%.2f open=%u",
+                   (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED),
+                   (unsigned long long)i, (double)entry(i).size / 1048576.0, n);
+        }
+    }
+    return 1;
+}
+
 static void init_once(void *param) {
     (void)param;
 #ifdef ROMFS_MISSING
@@ -746,6 +854,7 @@ static void init_once(void *param) {
         }
     }
     overlay_init();
+    warm_romfs();
     rt_log("RomFS ready: %llu files, %zu overlays, %zu added, %.2f s", (unsigned long long)file_count, noverlay,
            nadded, now_s() - t0);
 #endif
@@ -805,6 +914,48 @@ int romfs_owns(const char *path) {
 
 int romfs_handle(uint64_t h) { return h > ROMFS_HANDLE_BASE && h < ROMFS_HANDLE_BASE + NH; }
 
+// Explicit byte-for-byte validation (YATMB_RAM_VERIFY=1) before gameplay.
+static void warm_check(void *arg) {
+    const char *mount = (const char *)arg;
+    if (!warm_rows) return;
+    __atomic_store_n(&warm_testing, 1, __ATOMIC_RELEASE);
+    const size_t chunk = 1u << 20;
+    uint8_t *buf = malloc(chunk);
+    need(buf != NULL, "warm test scratch");
+    unsigned checked = 0;
+    uint64_t bytes = 0;
+    for (uint64_t i = 0; i < file_count; i++) {
+        Entry e = entry(i);
+        if (e.codec != 1 || overlay_slot(i) || !warm_rows[i].bytes) continue;
+        char path[4200];
+        int n = snprintf(path, sizeof path, "%s:/%s", mount, entry_name(e));
+        need(n > 0 && n < (int)sizeof path, "warm test path");
+        uint64_t h = 0, h2 = 0, got = 0;
+        int64_t len = -1;
+        need(!romfs_open(&h, path, FS_OPEN_READ) && !romfs_open(&h2, path, FS_OPEN_READ) && h != h2, "warm test open");
+        need(!romfs_size(&len, h) && len == (int64_t)e.size, "warm test length");
+        romfs_close(h);
+        uint8_t *ref = read_entry_alloc(e);
+        for (uint64_t k = 0; k < e.size; k += chunk) {
+            uint64_t want = e.size - k < chunk ? e.size - k : chunk;
+            need(!romfs_read(&got, h2, (int64_t)k, buf, chunk) && got == want && !memcmp(ref + k, buf, (size_t)want),
+                 "warm test read");
+            bytes += got;
+        }
+        need(!romfs_read(&got, h2, len, buf, 1) && got == 0, "warm test EOF");
+        romfs_close(h2);
+        need(!romfs_open(&h, path, FS_OPEN_READ), "warm test reopen");
+        if (len > 0) need(!romfs_read(&got, h, len - 1, buf, 2) && got == 1 && buf[0] == ref[len - 1], "warm test tail");
+        romfs_close(h);
+        free(ref);
+        ++checked;
+    }
+    free(buf);
+    __atomic_store_n(&warm_testing, 0, __ATOMIC_RELEASE);
+    rt_log("RomFS ZSTD RAM cache: byte check OK: %u files, %llu bytes; dual handles, close, reopen, EOF",
+           checked, (unsigned long long)bytes);
+}
+
 uint32_t romfs_mount(const char *name) {
     fs_init();
     if (!name || !romfs_path_valid_relative(name) || strlen(name) >= sizeof mount_name || strchr(name, '/') ||
@@ -818,6 +969,10 @@ uint32_t romfs_mount(const char *name) {
     if (!found && mount_count < 8) strcpy(mount_names[mount_count++], name);
     plat_mutex_unlock(&lock);
     rt_log("fs mount %s: -> RomFS", name);
+    if (warm_verify && warm_rows) {
+        static PlatOnce checked = PLAT_ONCE_INIT;
+        plat_once(&checked, warm_check, (void *)name);
+    }
     return 0;
 }
 
@@ -853,7 +1008,15 @@ uint32_t romfs_open(uint64_t *out, const char *path, int mode) {
     } else if (index_v2 && i < file_count) {
         Entry e = entry(i);
         if (e.codec == 1) {
-            zbuf = read_entry_alloc(e);
+            if (!warm_hit(i)) {
+                double started = now_s();
+                zbuf = read_entry_alloc(e);
+                double elapsed = (now_s() - started) * 1000.0;
+                if (elapsed >= 5.0)
+                    rt_log("RomFS ZSTD demand decode: frame=%llu row=%llu MiB=%.2f %.1f ms",
+                           (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED),
+                           (unsigned long long)i, (double)e.size / 1048576.0, elapsed);
+            }
             zsize = e.size;
         }
     }
@@ -895,6 +1058,11 @@ static int handle_source(uint64_t h, PlatFile **f, const uint8_t **zbuf, uint64_
         *size = overlays[ov - 1].size;
     } else if (index_v3 && of) {
         *f = of;
+        *base = 0;
+        *size = zsz;
+    } else if (warm_rows && i <= file_count && warm_rows[i - 1].bytes) {
+        *f = NULL;
+        if (zbuf) *zbuf = warm_rows[i - 1].bytes;
         *base = 0;
         *size = zsz;
     } else if (zb) {

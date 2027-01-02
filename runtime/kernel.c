@@ -109,7 +109,8 @@ struct RtThread {
 };
 
 static PlatMutex G = PLAT_MUTEX_INIT;
-static struct { int type; void *obj; } g_h[MAX_H];
+static struct { int type; void *obj; uint64_t gen; } g_h[MAX_H];
+static uint64_t g_h_gen;
 static _Thread_local RtThread *tcur;
 _Static_assert(offsetof(RtThread, preempt) == 0, "host.h kern_preempt_pending reads the first int");
 _Static_assert(offsetof(RtThread, host_depth) == sizeof(int), "host.h kern_host_depth reads the second int");
@@ -188,6 +189,7 @@ static uint32_t h_new(int type, void *obj) {
         if (!g_h[i].type) {
             g_h[i].type = type;
             g_h[i].obj = obj;
+            g_h[i].gen = ++g_h_gen;
             return 0x1000 + i;
         }
     rt_fatal("kernel: handle table full (%d handles)", MAX_H);
@@ -1827,6 +1829,7 @@ static uint32_t handle_close(uint32_t h) {
         if (ok) {
             g_h[i].type = O_FREE;
             g_h[i].obj = NULL;
+            g_h[i].gen = 0;
         }
     }
     unlock();
@@ -2343,23 +2346,65 @@ void kern_event_signal(uint32_t hw) {
     unlock();
 }
 
+static uint64_t handle_gen(uint32_t h, int type) {
+    unsigned i = h - 0x1000;
+    lock();
+    uint64_t gen = (i > 0 && i < MAX_H && g_h[i].type == type) ? g_h[i].gen : 0;
+    unlock();
+    return gen;
+}
+
+// Closes writable event handle h only if its generation still matches gen (prevents a stale g_se entry
+// from closing a handle number that the guest closed via DestroySystemEvent and reused for another thread/object).
+static void handle_close_event_gen(uint32_t h, uint64_t gen) {
+    unsigned i = h - 0x1000;
+    if (!gen || i == 0 || i >= MAX_H) return;
+    lock();
+    if (g_h[i].type == O_EVENT_W && g_h[i].gen == gen) {
+        Event *e = g_h[i].obj;
+        if (--e->refs == 0) free(e);
+        g_h[i].type = O_FREE;
+        g_h[i].obj = NULL;
+        g_h[i].gen = 0;
+    }
+    unlock();
+}
+
+static void kern_event_signal_gen(uint32_t hw, uint64_t gen) {
+    unsigned i = hw - 0x1000;
+    if (!gen || i == 0 || i >= MAX_H) return;
+    lock();
+    if (g_h[i].type == O_EVENT_W && g_h[i].gen == gen) {
+        Event *e = g_h[i].obj;
+        e->signaled = 1;
+        wake_sync_waiters();
+    }
+    unlock();
+}
+
 // System events of host services: the SDK's own nn::os::CreateSystemEvent creates the kernel event (SVC 0x45) on a
-// guest thread; the writable handle is kept, so any thread (host audio tick included) can signal it later.
-static struct { uint64_t ev; uint32_t wh; } g_se[512];
+// guest thread; the writable handle and its generation are kept, so any thread (host audio tick included) can signal
+// it later without risking a stale handle collision if the guest calls DestroySystemEvent and reuses the slot.
+static struct { uint64_t ev; uint32_t wh; uint64_t gen; } g_se[512];
 static int g_nse;
 static PlatMutex g_se_lock = PLAT_MUTEX_INIT;
 
-static uint32_t se_find(uint64_t ev) {
+static uint32_t se_find(uint64_t ev, uint64_t *gen_out) {
     plat_mutex_lock_shared(&g_se_lock);
     uint32_t wh = 0;
+    uint64_t gen = 0;
     for (int i = 0; i < g_nse && !wh; i++)
-        if (g_se[i].ev == ev) wh = g_se[i].wh;
+        if (g_se[i].ev == ev) {
+            wh = g_se[i].wh;
+            gen = g_se[i].gen;
+        }
     plat_mutex_unlock_shared(&g_se_lock);
+    if (gen_out) *gen_out = gen;
     return wh;
 }
 
 void kern_bind_system_event(Cpu *c, uint64_t ev, int autoclear) {
-    if (se_find(ev)) {
+    if (se_find(ev, NULL)) {
         // nn::os::InitializeMultiWaitHolder aborts unless the byte at +0x28 is 1 (auto-clear) or 2
         // (manual). A rebuilt guest object (MTF court-preview decoders reuse the address) is zeroed,
         // so the previous binding is not an event anymore.
@@ -2368,14 +2413,16 @@ void kern_bind_system_event(Cpu *c, uint64_t ev, int autoclear) {
         if (st == 1 || st == 2) return;
         plat_mutex_lock(&g_se_lock);
         uint32_t old = 0;
+        uint64_t old_gen = 0;
         for (int i = 0; i < g_nse; i++)
             if (g_se[i].ev == ev) {
                 old = g_se[i].wh;
+                old_gen = g_se[i].gen;
                 g_se[i] = g_se[--g_nse];
                 break;
             }
         plat_mutex_unlock(&g_se_lock);
-        if (old) handle_close(old);
+        if (old) handle_close_event_gen(old, old_gen);
         static int logged;
         if (!logged) {
             logged = 1;
@@ -2393,21 +2440,24 @@ void kern_bind_system_event(Cpu *c, uint64_t ev, int autoclear) {
     uint32_t r = (uint32_t)rt_call(c, create, 3, ev, (uint64_t)(autoclear ? 1 : 0), (uint64_t)1);
     if (r) rt_fatal("kern_bind_system_event: CreateSystemEvent(%#llx) failed %#x", (unsigned long long)ev, r);
     uint32_t wh = (uint32_t)rt_call(c, getw, 1, ev);
+    uint64_t gen = handle_gen(wh, O_EVENT_W);
     plat_mutex_lock(&g_se_lock);
     if (g_nse == (int)(sizeof g_se / sizeof *g_se)) rt_fatal("kern_bind_system_event: table full");
     g_se[g_nse].ev = ev;
-    g_se[g_nse++].wh = wh;
+    g_se[g_nse].wh = wh;
+    g_se[g_nse++].gen = gen;
     plat_mutex_unlock(&g_se_lock);
 }
 
 // An event not bound yet is bound on the spot with manual clear, which needs a guest thread.
 void kern_signal_system_event(uint64_t ev) {
-    uint32_t wh = se_find(ev);
+    uint64_t gen = 0;
+    uint32_t wh = se_find(ev, &gen);
     if (!wh) {
         kern_bind_system_event(kern_cpu(), ev, 0);
-        wh = se_find(ev);
+        wh = se_find(ev, &gen);
     }
-    kern_event_signal(wh);
+    kern_event_signal_gen(wh, gen);
 }
 
 // ---- fibers

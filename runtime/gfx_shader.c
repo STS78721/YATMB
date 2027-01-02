@@ -1056,8 +1056,10 @@ static void add_res(GfxShader *s, int kind, const char *o, const char *e) {
 
 // SPIR-V opcodes and enumerants used below (SPIR-V 1.6 specification, section 3).
 enum { OP_ENTRY_POINT = 15, OP_EXECUTION_MODE = 16, OP_TYPE_INT = 21, OP_TYPE_FLOAT = 22, OP_TYPE_VECTOR = 23,
-       OP_TYPE_ARRAY = 28, OP_TYPE_STRUCT = 30, OP_TYPE_POINTER = 32, OP_CONSTANT = 43, OP_VARIABLE = 59,
+       OP_TYPE_ARRAY = 28, OP_TYPE_STRUCT = 30, OP_TYPE_POINTER = 32, OP_CONSTANT = 43,
+       OP_CONSTANT_COMPOSITE = 44, OP_CONSTANT_NULL = 46, OP_VARIABLE = 59, OP_STORE = 62,
        OP_ACCESS_CHAIN = 65, OP_IN_BOUNDS_ACCESS_CHAIN = 66, OP_DECORATE = 71, OP_MEMBER_DECORATE = 72,
+       OP_COMPOSITE_CONSTRUCT = 80,
        DEC_BUILTIN = 11, DEC_LOCATION = 30, DEC_COMPONENT = 31, DEC_BINDING = 33, SC_INPUT = 1, SC_OUTPUT = 3,
        EM_LOCAL_SIZE = 17, BUILTIN_FRAGCOORD = 15 };
 
@@ -1136,13 +1138,15 @@ static void reflect_spirv(GfxShader *s) {
             if (s->res[GFX_RES_UBO][k].slot == 4) { c4_binding = s->res[GFX_RES_UBO][k].binding; break; }
     }
     uint8_t *c4_idx_tag = c4_binding >= 0 ? calloc(bound, 1) : NULL;
-    uint32_t c4_var = 0;
+    uint8_t *zero_val = c4_binding >= 0 ? calloc(bound, 1) : NULL;
+    uint32_t c4_var = 0, out_var[4] = {0};
+    uint8_t out_store[4] = {0};   // bit 0: constant-zero store, bit 1: non-zero store
     int has_fragcoord = 0, c4_flags = 0;
     s->geometry_position = 0;
     s->stereo_backdrop = 0;
     if (!loc || !packed || !ttype || !tcomps || !width || !span || !length || !array_element_span || !pointee) goto out;
     if (portable && (!posdesc || !poshas || !posvar || !posmember)) goto out;
-    if (c4_binding >= 0 && !c4_idx_tag) goto out;
+    if (c4_binding >= 0 && (!c4_idx_tag || !zero_val)) goto out;
     for (uint64_t i = 5; i < n;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
         if (!len || i + len > n) break;
@@ -1175,6 +1179,8 @@ static void reflect_spirv(GfxShader *s) {
             if (member < len - 1 && a[member] < bound && posdesc[a[member]] == 1) posdesc[id] = 2;
         } else if (op == OP_CONSTANT && len >= 4 && a[0] < bound && a[1] < bound) {
             uint32_t type = a[0], value = a[2];
+            if (zero_val && ((len == 4 && value == 0) || (len == 5 && value == 0 && a[3] == 0)))
+                zero_val[a[1]] = 1;
             if (ttype[type] != GFX_TYPE_FLOAT && tcomps[type] == 1 &&
                 ((width[type] == 32 && len == 4 && value &&
                   (ttype[type] == GFX_TYPE_UINT || !(value >> 31))) ||
@@ -1186,6 +1192,18 @@ static void reflect_spirv(GfxShader *s) {
                     else if (value == 136) c4_idx_tag[a[1]] = 2;
                 }
             }
+        } else if (zero_val && op == OP_CONSTANT_NULL && len >= 3 && a[1] < bound) {
+            zero_val[a[1]] = 1;
+        } else if (zero_val && (op == OP_CONSTANT_COMPOSITE || op == OP_COMPOSITE_CONSTRUCT) &&
+                   len >= 4 && a[1] < bound) {
+            int allz = 1;
+            for (uint32_t k = 2; k < len - 1; k++)
+                if (a[k] >= bound || !zero_val[a[k]]) { allz = 0; break; }
+            if (allz) zero_val[a[1]] = 1;
+        } else if (zero_val && op == OP_STORE && len >= 3) {
+            for (int k = 0; k < 4; k++)
+                if (out_var[k] && a[0] == out_var[k])
+                    out_store[k] |= (a[1] < bound && zero_val[a[1]]) ? 1u : 2u;
         } else if (c4_var && (op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN) && len >= 6 &&
                    a[2] == c4_var && a[4] < bound) {
             c4_flags |= c4_idx_tag[a[4]];
@@ -1229,6 +1247,7 @@ static void reflect_spirv(GfxShader *s) {
                 // than divide the saturated total: inner arrays still consume Locations. Unsupported arrays stay so.
                 if (sc == SC_INPUT && s->stage == GFX_STAGE_GS && slots && array_element_span[t])
                     slots = array_element_span[t];
+                if (sc == SC_OUTPUT && l < 4) out_var[l] = var;
                 for (uint32_t j = 0; j < slots && l + j < 32; j++) {
                     if (sc == SC_INPUT) s->in_mask |= 1u << (l + j), s->in[l + j] = io;
                     else s->out_mask |= 1u << (l + j), s->out[l + j] = io;
@@ -1237,11 +1256,16 @@ static void reflect_spirv(GfxShader *s) {
         }
         i += len;
     }
-    if (s->stage == GFX_STAGE_FS && has_fragcoord && s->in_mask == 0 && (s->out_mask & 0xFu) == 0xFu && c4_flags == 3)
+    // UE5 BasePass screen-space sky/cloud backdrops (#62): either pure screen-space (in_mask == 0,
+    // Book Hub / Goonie) or unlit BasePass emissive sky with mesh varyings (Wildwoods / Ch6,
+    // writing non-zero emissive color to Location 0 and constant zero to GBuffer A/B/C Locations 1..3).
+    int unlit_gbuf = (out_store[0] & 2u) && out_store[1] == 1u && out_store[2] == 1u && out_store[3] == 1u;
+    if (s->stage == GFX_STAGE_FS && has_fragcoord && (s->out_mask & 0xFu) == 0xFu && c4_flags == 3 &&
+        (s->in_mask == 0 || unlit_gbuf))
         s->stereo_backdrop = 1;
 out:
     free(loc), free(packed), free(ttype), free(tcomps), free(width), free(span), free(length), free(array_element_span), free(pointee);
-    free(posdesc), free(poshas), free(posvar), free(posmember), free(c4_idx_tag);
+    free(posdesc), free(poshas), free(posvar), free(posmember), free(c4_idx_tag), free(zero_val);
 }
 
 // This ABI field is an exact JSON integer, not a numeric prefix such as 1.5 or 1e1. Missing means legacy version 0.

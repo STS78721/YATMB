@@ -428,6 +428,49 @@ static void check_memory(void) {
     printf("memory: heap, physical memory, stack move, QueryMemory, GetInfo: %s\n", failures > before ? "FAIL" : "ok");
 }
 
+// Synthetic alias-mapping verification for volume_confirm_zero (YATMB #66).
+extern int volume_confirm_zero(uint64_t addr, uint64_t size);
+extern int vk_mem_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
+static void check_volume_pages(void) {
+    const uint64_t a = mem_layout()->alias.base + (8ull << 30), n = 256ull << 20;
+    const uint64_t inner = a + n / 2, z = inner + 4096, tail = a + n - 4096;
+    int before = failures;
+    uint32_t now = 0;
+    uint8_t *p = (uint8_t *)(uintptr_t)a;
+    uint64_t q = 0;
+    if (mem_map_physical(a, n) != 0) { CHECK(0, "volume test map"); return; }
+    if (mem_written_peek(a, 4096, &q, 1) == UINT64_MAX) {
+        CHECK(!mem_unmap_physical(a, n), "volume test unmap (no write-watch)");
+        printf("volume_zero: skipped (OS write-watch unavailable)\n");
+        return;
+    }
+    CHECK(!volume_confirm_zero(a + 1, n), "unaligned rejected");
+    CHECK(!volume_confirm_zero(a - 4096, n), "partial allocation rejected");
+    p[n / 2 + 63] = 0x8c;
+    CHECK(vk_mem_changed(a, n, 0, &now) == 1, "initial write tracked");
+    CHECK(!volume_confirm_zero(a, n), "real nonzero byte kept");
+    CHECK(!mem_map_physical(a, n) && !volume_confirm_zero(a, n), "overlap cannot discard data");
+    CHECK(!mem_unmap_physical(inner, 4096) && !mem_map_physical(inner, 4096), "remap one page");
+    CHECK(vk_mem_changed(a, n, 0, &now) == 1 && volume_confirm_zero(a, n), "old gen alone does not force an upload");
+    p[n - 1] = 0xaf;
+    CHECK(!volume_confirm_zero(a, n), "late write preserved");
+    CHECK(mem_written_peek(a, n, &q, 1) == 1 && q == tail, "late write still visible to renderer");
+    CHECK(vk_mem_changed(a, n, 0, &now) == 1 && !volume_confirm_zero(a, n), "last byte kept");
+    p[n - 1] = 0;
+    CHECK(vk_mem_changed(a, n, 0, &now) == 1 && volume_confirm_zero(a, n), "touched but actually zero");
+    p[0] = 0x4f;
+    CHECK(vk_mem_changed(a, n, 0, &now) == 1 && !volume_confirm_zero(a, n), "first byte kept");
+    CHECK(!mem_unmap_physical(a, n) && !mem_map_physical(a, n), "full remap");
+    CHECK(vk_mem_changed(a, n, 0, &now) == 1 && volume_confirm_zero(a, n), "recycled range known zero");
+    CHECK(volume_confirm_zero(a, 64ull << 20), "64 MiB recycled range known zero");
+    memset((void *)(uintptr_t)z, 0x82, 9ull << 20);
+    CHECK(vk_mem_changed(a, n, 0, &now) == 1 && !volume_confirm_zero(a, n), "over budget uses normal upload");
+    CHECK(!mem_unmap_physical(a, n), "volume test unmap");
+    CHECK(!volume_confirm_zero(a, n), "released range rejected");
+    printf("volume_zero: stale stamps, preserved writes, zero pages, overlap, bounds, scan budget: %s\n",
+           failures > before ? "FAIL" : "ok");
+}
+
 static int selftest(void) {
     static RtModule mods[MAX_MODULES];
     int n = rt_linked_modules(mods, MAX_MODULES);
@@ -461,6 +504,7 @@ static int selftest(void) {
     mem_kernel_free(k1, 0x200);
     CHECK(mem_kernel_alloc(0x200, 16) == k1, "a freed kernel-region block is not reused");
     check_memory();
+    check_volume_pages();
     CHECK(!vk_backend_selftest(), "the replay write-back deduplication");
 
     float used, total, proc;

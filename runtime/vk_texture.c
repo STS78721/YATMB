@@ -861,6 +861,7 @@ static void astc_check(const Tex *e, const uint8_t *raw, const VkAstcRegion *ar,
 // scanning RAM completely (avoiding 32,000+ demand-zero page faults, 127 MiB working-set bloat, and 29+ ms hitches) and
 // clear any untouched texture >= 256 KiB in ~0.001 ms! For previously-written storage (first_ch != 0) >= 8 MiB, a 4-point
 // spot probe rejects non-zero data immediately before a 4-way unrolled 64-bit scan. TOTK_ZERO_UPLOAD=0 disables.
+extern int volume_confirm_zero(uint64_t addr, uint64_t size);
 static int upload_all_zero(Tex *e, int first_ch) {
     static int enabled = -1;
     if (enabled < 0) {
@@ -875,6 +876,11 @@ static int upload_all_zero(Tex *e, int first_ch) {
         (d->format >= 0x41 && d->format <= 0x50))
         return 0;
     int virgin = (!e->uploaded && first_ch == 0);
+    int remapped_zero = !e->uploaded && first_ch == 1 && !nvn_tex_is_linear(d) &&
+                        e->pub.mirrored && !e->pub.gpu_owned && e->pub.addr == (uintptr_t)t->mem &&
+                        total >= (8ull << 20) && total <= (512ull << 20) && (total & 4095u) == 0 &&
+                        volume_confirm_zero(e->pub.addr, total);
+    if (remapped_zero) virgin = 1;
     if (virgin) {
         if (total < (256ull << 10)) return 0;
     } else {
@@ -945,11 +951,13 @@ static int upload_all_zero(Tex *e, int first_ch) {
     if (total >= (8ull << 20))
         log_limited(&n_zero_logged, "upload: %ux%u fmt %#x (%llu MiB) is all zero (%s): cleared on GPU (%.3f ms)",
                     d->width, d->height, d->format, (unsigned long long)(total >> 20),
-                    virgin ? "untouched pages" : "scanned", (kern_now_ns() - t0) / 1e6);
+                    remapped_zero ? "remap checked" : virgin ? "untouched pages" : "scanned",
+                    (kern_now_ns() - t0) / 1e6);
     return 1;
 }
 
 // Copies the whole storage into the image (every level and layer the image has).
+extern void *volume_staging_cached(VkDeviceSize n, VkBuffer *buf);
 static void upload(Tex *e, int first_ch) {
     static volatile int32_t n_bad, n_undecoded;
     const tex_t *t = &e->t;
@@ -998,7 +1006,8 @@ static void upload(Tex *e, int first_ch) {
         if (bl_gpu && total_bl >= 4096) {
             VkCommandBuffer cb = vk_upload_begin();
             VkBuffer sb;
-            uint8_t *stg = vk_staging(total_bl, &sb, NULL);
+            const int use_cached_vol = is3d && total_bl >= (64ull << 20);
+            uint8_t *stg = use_cached_vol ? volume_staging_cached(total_bl, &sb) : vk_staging(total_bl, &sb, NULL);
             for (uint32_t i = 0; i < n; i++) memcpy(stg + bl_rg[i].bl_src, t->mem + bl_mem[i], bl_rg[i].bl_bytes);
             barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
             uint64_t a0 = astc ? perf_begin() : 0;
